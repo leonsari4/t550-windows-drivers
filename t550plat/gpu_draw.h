@@ -4,11 +4,17 @@
 #define DRAW_PITCH 128
 #define DRAW_ST_SHADER 0
 #define DRAW_AT_TARGET 103
+#define DRAW_SHR_TARGET 1  /* RB_MRT0_BUF_BASE */
 #define DRAW_AT_VS 182
+#define DRAW_SHR_VS 0  /* SP_VS_OBJ_START_REG */
 #define DRAW_AT_FS 194
+#define DRAW_SHR_FS 0  /* SP_FS_OBJ_START_REG */
 #define DRAW_AT_VS_LOAD 224
+#define DRAW_SHR_VS_LOAD 0  /* CP_LOAD_STATE_1 */
 #define DRAW_AT_FS_LOAD 229
+#define DRAW_SHR_FS_LOAD 0  /* CP_LOAD_STATE_1 */
 #define DRAW_AT_VBO 252
+#define DRAW_SHR_VBO 0  /* VFD_FETCH0_INSTR_1 */
 static const ULONG s_DrawCmd[283] = {
     0xC0002600,  /* PKT3 CP_WAIT_FOR_IDLE */
     0x00000000,  /*   CP_WAIT_FOR_IDLE */
@@ -113,7 +119,7 @@ static const ULONG s_DrawCmd[283] = {
     0x00080020,  /*   RB_FRAME_BUFFER_DIMENSION */
     0x000120C5,  /* PKT0 RB_MRT0_BUF_INFO */
     0x00080008,  /*   RB_MRT0_BUF_INFO */
-    0x00000000,  /*   <TARGET> */
+    0x00000000,  /*   <TARGET> RB_MRT0_BUF_BASE */
     0x000022F4,  /* PKT0 SP_FS_IMAGE_OUTPUT0_REG */
     0x00000008,  /*   SP_FS_IMAGE_OUTPUT0_REG */
     0x000120C9,  /* PKT0 RB_MRT1_BUF_INFO */
@@ -192,7 +198,7 @@ static const ULONG s_DrawCmd[283] = {
     0x0000FC00,  /*   SP_VS_CTRL_REG0 */
     0x000122D4,  /* PKT0 SP_VS_OBJ_OFFSET_REG */
     0x00000000,  /*   SP_VS_OBJ_OFFSET_REG */
-    0x00000000,  /*   <VS> */
+    0x00000000,  /*   <VS> SP_VS_OBJ_START_REG */
     0x000222D6,  /* PKT0 SP_VS_PVT_MEM_PARAM */
     0x00000000,  /*   SP_VS_PVT_MEM_PARAM */
     0x00000000,  /*   SP_VS_PVT_MEM_PARAM */
@@ -204,7 +210,7 @@ static const ULONG s_DrawCmd[283] = {
     0x3F000000,  /*   SP_FS_CTRL_REG0 */
     0x000122E2,  /* PKT0 SP_FS_OBJ_OFFSET_REG */
     0xFC800000,  /*   SP_FS_OBJ_OFFSET_REG */
-    0x00000000,  /*   <FS> */
+    0x00000000,  /*   <FS> SP_FS_OBJ_START_REG */
     0x000222E4,  /* PKT0 SP_FS_PVT_MEM_PARAM */
     0x00000000,  /*   SP_FS_PVT_MEM_PARAM */
     0x00000000,  /*   SP_FS_PVT_MEM_PARAM */
@@ -262,7 +268,7 @@ static const ULONG s_DrawCmd[283] = {
     0x00000000,  /*   RB_MRT3_BLEND_CONTROL */
     0x00012246,  /* PKT0 VFD_FETCH0_INSTR_0 */
     0x0100080F,  /*   VFD_FETCH0_INSTR_0 */
-    0x00000000,  /*   <VBO> */
+    0x00000000,  /*   <VBO> VFD_FETCH0_INSTR_1 */
     0x00002266,  /* PKT0 VFD_DECODE0_INSTR */
     0x30C000DF,  /*   VFD_DECODE0_INSTR */
     0x00012240,  /* PKT0 VFD_CONTROL_0 */

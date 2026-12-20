@@ -33,6 +33,8 @@
  * from freedreno's register descriptions and follows freedreno's a3xx path for drawing into memory
  * (fd3_emit_restore, fd3_emit_sysmem_prep, fd3_program_emit, fd3_emit_state, fd_draw).  The picture and every
  * other word of the test memory are then checked: the square must be one colour, nothing else may change.
+ * 1.0.22 drew nothing into the picture: the picture address (RB_MRT_BUF_BASE) takes the address >> 1, it was
+ * written unshifted.  gen.py now derives every address format from the XML and checks it against freedreno.
  *
  * Clock registers: stock kernel clock-gcc-8916.c; power domain: stock device
  * tree (0x0185901C) and gdsc.c; GPU registers: a3xx.xml (index x 4).
@@ -258,6 +260,9 @@ static BOOLEAN GpuLoad(PPLAT P, PT550_MMIO Gpu, const ULONG *Pm4, const ULONG *P
 }
 
 /* lets the GPU run; its memory ports must be halted afterwards (GpuHalt), whatever this returns */
+/* read back after the drawing: mode, picture format and address, frame size, scissor, vertex fetch, VS / FS start */
+static const USHORT s_DrawRegs[] = {0x20C0, 0x20C5, 0x20C6, 0x0CE0, 0x207A, 0x2247, 0x22D5, 0x22E3};
+
 /* part 4: draws a red square into memory and checks every word of the test memory; N = ring words used so far */
 static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG N)
 {
@@ -283,12 +288,13 @@ static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULON
     }
     for (i = 0; i < ARRAYSIZE(s_DrawCmd); i++) {
         switch (i) {
-        case DRAW_AT_TARGET:  v = Pa + DRAW_TARGET; break;
-        case DRAW_AT_VS:      v = Pa + DRAW_VS; break;
-        case DRAW_AT_FS:      v = Pa + DRAW_FS; break;
-        case DRAW_AT_VS_LOAD: v = (Pa + DRAW_VS) | DRAW_ST_SHADER; break;
-        case DRAW_AT_FS_LOAD: v = (Pa + DRAW_FS) | DRAW_ST_SHADER; break;
-        case DRAW_AT_VBO:     v = Pa + DRAW_VBO; break;
+        /* each address in the format of its register (1.0.22 wrote the picture address unshifted) */
+        case DRAW_AT_TARGET:  v = (Pa + DRAW_TARGET) >> DRAW_SHR_TARGET; break;
+        case DRAW_AT_VS:      v = (Pa + DRAW_VS) >> DRAW_SHR_VS; break;
+        case DRAW_AT_FS:      v = (Pa + DRAW_FS) >> DRAW_SHR_FS; break;
+        case DRAW_AT_VS_LOAD: v = ((Pa + DRAW_VS) >> DRAW_SHR_VS_LOAD) | DRAW_ST_SHADER; break;
+        case DRAW_AT_FS_LOAD: v = ((Pa + DRAW_FS) >> DRAW_SHR_FS_LOAD) | DRAW_ST_SHADER; break;
+        case DRAW_AT_VBO:     v = (Pa + DRAW_VBO) >> DRAW_SHR_VBO; break;
         default:              v = s_DrawCmd[i]; break;
         }
         Mem[n++] = v;
@@ -305,6 +311,10 @@ static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULON
     }
     G->DrawFence = fence[0x20];
     GpuDebug(G, Gpu, n);
+    G->DrawPa = Pa;
+    for (i = 0; i < ARRAYSIZE(s_DrawRegs); i++) {
+        G->DrawRegs[i] = T550Rd(Gpu, REG(s_DrawRegs[i]));
+    }
 
     /* the picture: which words changed, their bounding box, one colour? */
     G->DrawMinX = G->DrawMinY = 0xFFFFFFFF;
@@ -726,6 +736,10 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
                  "x %d..%d y %d..%d; stray writes %u (first at +%x: %08x)\r\n", G->DrawUs, G->DrawFence, G->DrawPixels,
                  G->DrawFirst, G->DrawOther, (LONG)G->DrawMinX, (LONG)G->DrawMaxX, (LONG)G->DrawMinY, (LONG)G->DrawMaxY,
                  G->DrawStray, G->DrawStrayAt, G->DrawStrayVal);
+        T550Text(T, "GPU draw state : memory at %08x (picture %08x); mode %08x format %08x picture %08x size %08x "
+                 "scissor %08x vertices %08x vs %08x fs %08x\r\n", G->DrawPa, G->DrawPa + DRAW_TARGET, G->DrawRegs[0],
+                 G->DrawRegs[1], G->DrawRegs[2], G->DrawRegs[3], G->DrawRegs[4], G->DrawRegs[5], G->DrawRegs[6],
+                 G->DrawRegs[7]);
     }
     if (G->Error != NULL) {
         T550Text(T, "GPU error value: %08x\r\n", G->ErrorValue);

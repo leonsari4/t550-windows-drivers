@@ -194,6 +194,7 @@ typedef struct _GPU_TEST {
     BOOLEAN     DrawTried, DrawOk, DrawColorOk;
     ULONG       DrawUs, DrawFence, DrawPixels, DrawFirst, DrawOther, DrawStray, DrawStrayAt, DrawStrayVal;
     ULONG       DrawMinX, DrawMinY, DrawMaxX, DrawMaxY;
+    ULONG       DrawPa, DrawRegs[8];
     ULONG       DbgStatus, DbgInt, DbgRptr, DbgWptr, DbgCp, DbgFault, DbgProtect, DbgHalt, SmmuVote;
 } GPU_TEST;
 
