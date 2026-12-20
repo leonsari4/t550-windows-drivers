@@ -186,10 +186,14 @@ typedef struct _GPU_TEST {
     ULONG       Scratch, MemWrite, Fence, Guard;
     ULONG       InitUs, RunUs;
     /* part 3: where the time goes (0 start, 1 run, 2 second run) */
-    ULONG       WptrDelay, IdleRptrUs[4], IdleBusyUs[4], IdleNohcUs[4], IdleBits[4], Run2Us, Scratch2, Run3Us;
-    ULONG       TraceN[4], TraceUs[4][8], TraceSt[4][8];      /* RBBM_STATUS changes while waiting */
+    ULONG       WptrDelay, IdleRptrUs[5], IdleBusyUs[5], IdleNohcUs[5], IdleBits[5], Run2Us, Scratch2, Run3Us;
+    ULONG       TraceN[5], TraceUs[5][8], TraceSt[5][8];      /* RBBM_STATUS changes while waiting */
     ULONG       Waits;                                     /* bit per wait that ran */
     BOOLEAN     Run2Ok, Run3Ok;
+    /* part 4: first drawing */
+    BOOLEAN     DrawTried, DrawOk, DrawColorOk;
+    ULONG       DrawUs, DrawFence, DrawPixels, DrawFirst, DrawOther, DrawStray, DrawStrayAt, DrawStrayVal;
+    ULONG       DrawMinX, DrawMinY, DrawMaxX, DrawMaxY;
     ULONG       DbgStatus, DbgInt, DbgRptr, DbgWptr, DbgCp, DbgFault, DbgProtect, DbgHalt, SmmuVote;
 } GPU_TEST;
 
