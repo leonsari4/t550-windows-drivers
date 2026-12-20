@@ -19,6 +19,14 @@
  * is touched before the power domain and every clock report "on", and the step
  * about to be taken is on disk (registry value GpuStep) before it is taken.
  *
+ * Part 3 (with part 2): measures where the time goes.  On the tablet the few
+ * commands of part 2 took 27-67 ms at 19.2 MHz, far too long.  Each wait now
+ * records when the read pointer reached the write pointer and, separately,
+ * when RBBM_STATUS bit 31 (GPU busy) cleared, plus which busy bits were seen in
+ * between; a second small batch shows whether only the first one is slow.
+ * CP_RB_WPTR_DELAY is read, not written (no driver writes it; its bits are not
+ * documented).
+ *
  * Clock registers: stock kernel clock-gcc-8916.c; power domain: stock device
  * tree (0x0185901C) and gdsc.c; GPU registers: a3xx.xml (index x 4).
  */
@@ -107,18 +115,35 @@ ULONG GpuCrc32(const UCHAR *Data, ULONG Len)
     return ~c;
 }
 
-/* waits until the GPU took all commands and is idle; FALSE after 200 ms */
-static BOOLEAN GpuIdle(PT550_MMIO Gpu, ULONG Wptr, ULONG *Us)
+/*
+ * waits until the GPU took all commands and is idle; FALSE after 200 ms.  Idx: which wait (0..2) for the
+ * timing record: read pointer reached (IdleRptrUs, ~0 = never), busy cleared (IdleBusyUs), busy bits seen
+ * after the read pointer had arrived (IdleBits)
+ */
+static BOOLEAN GpuIdle(GPU_TEST *G, PT550_MMIO Gpu, ULONG Wptr, ULONG Idx, ULONG *Us)
 {
     ULONGLONG t0 = T550NowUs(), t;
 
+    G->IdleRptrUs[Idx] = 0xFFFFFFFF;
+    G->IdleBusyUs[Idx] = 0xFFFFFFFF;
+    G->IdleBits[Idx] = 0;
     for (;;) {
-        BOOLEAN done = T550Rd(Gpu, REG(0x1C4)) == Wptr && (T550Rd(Gpu, RBBM_STATUS) & 0x80000000) == 0;
+        BOOLEAN arrived = T550Rd(Gpu, REG(0x1C4)) == Wptr;
+        ULONG   st = T550Rd(Gpu, RBBM_STATUS);
 
         t = T550NowUs() - t0;
-        if (done || t > 200000) {
+        if (arrived && G->IdleRptrUs[Idx] == 0xFFFFFFFF) {
+            G->IdleRptrUs[Idx] = (ULONG)t;
+        }
+        if (arrived && (st & 0x80000000) != 0) {
+            G->IdleBits[Idx] |= st;
+        }
+        if (arrived && (st & 0x80000000) == 0) {
+            G->IdleBusyUs[Idx] = (ULONG)t;
+        }
+        if ((arrived && (st & 0x80000000) == 0) || t > 200000) {
             *Us = (ULONG)t;
-            return done;
+            return arrived && (st & 0x80000000) == 0;
         }
         T550DelayUs(10);
     }
@@ -204,6 +229,7 @@ static VOID GpuCommands(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa)
     T550Wr(Gpu, REG(0x1C0), Pa);
     T550Wr(Gpu, REG(0x1D5), 0x000E0602);                        /* CP_QUEUE_THRESHOLDS */
     T550Wr(Gpu, CP_SCRATCH0 + 8, 0);
+    G->WptrDelay = T550Rd(Gpu, REG(0x1C6));                     /* CP_RB_WPTR_DELAY: read only */
 
     Mem[n++] = PKT3(0x48, ARRAYSIZE(me));                       /* CP_ME_INIT */
     for (i = 0; i < ARRAYSIZE(me); i++) {
@@ -212,7 +238,7 @@ static VOID GpuCommands(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa)
     KeMemoryBarrier();
     T550Wr(Gpu, REG(0x1F6), 0);                                 /* start the micro engine */
     T550Wr(Gpu, REG(0x1C5), n);
-    G->InitOk = GpuIdle(Gpu, n, &G->InitUs);
+    G->InitOk = GpuIdle(G, Gpu, n, 0, &G->InitUs);
     if (!G->InitOk) {
         GpuDebug(G, Gpu, n);
         GpuFail(P, "the command processor did not start", G->DbgStatus);
@@ -235,7 +261,7 @@ static VOID GpuCommands(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa)
     Mem[n++] = VAL_FENCE;
     KeMemoryBarrier();
     T550Wr(Gpu, REG(0x1C5), n);
-    G->RunOk = GpuIdle(Gpu, n, &G->RunUs);
+    G->RunOk = GpuIdle(G, Gpu, n, 1, &G->RunUs);
     for (i = 0; i < 1000 && fence[0] != VAL_FENCE; i++) {
         T550DelayUs(10);
     }
@@ -258,6 +284,17 @@ static VOID GpuCommands(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa)
         G->RunOk = FALSE;
         GpuFail(P, "the GPU's memory writes did not arrive as expected", G->Fence);
     }
+    if (!G->RunOk) {
+        return;
+    }
+    /* part 3: the same register write once more, alone: is only the first batch slow? */
+    Mem[n++] = PKT0(0x57A, 1);
+    Mem[n++] = ~VAL_SCRATCH;
+    KeMemoryBarrier();
+    T550Wr(Gpu, REG(0x1C5), n);
+    G->Run2Ok = GpuIdle(G, Gpu, n, 2, &G->Run2Us);
+    G->Scratch2 = T550Rd(Gpu, CP_SCRATCH0 + 8);
+    G->Run2Ok = G->Run2Ok && G->Scratch2 == ~VAL_SCRATCH;
 }
 
 /* stops the GPU's memory access; TRUE = it is safe to switch the GPU off */
@@ -495,6 +532,20 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
         T550Text(T, "GPU state      : status %08x int %08x read %u write %u cp %08x fault %08x protect %08x stop %x "
                  "votes %08x\r\n", G->DbgStatus, G->DbgInt, G->DbgRptr, G->DbgWptr, G->DbgCp, G->DbgFault,
                  G->DbgProtect, G->DbgHalt, G->SmmuVote);
+        if (G->InitUs != 0) {
+            static const CHAR *const what[3] = {"start", "run", "run 2"};
+            ULONG i;
+
+            T550Text(T, "GPU timing     : write-pointer delay register %08x; second run %s (%08x)\r\n", G->WptrDelay,
+                     G->Run2Ok ? "ok" : "not done or failed", G->Scratch2);
+            for (i = 0; i < 3; i++) {
+                if (G->IdleRptrUs[i] == 0xFFFFFFFF && G->IdleBusyUs[i] == 0xFFFFFFFF && G->IdleBits[i] == 0) {
+                    continue;   /* this wait did not happen */
+                }
+                T550Text(T, "GPU wait %-6s: commands read after %d us, idle after %d us, busy bits meanwhile %08x\r\n",
+                         what[i], (LONG)G->IdleRptrUs[i], (LONG)G->IdleBusyUs[i], G->IdleBits[i]);
+            }
+        }
     }
     if (G->Error != NULL) {
         T550Text(T, "GPU error value: %08x\r\n", G->ErrorValue);

@@ -185,6 +185,9 @@ typedef struct _GPU_TEST {
     ULONG       BadPm4, BadPfp, BadIndex, BadValue;
     ULONG       Scratch, MemWrite, Fence, Guard;
     ULONG       InitUs, RunUs;
+    /* part 3: where the time goes (0 start, 1 run, 2 second run) */
+    ULONG       WptrDelay, IdleRptrUs[3], IdleBusyUs[3], IdleBits[3], Run2Us, Scratch2;
+    BOOLEAN     Run2Ok;
     ULONG       DbgStatus, DbgInt, DbgRptr, DbgWptr, DbgCp, DbgFault, DbgProtect, DbgHalt, SmmuVote;
 } GPU_TEST;
 
