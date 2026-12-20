@@ -1101,7 +1101,7 @@ static void PaintProgress(HDC Dc, int W, int Y)
         if (s->State != ST_PENDING && s->State != ST_RUN) {
             done++;
         }
-        y += S(30);
+        y += S(28);     /* 11 steps must fit above the footer */
     }
     LeaveCriticalSection(&g_Cs);
     if (g_NSteps > 0) {
