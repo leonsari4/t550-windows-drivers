@@ -15,12 +15,13 @@ app (status and settings). Download it from [Releases](../../releases).
 | `t550batt` | Battery level and time left, charging like Android (4.30 V, Samsung's temperature rules), power for USB devices on an OTG adapter with hot-plug. |
 | `t550accel` | Rotation sensor: the screen turns with the tablet (unless the rotation lock is on). Also reads the CM3323 light sensor for Windows (approximate lux). |
 | `t550disp` | Spare driver for the built-in screen (display only, no 3D yet). Windows normally keeps its own screen driver, and rotation works with that: it only needs firmware v0.58. |
+| `t550pep` | New, not yet tested on the tablet: processor power plug-in that tells Windows the real CPU speed, so that Task Manager can show it. It only reads the clock; `t550plat` still sets it. Needs firmware v0.59. |
 | `t550info` | The **T550 Drivers** app: overview (CPU speed graph, load per core, battery, USB, rotation, system, every driver's state), settings with the overclock sliders, and a report to copy or save. Also the **T550 power mode helper** service (`t550info.exe /service`), which passes the Windows power mode to `t550plat`. |
 
 ## Install
 
 Needs:
-- T550 UEFI firmware **v0.58-gt510wifi or newer** (it marks the screen as built-in, which rotation needs; with v0.57 everything else works)
+- T550 UEFI firmware **v0.58-gt510wifi or newer** (it marks the screen as built-in, which rotation needs; with v0.57 everything else works); the CPU speed in Task Manager needs **v0.59-gt510wifi**
 - Windows 10 ARM64, version 2004 or newer
 - the right date on the tablet (the installer checks it; Windows refuses drivers whose certificate is not valid yet)
 
@@ -61,7 +62,7 @@ wears faster.
 - If Windows does not shut down properly while overclocked (a crash, a freeze, holding the power key), overclock switches itself off at the next start.
 - Overclock speeds never run below the stock top-speed voltage, and never above 1.40 V.
 - All four cores share one clock and one voltage, so there is no per-core speed: the app shows the load per core.
-- Task Manager does not show the real speed yet (it shows Windows' own value); the app does.
+- The app shows the real speed. Task Manager shows Windows' own value unless `t550pep` runs (firmware v0.59).
 
 ## If something goes wrong
 
@@ -98,6 +99,8 @@ the drivers moved here; their tags point at the same source.
 | `t550batt/` | MAX77849 fuel gauge, charger and MUIC; Windows battery; OTG power |
 | `t550accel/` | LIS2HH12 accelerometer for screen rotation, CM3323 light sensor |
 | `t550disp/` | Display-only WDDM driver on the firmware's picture memory |
+| `t550pep/` | Processor power plug-in (PEP): reports the CPU speed to Windows |
+| `gpu/` | Microcode for the GPU test, from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware). Copyright Qualcomm Technologies, under its own licence (`LICENSE.qcom.txt`): binary only, for devices with their chips |
 | `tools/` | `t550info.c` (app and power mode helper), `setup.c` (installer), `guidcheck.c` (checks the power setting GUIDs against the Windows SDK during the build), icon, resources, build script |
 
 ## Not included yet

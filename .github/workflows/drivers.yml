@@ -57,7 +57,7 @@ jobs:
         run: |
           $msb = "$env:VSDIR\MSBuild\Current\Bin\amd64\MSBuild.exe"
           $failed = @()
-          foreach ($d in 't550plat','t550touch','t550keys','t550batt','t550accel','t550disp') {
+          foreach ($d in 't550plat','t550touch','t550keys','t550batt','t550accel','t550disp','t550pep') {
             Write-Host "==================== $d ===================="
             & $msb "$d\$d.vcxproj" /nologo /v:minimal /p:Configuration=Release /p:Platform=ARM64 "/p:KMDF_VERSION_MINOR=$env:KMDFMINOR"
             if ($LASTEXITCODE -ne 0) { $failed += $d }
@@ -76,7 +76,7 @@ jobs:
           $signtool = "$env:KITBIN\x64\signtool.exe"
           $inf2cat = "$env:KITBIN\x86\Inf2Cat.exe"
           $infverif = "$env:KITBIN\x64\infverif.exe"
-          foreach ($d in 't550plat','t550touch','t550keys','t550batt','t550accel','t550disp') {
+          foreach ($d in 't550plat','t550touch','t550keys','t550batt','t550accel','t550disp','t550pep') {
             $p = "pkg\$d"
             New-Item -ItemType Directory -Force $p | Out-Null
             Copy-Item "out\$d\$d.sys" $p
@@ -100,6 +100,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "signing $d.cat failed" }
           }
           Copy-Item tools\README-T550-Drivers.txt pkg\
+          # GPU microcode: binary files, with their own licence next to them
+          New-Item -ItemType Directory -Force pkg\gpu | Out-Null
+          Copy-Item gpu\a300_pm4.fw, gpu\a300_pfp.fw, gpu\LICENSE.qcom.txt pkg\gpu\
 
       - name: Build t550info.exe and the installer (ARM64)
         run: |

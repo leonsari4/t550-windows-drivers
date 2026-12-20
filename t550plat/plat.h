@@ -180,6 +180,12 @@ typedef struct _GPU_TEST {
     BOOLEAN     HaveId, WriteOk;
     ULONG       BootCmd, BootCfg, BootGdsc, EndGdsc;
     ULONG       Version, Release, Config, Status, IntStatus, Back1, Back2;
+    /* part 2: microcode and commands */
+    BOOLEAN     Part2, UcodeOk, InitOk, RunOk, LeftOn;
+    ULONG       BadPm4, BadPfp, BadIndex, BadValue;
+    ULONG       Scratch, MemWrite, Fence, Guard;
+    ULONG       InitUs, RunUs;
+    ULONG       DbgStatus, DbgInt, DbgRptr, DbgWptr, DbgCp, DbgFault, DbgProtect, DbgHalt, SmmuVote;
 } GPU_TEST;
 
 typedef struct _PLAT {
@@ -346,7 +352,8 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PLAT, PlatGet)
 VOID     PlatRegSetFlush(_In_ PCWSTR Name, ULONG Value);
 
 /* gpu.c */
-VOID     GpuTest(_Inout_ PPLAT P);
+VOID     GpuTest(_Inout_ PPLAT P, _In_opt_ const ULONG *Pm4, _In_opt_ const ULONG *Pfp);
+ULONG    GpuCrc32(_In_reads_bytes_(Len) const UCHAR *Data, ULONG Len);
 VOID     GpuStatus(_Inout_ PPLAT P, T550_TEXT *T);
 
 /* rpm.c */

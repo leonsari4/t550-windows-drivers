@@ -116,7 +116,7 @@
 /* ------------------------------------------------------------------ */
 /* data                                                               */
 /* ------------------------------------------------------------------ */
-enum { D_PLAT, D_TOUCH, D_KEYS, D_BATT, D_ACCEL, D_DISP, NDRV };
+enum { D_PLAT, D_TOUCH, D_KEYS, D_BATT, D_ACCEL, D_DISP, D_PEP, NDRV };
 
 typedef struct {
     const GUID    *Guid;
@@ -140,6 +140,7 @@ static DRV g_Drv[NDRV] = {
     {&GUID_T550_ACCEL, L"Rotation sensor", L"t550accel", L"ACPI\\T5500005"},
     /* display drivers have no status interface: "running" = the device is started without a problem */
     {NULL,             L"Built-in screen", L"t550disp",  L"ACPI\\T5500006"},
+    {NULL,             L"Task Manager",    L"t550pep",   L"ACPI\\T5500011"},
 };
 static char g_Rep[NDRV][T550_STATUS_MAX];
 
@@ -311,6 +312,67 @@ static BOOL SetValue(const GUID *Guid, ULONG Key, LONG Value)
     return ok;
 }
 
+/* one microcode file from the program folder's gpu folder, exactly Size bytes */
+static BOOL ReadGpuFile(const wchar_t *Name, BYTE *To, DWORD Size)
+{
+    wchar_t path[MAX_PATH + 32], *slash;
+    HANDLE  f;
+    DWORD   got = 0, n = GetModuleFileNameW(NULL, path, MAX_PATH);
+    BOOL    ok;
+
+    if (n == 0 || n >= MAX_PATH || (slash = wcsrchr(path, L'\\')) == NULL) {
+        return FALSE;
+    }
+    slash[1] = 0;
+    wcscat_s(path, ARRAYSIZE(path), L"gpu\\");
+    wcscat_s(path, ARRAYSIZE(path), Name);
+    f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        return FALSE;
+    }
+    ok = GetFileSize(f, NULL) == Size && ReadFile(f, To, Size, &got, NULL) && got == Size;
+    CloseHandle(f);
+    return ok;
+}
+
+/* GPU test 1 + 2: sends the microcode to t550plat, which runs the test before it answers */
+static BOOL RunGpuTest(void)
+{
+    static BYTE  buf[sizeof(T550_GPU_FW) + T550_GPU_PM4_BYTES + T550_GPU_PFP_BYTES];
+    T550_GPU_FW *fw = (T550_GPU_FW *)buf;
+    HANDLE       h;
+    DWORD        got = 0, e;
+
+    memset(fw, 0, sizeof(*fw));
+    fw->Magic = T550_GPU_FW_MAGIC;
+    fw->Pm4Bytes = T550_GPU_PM4_BYTES;
+    fw->PfpBytes = T550_GPU_PFP_BYTES;
+    if (!ReadGpuFile(L"a300_pm4.fw", buf + sizeof(*fw), T550_GPU_PM4_BYTES) ||
+        !ReadGpuFile(L"a300_pfp.fw", buf + sizeof(*fw) + T550_GPU_PM4_BYTES, T550_GPU_PFP_BYTES)) {
+        MessageBoxW(g_Wnd, L"The GPU's microcode files are missing. Please run the installer again.",
+                    L"T550 Drivers - GPU test", MB_ICONWARNING);
+        return FALSE;
+    }
+    h = OpenDriver(&GUID_T550_PLAT);
+    if (h == INVALID_HANDLE_VALUE) {
+        MessageBoxW(g_Wnd, L"The CPU speed driver is not running, so the GPU was not tested.",
+                    L"T550 Drivers - GPU test", MB_ICONWARNING);
+        return FALSE;
+    }
+    if (!DeviceIoControl(h, IOCTL_T550_GPU_RUN, buf, sizeof(buf), NULL, 0, &got, NULL)) {
+        wchar_t msg[160];
+
+        e = GetLastError();
+        swprintf(msg, ARRAYSIZE(msg), L"The driver refused the test (error %lu). If you just updated, restart the "
+                                      L"tablet first.", e);
+        CloseHandle(h);
+        MessageBoxW(g_Wnd, msg, L"T550 Drivers - GPU test", MB_ICONWARNING);
+        return FALSE;
+    }
+    CloseHandle(h);
+    return TRUE;
+}
+
 static DWORD RegValue(const wchar_t *Service, const wchar_t *Name, DWORD Default)
 {
     wchar_t path[160];
@@ -457,7 +519,7 @@ static void DrvState(int I, wchar_t *Out, size_t Len, COLORREF *C)
         *C = COL_OK;
     } else if (!d->Present) {
         swprintf(Out, Len, L"no device (firmware older than %s, or Volume Up held at start)",
-                 I == D_DISP ? L"v0.58" : L"v0.57");
+                 I == D_PEP ? L"v0.59" : I == D_DISP ? L"v0.58" : L"v0.57");
         *C = COL_OFF;
     } else if (d->Problem != 0) {
         swprintf(Out, Len, L"%s (code %lu)", ProblemText(d->Problem), d->Problem);
@@ -1161,6 +1223,25 @@ static void ApWindows(void)
     Ap("\r\n");
 }
 
+/* the plug-in has no status interface: it writes its counters to the registry every 10 s */
+static void ApPep(void)
+{
+    static const char *const st[] = {"registered", "switched off in the registry",
+                                     "stayed off: the last start did not end properly (it tries again next time)",
+                                     "could not map the clock registers", "Windows refused the plug-in"};
+    const wchar_t *s = L"t550pep";
+    DWORD          v = RegValue(s, L"State", 99);
+
+    Ap("Plug-in        : %s (Windows' answer %08lx)\r\n", v < ARRAYSIZE(st) ? st[v] : "not started yet",
+       RegValue(s, L"RegisterStatus", 0));
+    Ap("Cores          : %lu of 4 use it, speed now %lu MHz, %lu reads, %lu requests from Windows (not followed)\r\n",
+       RegValue(s, L"CoresAccepted", 0), RegValue(s, L"LastMhz", 0), RegValue(s, L"SpeedReads", 0),
+       RegValue(s, L"SpeedRequests", 0));
+    Ap("Questions      : %08lx %08lx / %08lx %08lx, crash guard %lu\r\n", RegValue(s, L"PpmSeen0", 0),
+       RegValue(s, L"PpmSeen1", 0), RegValue(s, L"DpmSeen0", 0), RegValue(s, L"DpmSeen1", 0),
+       RegValue(s, L"Armed", 0));
+}
+
 static void BuildReport(void)
 {
     SYSTEMTIME st;
@@ -1187,6 +1268,9 @@ static void BuildReport(void)
            g_Drv[i].Ver[0] ? Narrow(g_Drv[i].Ver) : "?", Narrow(state));
         if (g_Drv[i].Running) {
             Ap("%s", g_Rep[i]);
+        }
+        if (i == D_PEP && g_Drv[i].Present) {
+            ApPep();
         }
         Ap("\r\n");
     }
@@ -1819,7 +1903,7 @@ static void CardDrv(HDC Dc, const RECT *R)
 
 static void LayoutOverview(int W)
 {
-    static const int hgt[NCARD] = {350, 252, 252, 230, 232, 232, 264};
+    static const int hgt[NCARD] = {350, 252, 252, 230, 232, 232, 292};
     int              m = S(16), gap = S(12), minw = S(330), cols, cw, colY[3], i, j;
 
     cols = (W - 2 * m + gap) / (minw + gap);
@@ -2487,12 +2571,12 @@ static void OnCommand(int Id, int Code)
         }
         break;
     case IDC_GPUTEST:
-        if (MessageBoxW(g_Wnd, L"This switches the graphics chip on for a moment and reads its ID. It does not make "
-                        L"anything faster yet.\n\nThe tablet may freeze. Save your work first. If it freezes, hold the "
+        if (MessageBoxW(g_Wnd, L"This switches the graphics chip on for a moment, loads its microcode and lets it run a "
+                        L"few commands. It does not make anything faster yet.\n\nThe tablet may freeze. Save your work first. If it freezes, hold the "
                         L"power button until it restarts, then save a report here: it shows where the test "
                         L"stopped.\n\nRun the test now?", L"T550 Drivers - GPU test",
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES &&
-            SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_GPUTEST, 1)) {
+            RunGpuTest()) {
             MessageBoxW(g_Wnd, L"The test has finished. Please save a report (Report > Save); the result is in the "
                         L"lines that start with \"GPU\".", L"T550 Drivers - GPU test", MB_ICONINFORMATION);
         }

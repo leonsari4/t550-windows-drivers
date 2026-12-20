@@ -56,10 +56,11 @@ typedef struct {
 #include "version.h"    /* T550_VERSION */
 #include "files.h"      /* g_Files[] */
 
-static const wchar_t *g_Drivers[] = {L"t550plat", L"t550touch", L"t550keys", L"t550batt", L"t550accel", L"t550disp"};
+static const wchar_t *g_Drivers[] = {L"t550plat", L"t550touch", L"t550keys", L"t550batt", L"t550accel", L"t550disp",
+                                     L"t550pep"};
 static const wchar_t *g_DriverNames[] = {L"CPU speed driver", L"Touchscreen driver", L"Buttons driver",
                                          L"Battery and USB driver", L"Rotation sensor driver",
-                                         L"Built-in screen driver"};
+                                         L"Built-in screen driver", L"CPU speed for Task Manager"};
 #define NDRIVERS (sizeof(g_Drivers) / sizeof(g_Drivers[0]))
 #define CERT_SUBJECT L"T550 Windows Drivers (test)"
 #define UNINSTALL_KEY L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\T550Drivers"
@@ -611,6 +612,8 @@ static BOOL RemoveFiles(void)
         swprintf(path, MAX_PATH, L"%s\\%s", g_Dir, g_Drivers[i]);
         RemoveDirectoryW(path);
     }
+    swprintf(path, MAX_PATH, L"%s\\gpu", g_Dir);
+    RemoveDirectoryW(path);
     if (!RemoveDirectoryW(g_Dir)) {
         DWORD e = GetLastError();
 
@@ -800,7 +803,8 @@ static DWORD WINAPI InstallWorker(LPVOID Param)
                 st = ST_OK;
                 swprintf(line, ARRAYSIZE(line), L"added as a spare; Windows keeps its own screen driver");
             } else {
-                swprintf(line, ARRAYSIZE(line), L"added, but no device (needs firmware v0.57)");
+                swprintf(line, ARRAYSIZE(line), L"added, but no device (needs firmware %s)",
+                         wcscmp(g_Drivers[i], L"t550pep") == 0 ? L"v0.59" : L"v0.57");
             }
         } else {
             st = ST_FAIL;
@@ -1070,7 +1074,7 @@ static void PaintWelcome(HDC Dc, int W, int Y)
     RoundBox(Dc, &note, S(10), COL_NOTE, COL_NOTEBORDER);
     Txt(Dc, g_FSmall, COL_TEXT, x + S(14), y + S(9), w - S(28), S(80),
         L"The drivers are self-signed, so Windows test signing is switched on (the desktop shows \"Test Mode\"). "
-        L"They start after a restart and need the T550 UEFI firmware v0.58 or newer.\n"
+        L"They start after a restart and need the T550 UEFI firmware v0.58 or newer (best: v0.59).\n"
         L"If something goes wrong: hold Volume Up while Windows starts (from the Windows logo on) and no T550 "
         L"driver loads for that start.",
         DT_LEFT | DT_WORDBREAK);

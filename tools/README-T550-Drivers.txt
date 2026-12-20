@@ -4,8 +4,8 @@ SM-T550 Windows drivers
 Drivers for Windows 10 ARM64 on the Samsung Galaxy Tab A 9.7 (SM-T550),
 booted through lk2nd and the T550 UEFI firmware.
 
-Needs: T550 UEFI firmware v0.58 or newer (it adds the six driver devices;
-with v0.57 everything except rotation works).
+Needs: T550 UEFI firmware v0.58 or newer (with v0.57 everything except
+rotation works). The CPU speed in Task Manager needs v0.59.
 The drivers, the T550 Drivers app and the installer always have the same
 version number (shown in the app and in Settings > Apps).
 
@@ -21,8 +21,8 @@ t550plat   CPU speed follows the load like Android: 200 MHz up to 1.2 GHz
            up to 1401.6 MHz (see "Overclock"). Also switches on the
            rotation sensor's power supply. "Shut down" turns the tablet
            off ("Restart" restarts it). USB: see "USB speed".
-           Task Manager cannot show the changing speed (it only knows
-           Windows' own power management); the T550 Drivers app shows it.
+           The T550 Drivers app shows the changing speed; for Task
+           Manager see t550pep.
 t550touch  Touchscreen (10 fingers). The Back key goes back: it sends
            Alt + Left arrow (Back in Edge, Explorer, Settings and most
            apps). In T550 Drivers > Settings > "Back touch key" it can be
@@ -52,6 +52,11 @@ t550accel  Rotation sensor: the screen turns with the tablet, unless the
 t550disp   Spare driver for the built-in screen. Windows normally keeps
            its own screen driver, and rotation works with that as long
            as the firmware is v0.58 or newer.
+t550pep    New, not yet tested on the tablet: tells Windows the real CPU
+           speed, so that Task Manager can show it. It only reads the
+           clock; t550plat still sets it. Needs firmware v0.59. If a
+           start with it does not end properly, it stays off at the next
+           start.
 
 
 The T550 Drivers app
@@ -67,8 +72,9 @@ administrator rights).
   Report     everything as text: "Copy" or "Save on the desktop" for a
              bug report.
 
-"Test the GPU" (Settings > Help) switches the graphics chip on for a moment
-and reads its ID. It makes nothing faster yet. The tablet may freeze: save
+"Test the GPU" (Settings > Help) switches the graphics chip on for a moment,
+loads its microcode (folder "gpu", by Qualcomm, see LICENSE.qcom.txt there)
+and lets it run a few commands. It makes nothing faster yet. The tablet may freeze: save
 your work first. If it freezes, hold the power button until it restarts and
 save a report; it shows where the test stopped.
 

@@ -392,7 +392,7 @@ static VOID PlatIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
         s = WdfRequestRetrieveOutputBuffer(Request, 256, (PVOID *)&buf, &len);
         if (NT_SUCCESS(s)) {
             T550TextInit(&t, buf, len);
-            T550Text(&t, "T550 CPU speed driver 1.3 (overclock, power modes, USB speed, GPU test)\r\n");
+            T550Text(&t, "T550 CPU speed driver 1.4 (overclock, power modes, USB speed, GPU test)\r\n");
             if (g_Disabled) {
                 T550Text(&t, "DISABLED in the registry.\r\n");
             }
@@ -515,11 +515,29 @@ static VOID PlatIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                     s = STATUS_INVALID_PARAMETER;
                     break;
                 }
-                GpuTest(P);
+                GpuTest(P, NULL, NULL);
                 break;
             default:
                 s = STATUS_INVALID_PARAMETER;
                 break;
+            }
+        }
+    } else if (Code == IOCTL_T550_GPU_RUN) {
+        T550_GPU_FW *fw;
+        size_t       len;
+
+        s = WdfRequestRetrieveInputBuffer(Request, sizeof(T550_GPU_FW) + T550_GPU_PM4_BYTES + T550_GPU_PFP_BYTES,
+                                          (PVOID *)&fw, &len);
+        if (NT_SUCCESS(s)) {
+            const UCHAR *pm4 = (const UCHAR *)(fw + 1), *pfp = pm4 + T550_GPU_PM4_BYTES;
+
+            if (g_Disabled || len != sizeof(*fw) + T550_GPU_PM4_BYTES + T550_GPU_PFP_BYTES ||
+                fw->Magic != T550_GPU_FW_MAGIC || fw->Pm4Bytes != T550_GPU_PM4_BYTES ||
+                fw->PfpBytes != T550_GPU_PFP_BYTES || GpuCrc32(pm4, T550_GPU_PM4_BYTES) != T550_GPU_PM4_CRC ||
+                GpuCrc32(pfp, T550_GPU_PFP_BYTES) != T550_GPU_PFP_CRC) {
+                s = STATUS_INVALID_PARAMETER;
+            } else {
+                GpuTest(P, (const ULONG *)pm4, (const ULONG *)pfp);
             }
         }
     }

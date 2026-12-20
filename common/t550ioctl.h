@@ -25,12 +25,29 @@ DEFINE_GUID(GUID_T550_ACCEL, 0xfa562f4f, 0xcb29, 0x4c0f, 0x81, 0xb7, 0x3a, 0xf1,
 #define IOCTL_T550_GET_STATUS   CTL_CODE(T550_DEVICE_TYPE, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_T550_SET_VALUE    CTL_CODE(T550_DEVICE_TYPE, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+/* GPU test 2 (gpu.c): the app sends Qualcomm's a300 microcode files; T550_GPU_FW, then both files */
+#define IOCTL_T550_GPU_RUN      CTL_CODE(T550_DEVICE_TYPE, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
 #define T550_STATUS_MAX         16384   /* largest status text, bytes */
 
 typedef struct _T550_SET_VALUE {
     unsigned long Key;
     long          Value;
 } T550_SET_VALUE;
+
+/* microcode for IOCTL_T550_GPU_RUN: header, a300_pm4.fw, a300_pfp.fw (the driver checks size and CRC-32) */
+#define T550_GPU_FW_MAGIC       0x55463347UL
+#define T550_GPU_PM4_BYTES      9220
+#define T550_GPU_PM4_CRC        0xE68E4D55UL
+#define T550_GPU_PFP_BYTES      1156
+#define T550_GPU_PFP_CRC        0x0181387EUL
+
+typedef struct _T550_GPU_FW {
+    unsigned long Magic;
+    unsigned long Pm4Bytes;
+    unsigned long PfpBytes;
+    unsigned long Reserved;
+} T550_GPU_FW;
 
 /* Keys for the platform driver (t550plat) */
 #define T550_KEY_PLAT_MODE      1   /* 0 auto (by load and the Windows power mode), 1 battery saver
