@@ -138,7 +138,7 @@ more voltage means more heat and more wear.
 If something goes wrong
 -----------------------
 Hold Volume Up while Windows starts - from the moment the Windows logo
-appears until the desktop. Then none of the six drivers loads for that
+appears until the desktop. Then none of the T550 drivers loads for that
 start. (Volume Up held earlier, before the Windows logo, opens the
 firmware's boot menu instead.) Without the drivers, "Shut down" restarts
 the tablet, as before.
@@ -146,9 +146,12 @@ the tablet, as before.
 Every driver can also be switched off permanently with the registry value
 HKLM\SYSTEM\CurrentControlSet\Services\<driver>\Parameters\Disable = 1.
 
-Remove everything: Settings > Apps > "SM-T550 Drivers" > Uninstall
-(or run T550-Drivers-Setup.exe /uninstall). This also removes the T550
-power mode helper service.
+Remove: Settings > Apps > "SM-T550 Drivers" > Uninstall, or Control
+Panel > Programs and Features. Tick what to remove (Select all /
+Deselect all). The other parts keep working; removing everything also
+removes the certificate, the files and the T550 power mode helper
+service. To add a part again, run the installer: it lists every part
+with a check box.
 
 
 Test mode

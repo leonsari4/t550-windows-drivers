@@ -27,7 +27,9 @@ Needs:
 
 Steps:
 1. Download the newest `T550-Drivers-Setup-<version>.exe` from [Releases](../../releases).
-2. Run it on the tablet and press **Install** (or **Update**). An installed version is updated in place.
+2. Run it on the tablet. The first page lists every part (each driver and the T550 Drivers app) with a check box, plus
+   **Select all** / **Deselect all**: untick what you do not want, then press **Install** (or **Update**). An installed
+   version is updated in place; parts you left out before stay unticked.
 3. Restart when it asks.
 
 The drivers are signed with a test certificate that each build creates, so the installer trusts
@@ -74,8 +76,12 @@ A single driver can be switched off with the registry value
 
 ## Remove
 
-Settings > Apps > **SM-T550 Drivers** > Uninstall, or run `T550-Drivers-Setup.exe /uninstall`.
-This also removes the T550 power mode helper service.
+Settings > Apps > **SM-T550 Drivers** > Uninstall, or Control Panel > Programs and Features. The uninstaller
+shows the same list with the installed parts: pick what to remove (Select all / Deselect all). Removing some parts
+leaves the rest working; removing all of them also removes the certificate, the files, the Apps entry and the
+T550 power mode helper service.
+
+Command line: `T550-Drivers-Setup.exe [/uninstall] [/quiet] [/select:t550plat,t550touch,app]`.
 
 ## Building
 
