@@ -20,7 +20,7 @@ app (status and settings). Download it from [Releases](../../releases).
 ## Install
 
 Needs:
-- T550 UEFI firmware **v0.57-gt510wifi or newer** (it adds the devices these drivers attach to)
+- T550 UEFI firmware **v0.58-gt510wifi or newer** (it adds the devices these drivers attach to; with v0.57 everything except the built-in screen driver works)
 - Windows 10 ARM64, version 2004 or newer
 - the right date on the tablet (the installer checks it; Windows refuses drivers whose certificate is not valid yet)
 

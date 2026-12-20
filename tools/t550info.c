@@ -115,7 +115,7 @@
 /* ------------------------------------------------------------------ */
 /* data                                                               */
 /* ------------------------------------------------------------------ */
-enum { D_PLAT, D_TOUCH, D_KEYS, D_BATT, D_ACCEL, NDRV };
+enum { D_PLAT, D_TOUCH, D_KEYS, D_BATT, D_ACCEL, D_DISP, NDRV };
 
 typedef struct {
     const GUID    *Guid;
@@ -136,6 +136,8 @@ static DRV g_Drv[NDRV] = {
     {&GUID_T550_KEYS,  L"Buttons, screen", L"t550keys",  L"ACPI\\T5500003"},
     {&GUID_T550_BATT,  L"Battery, USB",    L"t550batt",  L"ACPI\\T5500004"},
     {&GUID_T550_ACCEL, L"Rotation sensor", L"t550accel", L"ACPI\\T5500005"},
+    /* display drivers have no status interface: "running" = the device is started without a problem */
+    {NULL,             L"Built-in screen", L"t550disp",  L"ACPI\\T5500006"},
 };
 static char g_Rep[NDRV][T550_STATUS_MAX];
 
@@ -336,11 +338,15 @@ static void PollDrivers(void)
     int i;
 
     for (i = 0; i < NDRV; i++) {
-        HANDLE h = OpenDriver(g_Drv[i].Guid);
+        HANDLE h;
         DWORD  got = 0;
 
-        g_Drv[i].Running = FALSE;
         g_Rep[i][0] = 0;
+        if (g_Drv[i].Guid == NULL) {
+            continue;       /* ReadDevNodes sets Running */
+        }
+        h = OpenDriver(g_Drv[i].Guid);
+        g_Drv[i].Running = FALSE;
         if (h != INVALID_HANDLE_VALUE) {
             if (DeviceIoControl(h, IOCTL_T550_GET_STATUS, NULL, 0, g_Rep[i], T550_STATUS_MAX - 1, &got, NULL) &&
                 got > 0) {
@@ -367,6 +373,9 @@ static void ReadDevNodes(void)
         g_Drv[i].Started = FALSE;
         g_Drv[i].Problem = 0;
         g_Drv[i].Ver[0] = 0;
+        if (g_Drv[i].Guid == NULL) {
+            g_Drv[i].Running = FALSE;
+        }
     }
     if (CM_Get_Device_ID_List_SizeW(&len, L"ACPI", CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS || len == 0) {
         return;
@@ -392,6 +401,9 @@ static void ReadDevNodes(void)
                     if (CM_Get_DevNode_Status(&st, &prob, dn, 0) == CR_SUCCESS) {
                         g_Drv[i].Started = (st & DN_STARTED) != 0;
                         g_Drv[i].Problem = (st & DN_HAS_PROBLEM) ? prob : 0;
+                        if (g_Drv[i].Guid == NULL) {
+                            g_Drv[i].Running = g_Drv[i].Started && g_Drv[i].Problem == 0;
+                        }
                     }
                     if (CM_Get_DevNode_PropertyW(dn, &DEVPKEY_Device_DriverVersion, &type, (PBYTE)g_Drv[i].Ver,
                                                  &size, 0) != CR_SUCCESS || type != DEVPROP_TYPE_STRING) {
@@ -434,7 +446,8 @@ static void DrvState(int I, wchar_t *Out, size_t Len, COLORREF *C)
         wcscpy_s(Out, Len, L"running");
         *C = COL_OK;
     } else if (!d->Present) {
-        wcscpy_s(Out, Len, L"no device (firmware older than v0.57, or Volume Up held at start)");
+        swprintf(Out, Len, L"no device (firmware older than %s, or Volume Up held at start)",
+                 I == D_DISP ? L"v0.58" : L"v0.57");
         *C = COL_OFF;
     } else if (d->Problem != 0) {
         swprintf(Out, Len, L"%s (code %lu)", ProblemText(d->Problem), d->Problem);
@@ -1035,6 +1048,26 @@ static void ApSensorApi(void)
     }
 }
 
+/* Windows only turns a screen by itself that the display driver calls built-in */
+static void ApScreenType(void)
+{
+    static DISPLAYCONFIG_PATH_INFO paths[8];
+    static DISPLAYCONFIG_MODE_INFO modes[16];
+    UINT32 np = ARRAYSIZE(paths), nm = ARRAYSIZE(modes), i;
+    LONG   rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths, &nm, modes, NULL);
+
+    if (rc != ERROR_SUCCESS) {
+        Ap("Screen type    : unknown (error %ld)\r\n", rc);
+        return;
+    }
+    for (i = 0; i < np; i++) {
+        ULONG tech = (ULONG)paths[i].targetInfo.outputTechnology;
+
+        Ap("Screen type    : 0x%08lx, %s\r\n", tech,
+           tech == 0x80000000UL ? "built-in (can turn by itself)" : "not built-in (Windows will not turn it by itself)");
+    }
+}
+
 /* the Windows side of the battery icon and of automatic rotation */
 static void ApWindows(void)
 {
@@ -1095,6 +1128,8 @@ static void ApWindows(void)
     Ap("Services       : SensorService %s, SensrSvc %s, SensorDataService %s\r\n", ServiceState(L"SensorService"),
        ServiceState(L"SensrSvc"), ServiceState(L"SensorDataService"));
     ApSensorApi();
+
+    ApScreenType();
 
     /* would the display driver turn the picture?  (test only, nothing changes) */
     memset(&cur, 0, sizeof(cur));
@@ -1774,7 +1809,7 @@ static void CardDrv(HDC Dc, const RECT *R)
 
 static void LayoutOverview(int W)
 {
-    static const int hgt[NCARD] = {350, 252, 252, 230, 232, 232, 236};
+    static const int hgt[NCARD] = {350, 252, 252, 230, 232, 232, 264};
     int              m = S(16), gap = S(12), minw = S(330), cols, cw, colY[3], i, j;
 
     cols = (W - 2 * m + gap) / (minw + gap);

@@ -4,7 +4,8 @@ SM-T550 Windows drivers
 Drivers for Windows 10 ARM64 on the Samsung Galaxy Tab A 9.7 (SM-T550),
 booted through lk2nd and the T550 UEFI firmware.
 
-Needs: T550 UEFI firmware v0.57 or newer (it adds the five driver devices).
+Needs: T550 UEFI firmware v0.58 or newer (it adds the six driver devices;
+with v0.57 everything except the built-in screen driver works).
 The drivers, the T550 Drivers app and the installer always have the same
 version number (shown in the app and in Settings > Apps).
 
@@ -46,6 +47,9 @@ t550batt   Battery percent, charging state and time left in the taskbar.
            adapter is unplugged.
 t550accel  Rotation sensor: the screen turns with the tablet, unless the
            rotation lock in the action center is on.
+t550disp   Built-in screen: tells Windows that the screen is part of the
+           tablet, which it needs before it turns the picture by itself.
+           Display only: no 3D or video acceleration yet.
 
 
 The T550 Drivers app
@@ -121,7 +125,7 @@ more voltage means more heat and more wear.
 If something goes wrong
 -----------------------
 Hold Volume Up while Windows starts - from the moment the Windows logo
-appears until the desktop. Then none of the five drivers loads for that
+appears until the desktop. Then none of the six drivers loads for that
 start. (Volume Up held earlier, before the Windows logo, opens the
 firmware's boot menu instead.) Without the drivers, "Shut down" restarts
 the tablet, as before.

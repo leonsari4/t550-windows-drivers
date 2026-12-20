@@ -1065,7 +1065,7 @@ static void PaintWelcome(HDC Dc, int W, int Y)
     RoundBox(Dc, &note, S(10), COL_NOTE, COL_NOTEBORDER);
     Txt(Dc, g_FSmall, COL_TEXT, x + S(14), y + S(9), w - S(28), S(80),
         L"The drivers are self-signed, so Windows test signing is switched on (the desktop shows \"Test Mode\"). "
-        L"They start after a restart and need the T550 UEFI firmware v0.57 or newer.\n"
+        L"They start after a restart and need the T550 UEFI firmware v0.58 or newer.\n"
         L"If something goes wrong: hold Volume Up while Windows starts (from the Windows logo on) and no T550 "
         L"driver loads for that start.",
         DT_LEFT | DT_WORDBREAK);
