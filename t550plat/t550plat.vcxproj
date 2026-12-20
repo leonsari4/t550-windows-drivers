@@ -61,6 +61,7 @@
     <ClCompile Include="gov.c" />
     <ClCompile Include="rpm.c" />
     <ClCompile Include="tsens.c" />
+    <ClCompile Include="usb.c" />
     <ClCompile Include="..\common\t550hw.c" />
     <ClCompile Include="..\common\spmi.c" />
   </ItemGroup>

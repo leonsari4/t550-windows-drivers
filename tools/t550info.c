@@ -39,6 +39,10 @@
 #include <cfgmgr32.h>
 #include <initguid.h>
 #include <devpkey.h>
+#include <objbase.h>
+#include <propidl.h>
+#define COBJMACROS
+#include <sensorsapi.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +57,7 @@
 #pragma comment(lib, "cfgmgr32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
 
 /* ------------------------------------------------------------------ */
 /* look                                                               */
@@ -149,7 +154,7 @@ typedef struct {
     wchar_t Oc[96];
     BOOL    OcOn, OcCrash, OcHot;
     wchar_t UsbPort[128];
-    BOOL    UsbFsKnown, UsbFs;
+    wchar_t UsbSpeed[64];
     /* battery (t550batt) */
     ULONG   Pct, CellMv, FullMah, DesignMah, Cycles, InMa, ChgMa;
     LONG    Ma, AvgMa, TempDeci;
@@ -619,9 +624,8 @@ static void ParseAll(void)
             ParseTimeAt(v);
         }
         ValW(r, "USB port", g_V.UsbPort, ARRAYSIZE(g_V.UsbPort));
-        if ((v = Val(r, "USB full speed")) != NULL) {
-            g_V.UsbFsKnown = TRUE;
-            g_V.UsbFs = strncmp(v, "on", 2) == 0;
+        if ((v = Val(r, "USB speed")) != NULL) {
+            UpTo(v, ";\r\n", g_V.UsbSpeed, ARRAYSIZE(g_V.UsbSpeed));
         }
     }
 
@@ -925,6 +929,112 @@ static const char *ServiceState(const wchar_t *Name)
     return r;
 }
 
+/*
+ * The sensor as every Windows program gets it (Sensor API, which Windows' own
+ * rotation uses as well).  Reads only.  In a thread of its own, so that a
+ * sensor stack that does not answer cannot hang this program.
+ */
+DEFINE_GUID(T550_CLSID_SensorManager, 0x77A1C827, 0xFCD2, 0x4689, 0x89, 0x15, 0x9D, 0x61, 0x3C, 0xC5, 0xFA, 0x3E);
+DEFINE_GUID(T550_IID_ISensorManager, 0xBD77DB67, 0x45A8, 0x42DC, 0x8D, 0x00, 0x6D, 0xCF, 0x15, 0xF8, 0x37, 0x7A);
+DEFINE_GUID(T550_SensorAccel3D, 0xC2FB0F5F, 0xE2D2, 0x4C78, 0xBC, 0xD0, 0x35, 0x2A, 0x95, 0x82, 0x81, 0x9D);
+static const PROPERTYKEY g_AccelKey[3] = {      /* SENSOR_DATA_TYPE_ACCELERATION_X_G / _Y_G / _Z_G */
+    {{0x3F8A69A2, 0x07C5, 0x4E48, {0xA9, 0x65, 0xCD, 0x79, 0x7A, 0xAB, 0x56, 0xD5}}, 2},
+    {{0x3F8A69A2, 0x07C5, 0x4E48, {0xA9, 0x65, 0xCD, 0x79, 0x7A, 0xAB, 0x56, 0xD5}}, 3},
+    {{0x3F8A69A2, 0x07C5, 0x4E48, {0xA9, 0x65, 0xCD, 0x79, 0x7A, 0xAB, 0x56, 0xD5}}, 4}};
+
+typedef struct {
+    HRESULT     List, State, Data;
+    ULONG       Count;
+    SensorState St;
+    double      G[3];
+} SENSOR_READ;
+
+static DWORD WINAPI SensorThread(void *Arg)
+{
+    SENSOR_READ       *o = (SENSOR_READ *)Arg;
+    ISensorManager    *m = NULL;
+    ISensorCollection *c = NULL;
+    ISensor           *s = NULL;
+    ISensorDataReport *d = NULL;
+    PROPVARIANT        v;
+    int                i;
+    HRESULT            hi = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+
+    o->List = CoCreateInstance(&T550_CLSID_SensorManager, NULL, CLSCTX_INPROC_SERVER, &T550_IID_ISensorManager,
+                               (void **)&m);
+    if (SUCCEEDED(o->List)) {
+        o->List = ISensorManager_GetSensorsByType(m, &T550_SensorAccel3D, &c);
+    }
+    if (SUCCEEDED(o->List)) {
+        o->List = ISensorCollection_GetCount(c, &o->Count);
+    }
+    if (SUCCEEDED(o->List) && o->Count != 0 && SUCCEEDED(ISensorCollection_GetAt(c, 0, &s))) {
+        o->State = ISensor_GetState(s, &o->St);
+        o->Data = ISensor_GetData(s, &d);
+        for (i = 0; SUCCEEDED(o->Data) && i < 3; i++) {
+            PropVariantInit(&v);
+            o->Data = ISensorDataReport_GetSensorValue(d, &g_AccelKey[i], &v);
+            if (SUCCEEDED(o->Data)) {
+                o->G[i] = v.vt == VT_R8 ? v.dblVal : v.vt == VT_R4 ? (double)v.fltVal : 0;
+            }
+            PropVariantClear(&v);
+        }
+    }
+    if (d != NULL) {
+        ISensorDataReport_Release(d);
+    }
+    if (s != NULL) {
+        ISensor_Release(s);
+    }
+    if (c != NULL) {
+        ISensorCollection_Release(c);
+    }
+    if (m != NULL) {
+        ISensorManager_Release(m);
+    }
+    if (SUCCEEDED(hi)) {
+        CoUninitialize();
+    }
+    return 0;
+}
+
+static void ApSensorApi(void)
+{
+    static const char *st[] = {"ready", "NOT AVAILABLE", "no data", "initializing", "ACCESS DENIED", "ERROR"};
+    static SENSOR_READ o;       /* static: the thread may outlive the wait */
+    static HANDLE      th;
+
+    if (th != NULL) {
+        if (WaitForSingleObject(th, 0) != WAIT_OBJECT_0) {
+            Ap("Windows sensor : still no answer from the Sensor API\r\n");
+            return;
+        }
+        CloseHandle(th);
+    }
+    memset(&o, 0, sizeof(o));
+    o.State = o.Data = E_FAIL;
+    th = CreateThread(NULL, 0, SensorThread, &o, 0, NULL);
+    if (th == NULL || WaitForSingleObject(th, 3000) != WAIT_OBJECT_0) {
+        Ap("Windows sensor : no answer from the Sensor API within 3 s\r\n");
+        return;
+    }
+    if (FAILED(o.List)) {
+        Ap("Windows sensor : NO accelerometer in the Sensor API (0x%08lx)\r\n", (ULONG)o.List);
+        return;
+    }
+    Ap("Windows sensor : %lu accelerometer(s), state ", o.Count);
+    if (SUCCEEDED(o.State) && (ULONG)o.St < ARRAYSIZE(st)) {
+        Ap("%s", st[o.St]);
+    } else {
+        Ap("unknown (0x%08lx)", (ULONG)o.State);
+    }
+    if (SUCCEEDED(o.Data)) {
+        Ap(", Windows reads x %.3f  y %.3f  z %.3f g\r\n", o.G[0], o.G[1], o.G[2]);
+    } else {
+        Ap(", no reading (0x%08lx)\r\n", (ULONG)o.Data);
+    }
+}
+
 /* the Windows side of the battery icon and of automatic rotation */
 static void ApWindows(void)
 {
@@ -984,6 +1094,7 @@ static void ApWindows(void)
        GetSystemMetrics(SM_SYSTEMDOCKED) ? "docked" : "not docked", GetSystemMetrics(SM_CMONITORS));
     Ap("Services       : SensorService %s, SensrSvc %s, SensorDataService %s\r\n", ServiceState(L"SensorService"),
        ServiceState(L"SensrSvc"), ServiceState(L"SensorDataService"));
+    ApSensorApi();
 
     /* would the display driver turn the picture?  (test only, nothing changes) */
     memset(&cur, 0, sizeof(cur));
@@ -1502,9 +1613,8 @@ static void CardUsb(HDC Dc, const RECT *R)
         wcscpy_s(a, ARRAYSIZE(a), g_V.UsbPort[0] ? g_V.UsbPort : L"unknown");
     }
     y = Row(Dc, R, y, L"Device", a, COL_TEXT);
-    if (g_V.UsbFsKnown) {
-        y = Row(Dc, R, y, L"Speed", g_V.UsbFs ? L"full speed only (12 Mbit/s, see Settings)" : L"high speed allowed",
-                COL_TEXT);
+    if (g_V.UsbSpeed[0]) {
+        y = Row(Dc, R, y, L"Speed", g_V.UsbSpeed, COL_TEXT);
     }
     if (g_V.Overloads != 0) {
         swprintf(a, ARRAYSIZE(a), L"%lu (power restarted %lu\u00D7)", g_V.Overloads, g_V.Restarts);
@@ -1560,8 +1670,9 @@ static void CardRot(HDC Dc, const RECT *R)
         if (g_V.AccGetF + g_V.AccSetF + g_V.AccGetI == 0) {
             wcscpy_s(a, ARRAYSIZE(a), L"never asked for data (sensor driver not loaded?)");
             c = COL_WARN;
-        } else if (g_V.AccRep != 0 && g_V.AccRep != 3 && g_V.AccPwr <= 1) {
-            swprintf(a, ARRAYSIZE(a), L"wants data every %lu ms", g_V.AccMs);
+        } else if (g_V.AccRep > 1 && g_V.AccRep != 4 && g_V.AccPwr != 6) {
+            /* 1 = no events, 4 = no events with wake; power 6 = off (see t550accel) */
+            swprintf(a, ARRAYSIZE(a), L"rotation sensor on, data every %lu ms", g_V.AccMs);
         } else {
             swprintf(a, ARRAYSIZE(a), L"connected, sensor not needed now (%lu calls)",
                      g_V.AccGetF + g_V.AccSetF + g_V.AccGetI);
@@ -1867,8 +1978,8 @@ static void CreateSettings(HWND P)
     g_Charge = Combo(P, IDC_CHARGE, g_ChargeNames, ARRAYSIZE(g_ChargeNames));
     g_Otg = Ctl(P, L"BUTTON", L"Power USB devices automatically when an OTG adapter is plugged in",
                 BS_AUTOCHECKBOX | WS_TABSTOP, IDC_OTG);
-    g_UsbFs = Ctl(P, L"BUTTON", L"USB devices at full speed only (12 Mbit/s): makes USB sticks work; switch off to "
-                                L"try high speed",
+    g_UsbFs = Ctl(P, L"BUTTON", L"USB at 12 Mbit/s only (off: high speed where it works; switch on and off to "
+                                L"test it again)",
                   BS_AUTOCHECKBOX | BS_MULTILINE | WS_TABSTOP, IDC_USBFS);
     g_Mount = Combo(P, IDC_MOUNT, g_MountNames, ARRAYSIZE(g_MountNames));
     g_Readme = Ctl(P, L"BUTTON", L"Open the README", BS_PUSHBUTTON | WS_TABSTOP, IDC_README);
@@ -2121,7 +2232,7 @@ static void LoadSettings(void)
         OcLabels();
         OcText();
     }
-    SendMessageW(g_UsbFs, BM_SETCHECK, RegValue(L"t550plat", L"UsbForceFs", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g_UsbFs, BM_SETCHECK, RegValue(L"t550plat", L"UsbFullOnly", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
     v = RegValue(L"t550plat", L"UserMaxKhz", 0);
     for (i = 0; i < (int)ARRAYSIZE(g_MaxValues); i++) {
         if ((DWORD)g_MaxValues[i] == v) {

@@ -16,6 +16,7 @@
 #include "../common/t550hw.h"
 #include <initguid.h>
 #include "../common/t550ioctl.h"
+#include "usbport.h"
 
 /* ------------------------------------------------------------------ */
 /* frequency table: stock speed0-bin-v0, then the overclock speeds of the  */
@@ -81,6 +82,7 @@ typedef struct _RPM {
 #define RPM_KEY_SWEN    0x6E657773  /* "swen" */
 #define RPM_KEY_UV      0x00007675  /* "uv"   */
 #define RPM_KEY_CORN    0x6E726F63  /* "corn" */
+#define RPM_KEY_MA      0x0000616D  /* "ma": load in mA; the RPM picks low or high power mode from it */
 
 /* corner values as sent to the RPM (rpm-smd-regulator: level - 1) */
 #define RPM_CORNER_SVS_SOC      3
@@ -144,7 +146,7 @@ extern const ULONG g_TsensHwId[TSENS_N];
 #define WINMODE_MIXED_REALITY   6
 
 /* USB port trace (what the port does while a device is plugged in) */
-#define USB_TRACE_N     48
+#define USB_TRACE_N     36
 
 typedef struct _USB_TRACE_ENTRY {
     ULONG Us;           /* time since the device was seen */
@@ -152,6 +154,20 @@ typedef struct _USB_TRACE_ENTRY {
     ULONG Cmd;
     ULONG Sts;
 } USB_TRACE_ENTRY;
+
+/* what the PHY said when a high-speed link was lost (or held) */
+#define USB_TRY_N       6
+
+typedef struct _USB_TRY {
+    ULONG AtMs;         /* since the driver log started */
+    ULONG HeldMs;
+    ULONG Portsc;
+    CHAR  Set;          /* PHY setting, -1 = unknown */
+    BOOLEAN Ok;
+    USHORT Int;         /* ULPI 0x13: VBUS and session state now; 0xFFFF = no answer */
+    USHORT Latch;       /* ULPI 0x14: what happened since the plug-in (bit 0 = host disconnect) */
+    USHORT Line;        /* ULPI 0x15 */
+} USB_TRY;
 
 /* ------------------------------------------------------------------ */
 /* device context                                                     */
@@ -190,7 +206,12 @@ typedef struct _PLAT {
     BOOLEAN          SensorRailOk;  /* L17 (accelerometer supply) voted on */
     BOOLEAN          PonShutdown;   /* PS_HOLD set to "shut down" for a power-off */
     T550_SPMI_PERIPH Pon;           /* PM8916 PON 0x00800 (PS_HOLD reset type) */
-    T550_MMIO        Usb;           /* 0x078D9000: USB controller, status reads only */
+    T550_MMIO        Usb;           /* 0x078D9000: USB controller (port watch, PHY settings) */
+    T550_MMIO        UsbClk;        /* 0x01841000: GCC USB clocks, status reads only */
+    T550_SPMI_PERIPH UsbL7;         /* USB PHY 1.8 V    0x14600 */
+    T550_SPMI_PERIPH UsbL13;        /* USB PHY 3.075 V  0x14C00 */
+    UCHAR            UsbLdoMode[2]; /* PMIC mode registers of L7, L13 before the vote */
+    BOOLEAN          UsbLdoVoted;
     ULONG            BootCfg;       /* mux CFG at start */
     ULONG            BootApcUv;
     ULONG            BootCxUv;
@@ -279,14 +300,22 @@ typedef struct _PLAT {
     ULONGLONG        UpFailUntilUs; /* ... so stay below it until then */
     ULONG            LastSpmiStatus;
 
-    /* USB port watch: full-speed option and plug-in trace */
+    /* USB port watch: high or full speed (usbport.h) and plug-in trace */
     T550_WORKER      UsbWorker;
     BOOLEAN          UsbWorkerRunning;
-    volatile LONG    UsbForceFs;
+    volatile LONG    UsbForceFs;    /* setting: full speed only */
+    volatile LONG    UsbRetest;     /* the setting was switched: forget old results */
+    USB_SPEED        UsbSp;         /* protected by UsbLock, like the rest here */
+    ULONGLONG        UsbPhyCheckUs; /* last check of the PHY setting */
+    ULONG            UsbPhyWrites;
+    ULONG            UsbPhyFails;
+    UCHAR            UsbTune[4];    /* read back from the PHY */
+    UCHAR            UsbMisc;
+    USB_TRY          UsbTry[USB_TRY_N];
+    ULONG            UsbTries;
     ULONG            UsbFsWrites;
     ULONG            UsbFsRefused;  /* the bit did not read back as written */
     KSPIN_LOCK       UsbScLock;     /* keeps the PORTSC read-check-write from being preempted */
-    ULONG            UsbPrevCcs;
     ULONG            UsbTraces;     /* plug-ins traced */
     ULONG            UsbTraceN;
     BOOLEAN          UsbTracing;
@@ -333,6 +362,17 @@ ULONG    KhzToIdxCeil(ULONG Khz);
 ULONG    KhzToIdxFloor(ULONG Khz);
 VOID     PowerSettingsRegister(_Inout_ PPLAT P);
 VOID     PowerSettingsUnregister(_Inout_ PPLAT P);
+
+/* usb.c */
+VOID     UsbConfig(_Inout_ PPLAT P, ULONG FullOnly, ULONG Table, ULONG Failed, ULONG Good);
+VOID     UsbRails(_Inout_ PPLAT P);
+VOID     UsbWatchStart(_Inout_ PPLAT P);
+VOID     UsbWatchStop(_Inout_ PPLAT P);
+VOID     UsbRelease(_Inout_ PPLAT P);
+VOID     UsbStatus(_Inout_ PPLAT P, _Inout_ T550_TEXT *T);
+
+/* driver.c: a REG_DWORD in the driver's Parameters key (PASSIVE_LEVEL) */
+VOID     PlatRegSet(_In_ PCWSTR Name, ULONG Value);
 
 /* dvfs.c (overclock, no voltage control) */
 ULONG    DvfsIdxUv(_In_ PPLAT P, ULONG Idx);

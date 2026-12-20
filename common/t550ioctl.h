@@ -41,7 +41,8 @@ typedef struct _T550_SET_VALUE {
 #define T550_KEY_PLAT_FIXED_KHZ 5   /* speed of the fixed mode in kHz */
 #define T550_KEY_PLAT_WINMODE   6   /* Windows power mode (EFFECTIVE_POWER_MODE 0..6, -1 unknown),
                                        sent by the T550 service (t550info.exe /service) */
-#define T550_KEY_PLAT_USB_FORCEFS 7 /* 1 = USB devices run at full speed (12 Mbit/s): no high-speed handshake */
+#define T550_KEY_PLAT_USB_FORCEFS 7 /* 1 = USB at full speed only (12 Mbit/s); 0 = high speed, full speed if it
+                                     fails (setting 0 also starts the high-speed test again) */
 
 /* overclock limits (also checked by the driver) */
 #define T550_OC_MIN_KHZ         1248000

@@ -9,11 +9,11 @@ app (status and settings). Download it from [Releases](../../releases).
 
 | Driver | What it does |
 |---|---|
-| `t550plat` | CPU speed follows the load like Android: 200 MHz to 1.2 GHz (1190 MHz, the stock top speed that Samsung calls 1.2 GHz), with the stock voltages and temperature limits. Follows the Windows power mode (battery saver ... best performance). Optional [overclock](#overclock-at-your-own-risk) up to 1401.6 MHz at up to 1.40 V. Switches on the rotation sensor's supply. Makes **Shut down** turn the tablet off. USB devices connect at full speed (12 Mbit/s) by default, so USB sticks work. |
+| `t550plat` | CPU speed follows the load like Android: 200 MHz to 1.2 GHz (1190 MHz, the stock top speed that Samsung calls 1.2 GHz), with the stock voltages and temperature limits. Follows the Windows power mode (battery saver ... best performance). Optional [overclock](#overclock-at-your-own-risk) up to 1401.6 MHz at up to 1.40 V. Switches on the rotation sensor's supply. Makes **Shut down** turn the tablet off. USB: tries high speed (480 Mbit/s) and goes back to 12 Mbit/s by itself when the link does not hold. |
 | `t550touch` | Touchscreen (10 fingers). Back key = Back (Alt + Left) by default (Backspace, browser Back, Escape or nothing in the app's settings); Recent key = Task View. |
 | `t550keys` | Volume keys, Home = Windows key. The power key and the cover turn the screen off and on. |
 | `t550batt` | Battery level and time left, charging like Android (4.30 V, Samsung's temperature rules), power for USB devices on an OTG adapter with hot-plug. |
-| `t550accel` | Rotation sensor (automatic screen rotation). |
+| `t550accel` | Rotation sensor: the screen turns with the tablet (unless the rotation lock is on). |
 | `t550info` | The **T550 Drivers** app: overview (CPU speed graph, load per core, battery, USB, rotation, system, every driver's state), settings with the overclock sliders, and a report to copy or save. Also the **T550 power mode helper** service (`t550info.exe /service`), which passes the Windows power mode to `t550plat`. |
 
 ## Install
@@ -91,7 +91,7 @@ the drivers moved here; their tags point at the same source.
 | Folder | Contents |
 |---|---|
 | `common/` | shared code: MMIO and GPIO access, SPMI (PMIC), bit-banged I2C, logging, IOCTLs, HID definitions |
-| `t550plat/` | CPU speed (DVFS, governor, power modes, overclock, temperature), RPM channel, PMIC power-off, USB status and full-speed mode |
+| `t550plat/` | CPU speed (DVFS, governor, power modes, overclock, temperature), RPM channel, PMIC power-off, USB speed (`usb.c`, rules in `usbport.h`) |
 | `t550touch/` | Atmel maXTouch mXT1664T touchscreen and touch keys (HID through VHF) |
 | `t550keys/` | Volume keys, Home key, power key, cover (Hall sensor), LP8558 backlight |
 | `t550batt/` | MAX77849 fuel gauge, charger and MUIC; Windows battery; OTG power |

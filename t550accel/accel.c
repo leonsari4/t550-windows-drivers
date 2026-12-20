@@ -120,10 +120,10 @@ static UCHAR g_ReportDescriptor[] = {
 #pragma pack(push, 1)
 typedef struct _FEATURE_REPORT {
     UCHAR  ReportId;
-    UCHAR  ConnectionType;      /* 0 = PC integrated */
-    UCHAR  ReportingState;      /* 0 none, 1 all, 2 threshold, 3..5 same with wake */
-    UCHAR  PowerState;          /* 1 = D0 */
-    UCHAR  SensorState;         /* 1 = ready */
+    UCHAR  ConnectionType;      /* CONNECTION_* */
+    UCHAR  ReportingState;      /* REPORTING_* */
+    UCHAR  PowerState;          /* POWER_* */
+    UCHAR  SensorState;         /* STATE_* */
     ULONG  ReportInterval;      /* ms */
     USHORT Sensitivity;         /* milli-g */
     SHORT  Max;
@@ -133,19 +133,49 @@ typedef struct _FEATURE_REPORT {
 typedef struct _INPUT_REPORT {
     UCHAR ReportId;
     UCHAR SensorState;
-    UCHAR Event;                /* 3 = data updated, 4 = poll response */
+    UCHAR Event;                /* EVENT_* */
     SHORT X;
     SHORT Y;
     SHORT Z;
 } INPUT_REPORT;
 #pragma pack(pop)
 
-#define STATE_READY         1
-#define STATE_NO_DATA       3
-#define STATE_INITIALIZING  4
-#define STATE_ERROR         6
-#define EVENT_STATE_CHANGED 1
-#define EVENT_DATA_UPDATED  3
+/*
+ * Selector values.  They count from ONE: Windows' HID parser takes the value
+ * as the position in the descriptor's list of selectors, and 0 means "nothing
+ * selected" ("HID Sensor Usages", section "HID Selectors": the values that
+ * start at 0 in the HID specification are wrong).
+ *
+ * No selector may ever be 0 in a feature report.  SensorsHid.dll reads the
+ * current selector, clears it and writes the new one with the COUNT it has
+ * just read; with "nothing selected" it writes nothing, so the field would
+ * stay 0 for ever.  (Versions up to 1.0.9 counted from 0: Windows switched the
+ * sensor on, "reporting 0, power 2", and the driver sent nothing.)
+ */
+#define SELECTOR_MAX        6           /* both lists below have six entries */
+#define CONNECTION_PC       1           /* PC integrated */
+#define REPORTING_NONE      1
+#define REPORTING_ALL       2
+#define REPORTING_CHANGE    3           /* threshold events */
+#define REPORTING_NONE_WAKE 4
+#define REPORTING_ALL_WAKE  5
+#define POWER_D0            2           /* full power */
+#define POWER_OFF           6           /* D4 */
+#define STATE_READY         2
+#define STATE_INITIALIZING  5
+#define STATE_ERROR         7
+#define EVENT_STATE_CHANGED 2
+#define EVENT_DATA_UPDATED  4
+#define EVENT_POLL_RESPONSE 5
+
+/* the last Set Feature calls, for the status text */
+#define SET_TRACE           12
+typedef struct _SET_CALL {
+    ULONGLONG Us;
+    ULONG     Interval;
+    USHORT    Sens;
+    UCHAR     Reporting, Power;
+} SET_CALL;
 
 typedef struct _ACCEL {
     WDFDEVICE        Device;
@@ -178,9 +208,7 @@ typedef struct _ACCEL {
     BOOLEAN          SendNext;
     SHORT            WinX, WinY, WinZ;      /* reported, milli-g */
     ULONG            GetFeatures, SetFeatures, GetInputs, BadRequests;
-    UCHAR            SetReporting, SetPower;    /* raw values of the last Set Feature */
-    ULONG            SetInterval;
-    USHORT           SetSens;
+    SET_CALL         Set[SET_TRACE];        /* raw values, ring: SetFeatures % SET_TRACE is next */
 
     LONG             RawX, RawY, RawZ;      /* chip, milli-g (Lock) */
     SHORT            LastX, LastY, LastZ;   /* last sent (worker) */
@@ -369,9 +397,10 @@ static BOOLEAN Wanted(const PROPS *Pr)
     /*
      * Reporting events (all / threshold, with or without wake).  Windows sets
      * full power together with it (HID Sensors Usages, "Power State"), so any
-     * power state but "off" (5) will do.
+     * power state but "off" will do.
      */
-    return Pr->ReportingState != 0 && Pr->ReportingState != 3 && Pr->PowerState != 5;
+    return Pr->ReportingState != REPORTING_NONE && Pr->ReportingState != REPORTING_NONE_WAKE &&
+           Pr->PowerState != POWER_OFF;
 }
 
 static VOID AccelTick(PVOID Context)
@@ -408,7 +437,7 @@ static VOID AccelTick(PVOID Context)
         return;
     }
     wanted = Wanted(&pr);
-    if (pr.PowerState == 5) {
+    if (pr.PowerState == POWER_OFF) {
         if (A->Active) {
             (VOID)ChipOn(A, FALSE);
         }
@@ -444,7 +473,7 @@ static VOID AccelTick(PVOID Context)
             if (pr.SendNext) {
                 SendLater(A);
             }
-        } else if (pr.SendNext || pr.ReportingState == 1 || pr.ReportingState == 4 ||
+        } else if (pr.SendNext || pr.ReportingState == REPORTING_ALL || pr.ReportingState == REPORTING_ALL_WAKE ||
                    T550_ABS(x - A->LastX) >= sens || T550_ABS(y - A->LastY) >= sens ||
                    T550_ABS(z - A->LastZ) >= sens) {
             SendInput(A, EVENT_DATA_UPDATED);
@@ -483,7 +512,7 @@ static VOID FillFeature(PACCEL A, FEATURE_REPORT *F)
 {
     RtlZeroMemory(F, sizeof(*F));
     F->ReportId = RID_SENSOR;
-    F->ConnectionType = 0;
+    F->ConnectionType = CONNECTION_PC;
     F->ReportingState = A->ReportingState;
     F->PowerState = A->PowerState;
     F->SensorState = A->SensorState;
@@ -528,15 +557,20 @@ static VOID AccelSetFeature(PVOID Ctx, VHFOPERATIONHANDLE Op, PVOID OpCtx, PHID_
 
         RtlCopyMemory(&f, Pkt->reportBuffer, sizeof(f));
         KeAcquireSpinLock(&A->PropLock, &irql);
+        {
+            SET_CALL *c = &A->Set[A->SetFeatures % SET_TRACE];
+
+            c->Us = T550NowUs();
+            c->Interval = f.ReportInterval;
+            c->Sens = f.Sensitivity;
+            c->Reporting = f.ReportingState;
+            c->Power = f.PowerState;
+        }
         A->SetFeatures++;
-        A->SetReporting = f.ReportingState;
-        A->SetPower = f.PowerState;
-        A->SetInterval = f.ReportInterval;
-        A->SetSens = f.Sensitivity;
-        if (f.ReportingState <= 5) {
+        if (f.ReportingState >= 1 && f.ReportingState <= SELECTOR_MAX) {
             A->ReportingState = f.ReportingState;
         }
-        if (f.PowerState <= 5) {
+        if (f.PowerState >= 1 && f.PowerState <= SELECTOR_MAX) {
             A->PowerState = f.PowerState;
         }
         if (f.ReportInterval != 0) {
@@ -566,7 +600,7 @@ static VOID AccelGetInput(PVOID Ctx, VHFOPERATIONHANDLE Op, PVOID OpCtx, PHID_XF
     if (Pkt->reportId == RID_SENSOR && Pkt->reportBufferLen >= sizeof(r)) {
         r.ReportId = RID_SENSOR;
         r.SensorState = A->SensorState;
-        r.Event = 4;    /* poll response */
+        r.Event = EVENT_POLL_RESPONSE;
         r.X = A->WinX;
         r.Y = A->WinY;
         r.Z = A->WinZ;
@@ -580,6 +614,16 @@ static VOID AccelGetInput(PVOID Ctx, VHFOPERATIONHANDLE Op, PVOID OpCtx, PHID_XF
         RtlCopyMemory(Pkt->reportBuffer, &r, sizeof(r));
     }
     VhfAsyncOperationComplete(Op, s);
+}
+
+/* what Windows reads before it has set anything: every selector is valid (not 0) */
+static VOID AccelDefaults(PACCEL A)
+{
+    A->ReportingState = REPORTING_NONE;
+    A->PowerState = POWER_D0;       /* measures slowly until Windows decides; nothing is sent */
+    A->IntervalMs = 100;
+    A->Sensitivity = 20;            /* 0.02 g */
+    A->SensorState = STATE_INITIALIZING;
 }
 
 /* ------------------------------------------------------------------ */
@@ -621,11 +665,7 @@ static NTSTATUS AccelDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     KeInitializeGuardedMutex(&A->Lock);
     KeInitializeSpinLock(&A->PropLock);
     T550LogInit(&A->Log);
-    A->ReportingState = 0;
-    A->PowerState = 1;
-    A->IntervalMs = 100;
-    A->Sensitivity = 20;            /* 0.02 g */
-    A->SensorState = STATE_INITIALIZING;
+    AccelDefaults(A);
 
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         UNICODE_STRING n;
@@ -757,13 +797,15 @@ static VOID AccelIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
             T550TextInit(&t, buf, len);
             KIRQL   irql;
             BOOLEAN chipOk, active;
-            ULONG   reads, reports, mount, interval, getF, setF, getI, bad, setInt;
+            ULONG   reads, reports, mount, interval, getF, setF, getI, bad, i;
             LONG    rx, ry, rz;
             SHORT   wx, wy, wz;
-            UCHAR   rep, pwr, setRep, setPwr;
-            USHORT  sens, setSens;
+            UCHAR   rep, pwr, state;
+            USHORT  sens;
+            SET_CALL  set[SET_TRACE];
+            ULONGLONG now;
 
-            T550Text(&t, "T550 rotation sensor driver 1.1%s\r\n", A->Disabled ? " (DISABLED in the registry)" : "");
+            T550Text(&t, "T550 rotation sensor driver 1.2%s\r\n", A->Disabled ? " (DISABLED in the registry)" : "");
             KeAcquireGuardedMutex(&A->Lock);
             chipOk = A->ChipOk;
             active = A->Active;
@@ -785,10 +827,9 @@ static VOID AccelIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
             setF = A->SetFeatures;
             getI = A->GetInputs;
             bad = A->BadRequests;
-            setRep = A->SetReporting;
-            setPwr = A->SetPower;
-            setInt = A->SetInterval;
-            setSens = A->SetSens;
+            state = A->SensorState;
+            RtlCopyMemory(set, A->Set, sizeof(set));
+            now = T550NowUs();
             KeReleaseSpinLock(&A->PropLock, irql);
             KeReleaseGuardedMutex(&A->Lock);
             T550Text(&t, "Sensor         : %s, %s, %u reads, %u reports to Windows\r\n",
@@ -799,9 +840,14 @@ static VOID AccelIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
                      interval, sens);
             T550Text(&t, "Windows calls  : %u get-feature, %u set-feature, %u get-input, %u refused%s\r\n", getF, setF,
                      getI, bad, (getF + setF + getI) == 0 ? " - Windows' sensor driver never asked" : "");
-            if (setF != 0) {
-                T550Text(&t, "Last set       : reporting %u, power %u, interval %u ms, change %u\r\n", setRep, setPwr,
-                         setInt, setSens);
+            T550Text(&t, "                 (reporting 1 none, 2 all, 3 on change; power 2 full, 6 off; our state %u, 2 = ready)\r\n",
+                     state);
+            for (i = (setF > SET_TRACE) ? setF - SET_TRACE : 0; i != setF; i++) {
+                SET_CALL *c = &set[i % SET_TRACE];
+                ULONG     ago = (ULONG)((now - c->Us) / 1000);
+
+                T550Text(&t, "Set %3u        : %u.%03u s ago: reporting %u, power %u, %u ms, change %u\r\n", i + 1,
+                         ago / 1000, ago % 1000, c->Reporting, c->Power, c->Interval, c->Sens);
             }
             T550Text(&t, "\r\nLog:\r\n");
             t.Used += T550LogDump(&A->Log, t.Buf + t.Used, t.Size - t.Used);

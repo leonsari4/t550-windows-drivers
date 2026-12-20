@@ -19,9 +19,7 @@ t550plat   CPU speed follows the load like Android: 200 MHz up to 1.2 GHz
            mode slider (see "Windows power modes"). Optional overclock
            up to 1401.6 MHz (see "Overclock"). Also switches on the
            rotation sensor's power supply. "Shut down" turns the tablet
-           off ("Restart" restarts it). USB devices connect at full
-           speed (12 Mbit/s) by default, which makes USB sticks work;
-           switch it off in the app's settings to try high speed.
+           off ("Restart" restarts it). USB: see "USB speed".
            Task Manager cannot show the changing speed (it only knows
            Windows' own power management); the T550 Drivers app shows it.
 t550touch  Touchscreen (10 fingers). The Back key goes back: it sends
@@ -46,7 +44,8 @@ t550batt   Battery percent, charging state and time left in the taskbar.
            USB device draws too much current, its power is switched off
            and on once; after a second overload it stays off until the
            adapter is unplugged.
-t550accel  Rotation sensor for automatic screen rotation.
+t550accel  Rotation sensor: the screen turns with the tablet, unless the
+           rotation lock in the action center is on.
 
 
 The T550 Drivers app
@@ -69,6 +68,20 @@ The installer also adds the "T550 power mode helper" service
 (t550info.exe /service, starts with Windows, no window). Windows 10 tells
 only programs about the power mode slider, not drivers; the helper passes
 it on to the CPU speed driver.
+
+
+USB speed
+---------
+The driver first connects a USB stick at high speed (480 Mbit/s). If that
+link does not hold, the stick is connected at 12 Mbit/s (about 1 MB/s)
+about 2 seconds later, without unplugging it. There are four settings of
+the USB chip to try, one per plug-in; the first one that works is kept.
+So on the first use: plug the stick in, wait 10 seconds, unplug it, wait
+10 seconds, and repeat this up to four times. Do not copy files during
+this test. The USB card in the app shows the result.
+When none of them works, USB stays at 12 Mbit/s. To repeat the test,
+switch "USB at 12 Mbit/s only" in the app's settings on and off again.
+Switched on, high speed is never tried.
 
 
 Windows power modes

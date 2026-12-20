@@ -19,13 +19,9 @@
  * and t550info says why.  Fast startup (hibernate) keeps the session, so
  * the mark stays.
  *
- * USB: a worker watches the port.  With "full speed only" (default on) it
- * sets PORTSC.PFSC before a device is reset (usbport.h), so it connects
- * without the high-speed handshake; and it records how the port changes
- * for 8 s after every plug-in (shown in the report).
+ * USB (PHY supplies, high or full speed, port trace): usb.c.
  */
 #include "plat.h"
-#include "usbport.h"
 
 #define PMIC_PON_BASE           0x000800    /* PM8916 SID 0, PON */
 #define PON_PS_HOLD_RESET_CTL   0x5A        /* [3:0] reset type */
@@ -33,21 +29,6 @@
 #define   PON_S2_RESET_EN       0x80
 #define PON_TYPE_SHUTDOWN       0x04
 #define PON_TYPE_HARD_RESET     0x07
-
-#define USB_PHYS                0x078D9000ULL
-
-/* ChipIdea registers (non-LPM layout of the MSM8916 core) */
-#define USB_SBUSCFG             0x090
-#define USB_AHBMODE             0x098
-#define USB_GENCONFIG           0x09C
-#define USB_GENCONFIG2          0x0A0
-#define USB_USBCMD              0x140
-#define USB_USBSTS              0x144
-#define USB_PORTSC              0x184
-#define USB_USBMODE             0x1A8
-#define USB_IDLE_US             100000          /* watch for a plug-in */
-#define USB_TRACE_PERIOD_US     4000            /* while tracing (rounded up to the system tick) */
-#define USB_TRACE_LEN_US        8000000
 
 DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_DEVICE_ADD PlatDeviceAdd;
@@ -83,6 +64,11 @@ static VOID RegSetDword(WDFDRIVER Driver, PCWSTR Name, ULONG Value)
     }
 }
 
+VOID PlatRegSet(PCWSTR Name, ULONG Value)
+{
+    RegSetDword(WdfGetDriver(), Name, Value);
+}
+
 /* the same, flushed to disk: the crash guard must survive a crash right after */
 static VOID RegSetDwordFlush(WDFDRIVER Driver, PCWSTR Name, ULONG Value)
 {
@@ -116,8 +102,8 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     PPLAT                        P;
     NTSTATUS                     s;
 
-    ULONG                        ocKhz = 0, ocUv = OC_DEFAULT_UV, armed = 0, fixedKhz = 800000, usbFs = 1;
-    ULONG                        crashOff = 0;
+    ULONG                        ocKhz = 0, ocUv = OC_DEFAULT_UV, armed = 0, fixedKhz = 800000;
+    ULONG                        crashOff = 0, usbFull = 0, usbTable = 0, usbFailed = 0, usbGood = 0;
     WDF_OBJECT_ATTRIBUTES        qattr;
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
@@ -140,8 +126,6 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     RtlZeroMemory(P, sizeof(*P));
     P->Device = dev;
     KeInitializeGuardedMutex(&P->Lock);
-    KeInitializeGuardedMutex(&P->UsbLock);
-    KeInitializeSpinLock(&P->UsbScLock);
     T550LogInit(&P->Log);
     P->WinMode = WINMODE_UNKNOWN;
     P->SaverOn = -1;
@@ -161,7 +145,10 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         ocUv = RegDword(key, L"OcUv", OC_DEFAULT_UV);
         armed = RegDword(key, L"OcArmed", 0);
         crashOff = RegDword(key, L"OcCrashOff", 0);
-        usbFs = RegDword(key, L"UsbForceFs", 1);
+        usbFull = RegDword(key, L"UsbFullOnly", 0);     /* up to 1.0.9: UsbForceFs, default on */
+        usbTable = RegDword(key, L"UsbHsTable", 0);
+        usbFailed = RegDword(key, L"UsbHsFailed", 0);
+        usbGood = RegDword(key, L"UsbHsGood", 0);
         WdfRegistryClose(key);
     } else {
         P->CfgMinKhz = 400000;
@@ -171,7 +158,7 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     }
     P->FixedKhz = (LONG)((fixedKhz >= 200000 && fixedKhz <= T550_OC_MAX_KHZ) ? fixedKhz : 800000);
     P->OcUv = (LONG)((ocUv >= T550_OC_MIN_UV && ocUv <= T550_OC_MAX_UV) ? ocUv : OC_DEFAULT_UV);
-    P->UsbForceFs = usbFs ? 1 : 0;
+    UsbConfig(P, usbFull, usbTable, usbFailed, usbGood);
     if (ocKhz != 0 && (ocKhz < T550_OC_MIN_KHZ || ocKhz > T550_OC_MAX_KHZ)) {
         ocKhz = 0;
     }
@@ -283,166 +270,6 @@ static const CHAR *PonTypeName(UCHAR Type)
     }
 }
 
-/* port state in words: connected, enabled, reset, suspended, change bits, line state, speed */
-static VOID UsbScWords(ULONG Sc, CHAR *Buf, size_t Len)
-{
-    static const CHAR *speed[4] = { "FS", "LS", "HS", "?" };
-    static const CHAR *line[4] = { "SE0", "K", "J", "?" };
-
-    (VOID)RtlStringCbPrintfA(Buf, Len, "%s %s%s%s%s%s line %s %s%s", (Sc & SC_CCS) ? "conn" : "----",
-                             (Sc & SC_PE) ? "en" : "--", (Sc & SC_PR) ? " RESET" : "",
-                             (Sc & SC_SUSP) ? " susp" : "", (Sc & SC_CSC) ? " csc" : "",
-                             (Sc & SC_PEC) ? " pec" : "", line[(Sc >> 10) & 3], speed[(Sc >> 26) & 3],
-                             (Sc & SC_PFSC) ? " fs-only" : "");
-}
-
-static VOID UsbStatus(PPLAT P, T550_TEXT *T)
-{
-    static const CHAR *speed[4] = { "full speed (12 Mbit/s)", "low speed (1.5 Mbit/s)", "high speed (480 Mbit/s)", "?" };
-    static const CHAR *line[4] = { "SE0", "K", "J", "?" };
-    static const CHAR *mode[4] = { "idle", "?", "device", "host" };
-    ULONG cmd, sts, sc, md, i;
-    CHAR  w[96];
-
-    if (P->Usb.Va == NULL) {
-        return;
-    }
-    cmd = T550Rd(&P->Usb, USB_USBCMD);
-    sts = T550Rd(&P->Usb, USB_USBSTS);
-    sc = T550Rd(&P->Usb, USB_PORTSC);
-    md = T550Rd(&P->Usb, USB_USBMODE);
-    if (sc & SC_CCS) {
-        T550Text(T, "USB port       : device connected, %s, %s%s%s\r\n", (sc & SC_PE) ? "enabled" : "NOT enabled",
-                 speed[(sc >> 26) & 3], (sc & SC_PFSC) ? ", full speed only" : "",
-                 (sc & SC_SUSP) ? ", suspended" : "");
-    } else {
-        T550Text(T, "USB port       : nothing connected (line %s)%s\r\n", line[(sc >> 10) & 3],
-                 (sc & SC_PHCD) ? ", PHY in low power" : "");
-    }
-    T550Text(T, "USB controller : %s mode%s, %s; usbcmd %08x usbsts %08x portsc %08x usbmode %08x\r\n",
-             mode[md & 3], (md & 0x10) ? " (streaming off)" : "", (cmd & 1) ? "running" : "stopped",
-             cmd, sts, sc, md);
-    T550Text(T, "USB vendor regs: sbuscfg %08x ahb_mode %08x genconfig %08x genconfig_2 %08x\r\n",
-             T550Rd(&P->Usb, USB_SBUSCFG), T550Rd(&P->Usb, USB_AHBMODE), T550Rd(&P->Usb, USB_GENCONFIG),
-             T550Rd(&P->Usb, USB_GENCONFIG2));
-    T550Text(T, "USB full speed : %s (port bit %s, changed %u times, refused %u)%s\r\n",
-             InterlockedCompareExchange(&P->UsbForceFs, 0, 0) ? "on - devices connect without the high-speed handshake"
-                                                              : "off - high speed allowed",
-             (sc & SC_PFSC) ? "set" : "clear", P->UsbFsWrites, P->UsbFsRefused,
-             P->UsbWorkerRunning ? "" : ", PORT WATCH NOT RUNNING");
-
-    KeAcquireGuardedMutex(&P->UsbLock);
-    if (P->UsbTraces == 0) {
-        T550Text(T, "USB trace      : nothing plugged in since Windows started\r\n");
-    } else {
-        T550Text(T, "USB trace      : plug-in %u, %u changes%s:\r\n", P->UsbTraces, P->UsbTraceN,
-                 P->UsbTracing ? " (still recording)" : " in 8 s");
-        for (i = 0; i < P->UsbTraceN && i < USB_TRACE_N; i++) {
-            UsbScWords(P->UsbTrace[i].Portsc, w, sizeof(w));
-            T550Text(T, "  +%5u ms  %s  (portsc %08x usbcmd %08x usbsts %08x)\r\n", P->UsbTrace[i].Us / 1000, w,
-                     P->UsbTrace[i].Portsc, P->UsbTrace[i].Cmd, P->UsbTrace[i].Sts);
-        }
-    }
-    KeReleaseGuardedMutex(&P->UsbLock);
-}
-
-/*
- * USB port watch (own thread, no P->Lock): the controller stays in D0 while
- * Windows runs (DSDT _S0W 0, no _PS3), so its registers can always be read.
- * PORTSC is written only when UsbFsMayWrite (usbport.h) allows it, with the
- * write-1-to-clear bits masked, so the EHCI driver's state is untouched.
- */
-static VOID UsbFsApply(PPLAT P)
-{
-    BOOLEAN want = (InterlockedCompareExchange(&P->UsbForceFs, 0, 0) != 0);
-    ULONG   md = T550Rd(&P->Usb, USB_USBMODE);
-    ULONG   sc;
-    BOOLEAN wrote = FALSE;
-    KIRQL   irql;
-
-    /* read, check and write without being preempted: usbehci changes PORTSC too */
-    KeAcquireSpinLock(&P->UsbScLock, &irql);
-    sc = T550Rd(&P->Usb, USB_PORTSC);
-    if (want != ((sc & SC_PFSC) != 0) && UsbFsMayWrite(md, sc)) {
-        T550Wr(&P->Usb, USB_PORTSC, (sc & ~(SC_W1C | SC_PFSC)) | (want ? SC_PFSC : 0));
-        sc = T550Rd(&P->Usb, USB_PORTSC);
-        wrote = TRUE;
-    }
-    KeReleaseSpinLock(&P->UsbScLock, irql);
-    if (wrote) {
-        P->UsbFsWrites++;
-        if (want != ((sc & SC_PFSC) != 0) && P->UsbFsRefused++ == 0) {
-            T550Log(&P->Log, "USB: the full-speed bit did not stick (portsc %08x)", sc);
-        }
-    }
-}
-
-static VOID UsbTick(PVOID Context)
-{
-    PPLAT     P = (PPLAT)Context;
-    ULONGLONG now = T550NowUs();
-    ULONG     cmd, sts, sc;
-
-    UsbFsApply(P);
-    cmd = T550Rd(&P->Usb, USB_USBCMD);
-    sts = T550Rd(&P->Usb, USB_USBSTS);
-    sc = T550Rd(&P->Usb, USB_PORTSC);
-
-    KeAcquireGuardedMutex(&P->UsbLock);
-    if ((sc & SC_CCS) && !P->UsbPrevCcs && !P->UsbTracing) {
-        /* plugged in: record every change for 8 s */
-        P->UsbTracing = TRUE;
-        P->UsbTraceStartUs = now;
-        P->UsbTraceN = 0;
-        P->UsbTraces++;
-        P->UsbLastSc = ~sc;
-        P->UsbLastCmd = cmd;
-        T550WorkerSetPeriod(&P->UsbWorker, USB_TRACE_PERIOD_US);
-    }
-    if (P->UsbTracing) {
-        if ((((sc ^ P->UsbLastSc) & ~SC_LS_MASK) != 0 || ((cmd ^ P->UsbLastCmd) & 0x3) != 0) &&
-            P->UsbTraceN < USB_TRACE_N) {
-            USB_TRACE_ENTRY *e = &P->UsbTrace[P->UsbTraceN];
-
-            e->Us = (ULONG)(now - P->UsbTraceStartUs);
-            e->Portsc = sc;
-            e->Cmd = cmd;
-            e->Sts = sts;
-            P->UsbTraceN++;
-        }
-        P->UsbLastSc = sc;
-        P->UsbLastCmd = cmd;
-        if (now - P->UsbTraceStartUs >= USB_TRACE_LEN_US) {
-            P->UsbTracing = FALSE;
-            T550WorkerSetPeriod(&P->UsbWorker, USB_IDLE_US);
-        }
-    }
-    P->UsbPrevCcs = sc & SC_CCS;
-    KeReleaseGuardedMutex(&P->UsbLock);
-}
-
-static VOID UsbWatchStart(PPLAT P)
-{
-    if (P->Usb.Va == NULL || P->UsbWorkerRunning) {
-        return;
-    }
-    P->UsbPrevCcs = T550Rd(&P->Usb, USB_PORTSC) & SC_CCS;     /* a device already there is not traced */
-    P->UsbTracing = FALSE;
-    if (NT_SUCCESS(T550WorkerStart(&P->UsbWorker, USB_IDLE_US, FALSE, LOW_REALTIME_PRIORITY, UsbTick, P))) {
-        P->UsbWorkerRunning = TRUE;
-    } else {
-        T550Log(&P->Log, "USB: port watch did not start");
-    }
-}
-
-static VOID UsbWatchStop(PPLAT P)
-{
-    if (P->UsbWorkerRunning) {
-        T550WorkerStop(&P->UsbWorker);
-        P->UsbWorkerRunning = FALSE;
-    }
-}
-
 /*
  * PM8916 L17 = 2.85 V supply of the accelerometer (stock DT: 8916_l17,
  * 2850000..3100000 uV, init 2850000).  Only this driver talks to the RPM,
@@ -483,9 +310,6 @@ static NTSTATUS PlatD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
             P->PonShutdown = FALSE;
         }
     }
-    if (P->Usb.Va == NULL && !NT_SUCCESS(T550MmioMap(&P->Usb, USB_PHYS, 0x1000))) {
-        RtlZeroMemory(&P->Usb, sizeof(P->Usb));
-    }
     P->OcFromUs = T550NowUs() + OC_START_DELAY_US;     /* overclock speeds only 30 s after start */
     s = DvfsInit(P);
     if (!NT_SUCCESS(s)) {
@@ -495,6 +319,7 @@ static NTSTATUS PlatD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     /* the RPM doorbell lives in the APCS block mapped by DvfsInit */
     if (P->Apcs.Va != NULL && NT_SUCCESS(RpmOpen(P))) {
         SensorRails(P);
+        UsbRails(P);
         if (P->HwOk && P->VoltOk && !P->CfgDisableTurbo) {
             DvfsInitVotes(P);
         }
@@ -538,7 +363,7 @@ static NTSTATUS PlatD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     if (action == PowerActionNone) {
         /* driver stopped or updated: release everything */
         T550SpmiClose(&P->Pon);
-        T550MmioUnmap(&P->Usb);
+        UsbRelease(P);
     }
     KeReleaseGuardedMutex(&P->Lock);
     return STATUS_SUCCESS;
@@ -561,7 +386,7 @@ static VOID PlatIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
         s = WdfRequestRetrieveOutputBuffer(Request, 256, (PVOID *)&buf, &len);
         if (NT_SUCCESS(s)) {
             T550TextInit(&t, buf, len);
-            T550Text(&t, "T550 CPU speed driver 1.1 (overclock, power modes, USB watch)\r\n");
+            T550Text(&t, "T550 CPU speed driver 1.2 (overclock, power modes, USB speed)\r\n");
             if (g_Disabled) {
                 T550Text(&t, "DISABLED in the registry.\r\n");
             }
@@ -671,8 +496,12 @@ static VOID PlatIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                     break;
                 }
                 InterlockedExchange(&P->UsbForceFs, in->Value);
-                RegSetDword(drv, L"UsbForceFs", (ULONG)in->Value);
-                T550Log(&P->Log, "USB full speed only %s (from the next plug-in)", in->Value ? "on" : "off");
+                RegSetDword(drv, L"UsbFullOnly", (ULONG)in->Value);
+                if (in->Value == 0) {
+                    InterlockedExchange(&P->UsbRetest, 1);      /* test high speed again from the start */
+                }
+                T550Log(&P->Log, "USB: %s (from the next plug-in)",
+                        in->Value ? "full speed only" : "high speed is tested again");
                 break;
             default:
                 s = STATUS_INVALID_PARAMETER;
