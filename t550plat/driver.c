@@ -20,11 +20,12 @@
  * the mark stays.
  *
  * USB: a worker watches the port.  With "full speed only" (default on) it
- * sets PORTSC.PFSC while nothing is plugged in, so the next device connects
+ * sets PORTSC.PFSC before a device is reset (usbport.h), so it connects
  * without the high-speed handshake; and it records how the port changes
  * for 8 s after every plug-in (shown in the report).
  */
 #include "plat.h"
+#include "usbport.h"
 
 #define PMIC_PON_BASE           0x000800    /* PM8916 SID 0, PON */
 #define PON_PS_HOLD_RESET_CTL   0x5A        /* [3:0] reset type */
@@ -44,17 +45,6 @@
 #define USB_USBSTS              0x144
 #define USB_PORTSC              0x184
 #define USB_USBMODE             0x1A8
-#define   SC_CCS                0x00000001
-#define   SC_CSC                0x00000002      /* write 1 to clear */
-#define   SC_PE                 0x00000004
-#define   SC_PEC                0x00000008      /* write 1 to clear */
-#define   SC_OCC                0x00000020      /* write 1 to clear */
-#define   SC_SUSP               0x00000080
-#define   SC_PR                 0x00000100
-#define   SC_LS_MASK            0x00000C00
-#define   SC_PHCD               0x00800000
-#define   SC_PFSC               0x01000000      /* force full speed: no chirp */
-#define   SC_W1C                (SC_CSC | SC_PEC | SC_OCC)
 #define USB_IDLE_US             100000          /* watch for a plug-in */
 #define USB_TRACE_PERIOD_US     4000            /* while tracing (rounded up to the system tick) */
 #define USB_TRACE_LEN_US        8000000
@@ -334,10 +324,10 @@ static VOID UsbStatus(PPLAT P, T550_TEXT *T)
     T550Text(T, "USB vendor regs: sbuscfg %08x ahb_mode %08x genconfig %08x genconfig_2 %08x\r\n",
              T550Rd(&P->Usb, USB_SBUSCFG), T550Rd(&P->Usb, USB_AHBMODE), T550Rd(&P->Usb, USB_GENCONFIG),
              T550Rd(&P->Usb, USB_GENCONFIG2));
-    T550Text(T, "USB full speed : %s (port bit %s, set %u times)%s\r\n",
+    T550Text(T, "USB full speed : %s (port bit %s, changed %u times, refused %u)%s\r\n",
              InterlockedCompareExchange(&P->UsbForceFs, 0, 0) ? "on - devices connect without the high-speed handshake"
                                                               : "off - high speed allowed",
-             (sc & SC_PFSC) ? "set" : "clear", P->UsbFsWrites,
+             (sc & SC_PFSC) ? "set" : "clear", P->UsbFsWrites, P->UsbFsRefused,
              P->UsbWorkerRunning ? "" : ", PORT WATCH NOT RUNNING");
 
     KeAcquireGuardedMutex(&P->UsbLock);
@@ -358,29 +348,44 @@ static VOID UsbStatus(PPLAT P, T550_TEXT *T)
 /*
  * USB port watch (own thread, no P->Lock): the controller stays in D0 while
  * Windows runs (DSDT _S0W 0, no _PS3), so its registers can always be read.
- * PORTSC is written only while nothing is connected and no reset runs, with
- * the write-1-to-clear bits masked, so the EHCI driver's state is untouched.
+ * PORTSC is written only when UsbFsMayWrite (usbport.h) allows it, with the
+ * write-1-to-clear bits masked, so the EHCI driver's state is untouched.
  */
+static VOID UsbFsApply(PPLAT P)
+{
+    BOOLEAN want = (InterlockedCompareExchange(&P->UsbForceFs, 0, 0) != 0);
+    ULONG   md = T550Rd(&P->Usb, USB_USBMODE);
+    ULONG   sc;
+    BOOLEAN wrote = FALSE;
+    KIRQL   irql;
+
+    /* read, check and write without being preempted: usbehci changes PORTSC too */
+    KeRaiseIrql(DISPATCH_LEVEL, &irql);
+    sc = T550Rd(&P->Usb, USB_PORTSC);
+    if (want != ((sc & SC_PFSC) != 0) && UsbFsMayWrite(md, sc)) {
+        T550Wr(&P->Usb, USB_PORTSC, (sc & ~(SC_W1C | SC_PFSC)) | (want ? SC_PFSC : 0));
+        sc = T550Rd(&P->Usb, USB_PORTSC);
+        wrote = TRUE;
+    }
+    KeLowerIrql(irql);
+    if (wrote) {
+        P->UsbFsWrites++;
+        if (want != ((sc & SC_PFSC) != 0) && P->UsbFsRefused++ == 0) {
+            T550Log(&P->Log, "USB: the full-speed bit did not stick (portsc %08x)", sc);
+        }
+    }
+}
+
 static VOID UsbTick(PVOID Context)
 {
     PPLAT     P = (PPLAT)Context;
     ULONGLONG now = T550NowUs();
-    ULONG     cmd, sts, sc, md;
+    ULONG     cmd, sts, sc;
 
+    UsbFsApply(P);
     cmd = T550Rd(&P->Usb, USB_USBCMD);
     sts = T550Rd(&P->Usb, USB_USBSTS);
     sc = T550Rd(&P->Usb, USB_PORTSC);
-    md = T550Rd(&P->Usb, USB_USBMODE);
-
-    if ((md & 3) == 3 && (cmd & 1) && !(sc & (SC_CCS | SC_PR))) {
-        BOOLEAN want = (InterlockedCompareExchange(&P->UsbForceFs, 0, 0) != 0);
-
-        if (want != ((sc & SC_PFSC) != 0)) {
-            T550Wr(&P->Usb, USB_PORTSC, (sc & ~(SC_W1C | SC_PFSC)) | (want ? SC_PFSC : 0));
-            sc = T550Rd(&P->Usb, USB_PORTSC);
-            P->UsbFsWrites++;
-        }
-    }
 
     KeAcquireGuardedMutex(&P->UsbLock);
     if ((sc & SC_CCS) && !P->UsbPrevCcs && !P->UsbTracing) {

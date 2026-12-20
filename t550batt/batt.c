@@ -22,6 +22,7 @@
  *   - USB-OTG power hot-plug: 5 V on when an OTG adapter is plugged in,
  *     off when it is removed (port of the UEFI UsbHostDxe monitor)
  */
+#include <ntifs.h>          /* SeTokenIsAdmin; must come before ntddk.h */
 #include "../common/t550hw.h"
 #include <batclass.h>
 #include <initguid.h>
@@ -251,9 +252,9 @@ static BOOLEAN FgPoll(PBATT B, BOOLEAN Full)
     }
     /*
      * Bst ("battery absent" from the gauge's thermistor input).  Samsung uses
-     * it only to skip the temperature reading; it is set on this tablet
-     * while the charger is plugged in, so it never decides presence here
-     * (1.0.6 did, and Windows showed a crossed-out battery while charging).
+     * it only to skip the temperature reading; it never decides presence here.
+     * (Not the cause of the crossed-out battery icon: the 1.0.7 reports show
+     * Bst 0 while charging.  Most likely it was the access rights, see the INF.)
      */
     B->Absent = (v & 0x0008) ? TRUE : FALSE;
     if (!NT_SUCCESS(FgRead16(B, FG_REPSOC, &v))) {
@@ -1107,10 +1108,36 @@ static NTSTATUS BattDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     return WdfIoQueueCreate(dev, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
 }
 
+/* runs in the caller's context (IRP preprocess callback) */
+static BOOLEAN CallerIsAdmin(PIRP Irp)
+{
+    SECURITY_SUBJECT_CONTEXT ctx;
+    BOOLEAN                  admin;
+
+    if (Irp->RequestorMode == KernelMode) {
+        return TRUE;
+    }
+    SeCaptureSubjectContext(&ctx);
+    SeLockSubjectContext(&ctx);
+    admin = SeTokenIsAdmin(SeQuerySubjectContextToken(&ctx));
+    SeUnlockSubjectContext(&ctx);
+    SeReleaseSubjectContext(&ctx);
+    return admin;
+}
+
 static NTSTATUS BattWdmDeviceControl(WDFDEVICE Device, PIRP Irp)
 {
     PBATT    B = BattGet(Device);
     NTSTATUS s = STATUS_NOT_SUPPORTED;
+
+    /* every user may open the battery (see the INF), only administrators may change settings */
+    if (IoGetCurrentIrpStackLocation(Irp)->Parameters.DeviceIoControl.IoControlCode == IOCTL_T550_SET_VALUE &&
+        !CallerIsAdmin(Irp)) {
+        Irp->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_ACCESS_DENIED;
+    }
 
     WdfWaitLockAcquire(B->ClassLock, NULL);
     if (B->ClassHandle != NULL) {

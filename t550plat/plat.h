@@ -284,6 +284,7 @@ typedef struct _PLAT {
     BOOLEAN          UsbWorkerRunning;
     volatile LONG    UsbForceFs;
     ULONG            UsbFsWrites;
+    ULONG            UsbFsRefused;  /* the bit did not read back as written */
     ULONG            UsbPrevCcs;
     ULONG            UsbTraces;     /* plug-ins traced */
     ULONG            UsbTraceN;

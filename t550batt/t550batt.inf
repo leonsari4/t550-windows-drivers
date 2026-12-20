@@ -37,7 +37,11 @@ t550batt.sys
 AddReg = Dev_HW_AddReg
 
 [Dev_HW_AddReg]
-HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+; Everybody may open the battery, as in Microsoft's simbatt sample (all users and
+; app containers): the taskbar runs without administrator rights and could not open
+; it (most likely why it showed "no battery" while the charger was plugged in).  Changing
+; driver settings still needs an administrator (checked in batt.c).
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)(A;;GA;;;S-1-15-2-1)"
 
 [Dev_Install.NT.Services]
 AddService = t550batt, 0x00000002, Dev_Service

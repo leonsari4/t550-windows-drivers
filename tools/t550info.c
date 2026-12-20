@@ -18,7 +18,8 @@
  * The values come from the drivers' status texts (IOCTL_T550_GET_STATUS,
  * "Key            : value" lines), the driver versions from the device
  * nodes.  Needs administrator rights (the driver devices are open to SYSTEM
- * and Administrators only).  Native ARM64 Win32, no runtime DLLs.
+ * and Administrators only; the battery can be opened by everybody, but only
+ * administrators can change its settings).  Native ARM64 Win32, no runtime DLLs.
  */
 #define WIN32_LEAN_AND_MEAN
 #ifndef UNICODE
@@ -852,6 +853,158 @@ static const char *Narrow(const wchar_t *W)
     return b;
 }
 
+/* {72631e54-78a4-11d0-bcf7-00aa00b7b32a} GUID_DEVICE_BATTERY */
+static const GUID g_GuidBattery = {0x72631e54, 0x78a4, 0x11d0, {0xbc, 0xf7, 0x00, 0xaa, 0x00, 0xb7, 0xb3, 0x2a}};
+
+/* can the taskbar (Explorer, no administrator rights) open Windows' battery device? */
+static void ApBatteryAccess(void)
+{
+    wchar_t list[2048];
+    HWND    shell = GetShellWindow();
+    DWORD   pid = 0, err = 0;
+    HANDLE  proc, tok = NULL, h;
+    BOOL    tested = FALSE;
+
+    list[0] = 0;
+    if (CM_Get_Device_Interface_ListW((LPGUID)&g_GuidBattery, NULL, list, ARRAYSIZE(list),
+                                      CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS || list[0] == 0) {
+        Ap("Taskbar access : Windows has NO battery device\r\n");
+        return;
+    }
+    if (shell != NULL) {
+        GetWindowThreadProcessId(shell, &pid);
+    }
+    proc = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : NULL;
+    if (proc != NULL) {
+        if (OpenProcessToken(proc, TOKEN_QUERY | TOKEN_DUPLICATE, &tok)) {
+            if (ImpersonateLoggedOnUser(tok)) {
+                h = CreateFileW(list, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                OPEN_EXISTING, 0, NULL);
+                err = (h == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+                if (h != INVALID_HANDLE_VALUE) {
+                    CloseHandle(h);
+                }
+                RevertToSelf();
+                tested = TRUE;
+            }
+            CloseHandle(tok);
+        }
+        CloseHandle(proc);
+    }
+    if (!tested) {
+        Ap("Taskbar access : not tested\r\n");
+    } else if (err == 0) {
+        Ap("Taskbar access : the taskbar can open the battery\r\n");
+    } else {
+        Ap("Taskbar access : the taskbar can NOT open the battery (error %lu)\r\n", err);
+    }
+}
+
+static long RegLong(const wchar_t *Path, const wchar_t *Name)
+{
+    DWORD v = 0, size = sizeof(v);
+
+    return RegGetValueW(HKEY_LOCAL_MACHINE, Path, Name, RRF_RT_REG_DWORD, NULL, &v, &size) == ERROR_SUCCESS ? (long)v : -1;
+}
+
+static const char *ServiceState(const wchar_t *Name)
+{
+    SC_HANDLE      scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), svc;
+    SERVICE_STATUS st;
+    const char    *r = "missing";
+
+    if (scm == NULL) {
+        return "?";
+    }
+    svc = OpenServiceW(scm, Name, SERVICE_QUERY_STATUS);
+    if (svc != NULL) {
+        r = !QueryServiceStatus(svc, &st) ? "?" : st.dwCurrentState == SERVICE_RUNNING ? "running" : "not running";
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return r;
+}
+
+/* the Windows side of the battery icon and of automatic rotation */
+static void ApWindows(void)
+{
+    typedef BOOL(WINAPI * GETAR)(int *);
+    typedef int(WINAPI * GETROLE)(ULONG);
+    static const struct {
+        int         Bit;
+        const char *Text;
+    } ar[] = {{0x01, "switched off (rotation lock)"}, {0x02, "held back by an app"}, {0x04, "remote session"},
+              {0x08, "several screens"},              {0x10, "NO SENSOR"},           {0x20, "NOT SUPPORTED"},
+              {0x40, "docked"},                       {0x80, "laptop mode"}};
+    static const wchar_t *arKey = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AutoRotation";
+    SYSTEM_POWER_STATUS   ps;
+    GETAR                 getAr;
+    GETROLE               getRole;
+    HMODULE               pwr;
+    DEVMODEW              cur, t;
+    LONG                  res[4] = {0};
+    int                   state = 0, role = -1, i;
+
+    Ap("===== What Windows sees =====\r\n");
+    if (GetSystemPowerStatus(&ps)) {
+        Ap("Battery icon   : %s, battery flag %u (%s%s), %u %%\r\n",
+           ps.ACLineStatus == 1 ? "plugged in" : ps.ACLineStatus == 0 ? "on battery" : "power source unknown",
+           ps.BatteryFlag,
+           ps.BatteryFlag == 255 ? "unknown" : (ps.BatteryFlag & 128) ? "NO BATTERY" : "battery present",
+           (ps.BatteryFlag != 255 && (ps.BatteryFlag & 8)) ? ", charging" : "", ps.BatteryLifePercent);
+    }
+    ApBatteryAccess();
+
+    getAr = (GETAR)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetAutoRotationState");
+    if (getAr != NULL && getAr(&state)) {
+        Ap("Auto-rotation  : state 0x%02x:%s", state, state == 0 ? " on" : "");
+        for (i = 0; i < (int)ARRAYSIZE(ar); i++) {
+            if (state & ar[i].Bit) {
+                Ap(" %s;", ar[i].Text);
+            }
+        }
+        Ap("\r\n");
+    } else {
+        Ap("Auto-rotation  : state unknown (error %lu)\r\n", GetLastError());
+    }
+    Ap("Rotation keys  : Enable %ld, SensorPresent %ld, SlateEnable %ld, LastOrientation %ld (-1 = not set)\r\n",
+       RegLong(arKey, L"Enable"), RegLong(arKey, L"SensorPresent"), RegLong(arKey, L"SlateEnable"),
+       RegLong(arKey, L"LastOrientation"));
+    pwr = LoadLibraryExW(L"powrprof.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (pwr != NULL) {
+        getRole = (GETROLE)(void *)GetProcAddress(pwr, "PowerDeterminePlatformRoleEx");
+        if (getRole != NULL) {
+            role = getRole(2);      /* POWER_PLATFORM_ROLE_V2: 8 = slate */
+        }
+        FreeLibrary(pwr);
+    }
+    Ap("Device type    : power role %d (8 = tablet), %s mode (registry %ld), %s, %d screen(s)\r\n", role,
+       GetSystemMetrics(SM_CONVERTIBLESLATEMODE) ? "laptop" : "tablet",
+       RegLong(L"SYSTEM\\CurrentControlSet\\Control\\PriorityControl", L"ConvertibleSlateMode"),
+       GetSystemMetrics(SM_SYSTEMDOCKED) ? "docked" : "not docked", GetSystemMetrics(SM_CMONITORS));
+    Ap("Services       : SensorService %s, SensrSvc %s, SensorDataService %s\r\n", ServiceState(L"SensorService"),
+       ServiceState(L"SensrSvc"), ServiceState(L"SensorDataService"));
+
+    /* would the display driver turn the picture?  (test only, nothing changes) */
+    memset(&cur, 0, sizeof(cur));
+    cur.dmSize = sizeof(cur);
+    if (EnumDisplaySettingsExW(NULL, ENUM_CURRENT_SETTINGS, &cur, 0)) {
+        for (i = 0; i < 4; i++) {
+            t = cur;
+            if (((DWORD)i ^ cur.dmDisplayOrientation) & 1) {
+                t.dmPelsWidth = cur.dmPelsHeight;
+                t.dmPelsHeight = cur.dmPelsWidth;
+            }
+            t.dmDisplayOrientation = (DWORD)i;
+            t.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION;
+            res[i] = ChangeDisplaySettingsExW(NULL, &t, NULL, CDS_TEST, NULL);
+        }
+        Ap("Display turns  : now %lu; 0: %ld, 90: %ld, 180: %ld, 270: %ld (0 = possible)\r\n",
+           (ULONG)cur.dmDisplayOrientation * 90, res[0], res[1], res[2], res[3]);
+    }
+    Ap("\r\n");
+}
+
 static void BuildReport(void)
 {
     SYSTEMTIME st;
@@ -871,6 +1024,7 @@ static void BuildReport(void)
     Ap("Firmware: %s | device: %s\r\n", Narrow(g_Sys.Firmware), Narrow(g_Sys.Device));
     Ap("Memory: %s | running for %s | %lu cores\r\n", Narrow(mem), Narrow(up), g_Sys.Cores);
     Ap("(hold Volume Up while Windows starts to boot without these drivers)\r\n\r\n");
+    ApWindows();
     for (i = 0; i < NDRV; i++) {
         DrvState(i, state, ARRAYSIZE(state), &c);
         Ap("===== %s (%s) - driver %s - %s =====\r\n", Narrow(g_Drv[i].Name), Narrow(g_Drv[i].Service),

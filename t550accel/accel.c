@@ -366,8 +366,12 @@ static VOID SendLater(PACCEL A)
 
 static BOOLEAN Wanted(const PROPS *Pr)
 {
-    /* reporting events (all / threshold, with or without wake) and full power */
-    return (Pr->ReportingState != 0 && Pr->ReportingState != 3) && (Pr->PowerState == 0 || Pr->PowerState == 1);
+    /*
+     * Reporting events (all / threshold, with or without wake).  Windows sets
+     * full power together with it (HID Sensors Usages, "Power State"), so any
+     * power state but "off" (5) will do.
+     */
+    return Pr->ReportingState != 0 && Pr->ReportingState != 3 && Pr->PowerState != 5;
 }
 
 static VOID AccelTick(PVOID Context)
@@ -376,6 +380,7 @@ static VOID AccelTick(PVOID Context)
     ULONGLONG now = T550NowUs();
     ULONG     period;
     PROPS     pr;
+    BOOLEAN   wanted;
 
     KeAcquireGuardedMutex(&A->Lock);
     TakeProps(A, &pr);
@@ -385,7 +390,13 @@ static VOID AccelTick(PVOID Context)
                 /* every 3 s for 10 minutes, then every 30 s (its supply comes from t550plat) */
                 A->RetryAtUs = now + (A->Tries < 200 ? 3000000 : 30000000);
             } else {
-                (VOID)SetSensorState(A, STATE_READY);
+                /*
+                 * Windows may have read "initializing" already: tell it, also
+                 * while it wants no data (a state change is not a data event).
+                 */
+                if (SetSensorState(A, STATE_READY)) {
+                    SendInput(A, EVENT_STATE_CHANGED);
+                }
                 pr.SendNext = TRUE;
             }
         }
@@ -396,7 +407,8 @@ static VOID AccelTick(PVOID Context)
         T550WorkerSetPeriod(&A->Worker, 500000);
         return;
     }
-    if (!Wanted(&pr)) {
+    wanted = Wanted(&pr);
+    if (pr.PowerState == 5) {
         if (A->Active) {
             (VOID)ChipOn(A, FALSE);
         }
@@ -428,8 +440,13 @@ static VOID AccelTick(PVOID Context)
         y = A->WinY;
         z = A->WinZ;
         KeReleaseSpinLock(&A->PropLock, irql);
-        if (pr.SendNext || pr.ReportingState == 1 || pr.ReportingState == 4 ||
-            T550_ABS(x - A->LastX) >= sens || T550_ABS(y - A->LastY) >= sens || T550_ABS(z - A->LastZ) >= sens) {
+        if (!wanted) {
+            if (pr.SendNext) {
+                SendLater(A);
+            }
+        } else if (pr.SendNext || pr.ReportingState == 1 || pr.ReportingState == 4 ||
+                   T550_ABS(x - A->LastX) >= sens || T550_ABS(y - A->LastY) >= sens ||
+                   T550_ABS(z - A->LastZ) >= sens) {
             SendInput(A, EVENT_DATA_UPDATED);
         }
     } else {
@@ -445,6 +462,13 @@ static VOID AccelTick(PVOID Context)
             A->RetryAtUs = now + 1000000;
             T550I2cRecover(&A->Bus);
         }
+    }
+    if (!wanted) {
+        /*
+         * Low power without events: Windows may still poll (Get Input), so
+         * keep a current sample, slowly.  Nothing is sent.
+         */
+        pr.IntervalMs = 500;
     }
     period = max(min(pr.IntervalMs, 1000u), 20u) * 1000;
     KeReleaseGuardedMutex(&A->Lock);
@@ -472,7 +496,7 @@ static VOID FillFeature(PACCEL A, FEATURE_REPORT *F)
 static VOID AccelGetFeature(PVOID Ctx, VHFOPERATIONHANDLE Op, PVOID OpCtx, PHID_XFER_PACKET Pkt)
 {
     PACCEL         A = (PACCEL)Ctx;
-    FEATURE_REPORT f;
+    FEATURE_REPORT f = {0};
     NTSTATUS       s = STATUS_INVALID_PARAMETER;
     KIRQL          irql;
 
@@ -533,7 +557,7 @@ static VOID AccelSetFeature(PVOID Ctx, VHFOPERATIONHANDLE Op, PVOID OpCtx, PHID_
 static VOID AccelGetInput(PVOID Ctx, VHFOPERATIONHANDLE Op, PVOID OpCtx, PHID_XFER_PACKET Pkt)
 {
     PACCEL       A = (PACCEL)Ctx;
-    INPUT_REPORT r;
+    INPUT_REPORT r = {0};
     NTSTATUS     s = STATUS_INVALID_PARAMETER;
     KIRQL        irql;
 
