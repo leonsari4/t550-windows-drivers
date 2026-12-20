@@ -5,7 +5,7 @@ Drivers for Windows 10 ARM64 on the Samsung Galaxy Tab A 9.7 (SM-T550),
 booted through lk2nd and the T550 UEFI firmware.
 
 Needs: T550 UEFI firmware v0.58 or newer (it adds the six driver devices;
-with v0.57 everything except the built-in screen driver works).
+with v0.57 everything except rotation works).
 The drivers, the T550 Drivers app and the installer always have the same
 version number (shown in the app and in Settings > Apps).
 
@@ -47,9 +47,11 @@ t550batt   Battery percent, charging state and time left in the taskbar.
            adapter is unplugged.
 t550accel  Rotation sensor: the screen turns with the tablet, unless the
            rotation lock in the action center is on.
-t550disp   Built-in screen: tells Windows that the screen is part of the
-           tablet, which it needs before it turns the picture by itself.
-           Display only: no 3D or video acceleration yet.
+           Also reads the light sensor for Windows (approximate lux). It
+           does not change the brightness by itself yet.
+t550disp   Spare driver for the built-in screen. Windows normally keeps
+           its own screen driver, and rotation works with that as long
+           as the firmware is v0.58 or newer.
 
 
 The T550 Drivers app
@@ -64,6 +66,11 @@ administrator rights).
              touch key, charging, OTG power, USB speed, rotation fix.
   Report     everything as text: "Copy" or "Save on the desktop" for a
              bug report.
+
+"Test the GPU" (Settings > Help) switches the graphics chip on for a moment
+and reads its ID. It makes nothing faster yet. The tablet may freeze: save
+your work first. If it freezes, hold the power button until it restarts and
+save a report; it shows where the test stopped.
 
 If the screen rotates the wrong way, pick another "Rotation fix" entry
 (try "1: upside down" first).
