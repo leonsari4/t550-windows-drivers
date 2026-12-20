@@ -89,8 +89,8 @@
 #define CHG_DTLS_DONE   4
 
 /* stock DT battery node */
-#define RECHARGE_MV         4230    /* recharge_condition_vcell */
-#define RECHARGE_SWELL_MV   3950    /* swelling_*_rechg_voltage */
+#define RECHARGE_MV         4230u   /* recharge_condition_vcell */
+#define RECHARGE_SWELL_MV   3950u   /* swelling_*_rechg_voltage */
 #define SWELL_HOT_BLOCK     410     /* 0.1 C: swelling_high_temp_block */
 #define SWELL_HOT_RECOV     390
 #define SWELL_COLD_BLOCK    150     /* swelling_low_temp_block_1st */
