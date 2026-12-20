@@ -1,0 +1,50 @@
+; t550disp.inf - SM-T550 built-in screen
+; Part of T550-Drivers-Setup.exe (Windows 10 ARM64 on the Samsung SM-T550).
+; Needs firmware v0.58 or newer (ACPI device T5500006). Hold Volume Up while Windows
+; starts (from the Windows logo on) to keep every T550 driver from loading: Windows
+; then uses its basic display driver.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = t550disp.cat
+DriverVer   = 12/20/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+t550disp.sys = 1,,
+
+[Manufacturer]
+%ProviderName% = T550,NTarm64
+
+[T550.NTarm64]
+%DeviceDesc% = Dev_Install, ACPI\T5500006
+
+[Dev_Install.NT]
+CopyFiles = Dev_CopyFiles
+
+[Dev_CopyFiles]
+t550disp.sys
+
+[Dev_Install.NT.Services]
+AddService = t550disp, 0x00000002, Dev_Service
+
+[Dev_Service]
+DisplayName   = %DeviceDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 0               ; SERVICE_ERROR_IGNORE: Windows falls back to its basic display driver
+ServiceBinary = %13%\t550disp.sys
+
+[Strings]
+ProviderName = "T550 Windows Project"
+DiskName     = "T550 Drivers"
+DeviceDesc   = "SM-T550 built-in screen"

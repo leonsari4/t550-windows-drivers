@@ -14,6 +14,7 @@ app (status and settings). Download it from [Releases](../../releases).
 | `t550keys` | Volume keys, Home = Windows key. The power key and the cover turn the screen off and on. |
 | `t550batt` | Battery level and time left, charging like Android (4.30 V, Samsung's temperature rules), power for USB devices on an OTG adapter with hot-plug. |
 | `t550accel` | Rotation sensor: the screen turns with the tablet (unless the rotation lock is on). |
+| `t550disp` | Built-in screen (display only, no 3D yet): needed for auto-rotation. Needs firmware v0.58. |
 | `t550info` | The **T550 Drivers** app: overview (CPU speed graph, load per core, battery, USB, rotation, system, every driver's state), settings with the overclock sliders, and a report to copy or save. Also the **T550 power mode helper** service (`t550info.exe /service`), which passes the Windows power mode to `t550plat`. |
 
 ## Install
@@ -96,6 +97,7 @@ the drivers moved here; their tags point at the same source.
 | `t550keys/` | Volume keys, Home key, power key, cover (Hall sensor), LP8558 backlight |
 | `t550batt/` | MAX77849 fuel gauge, charger and MUIC; Windows battery; OTG power |
 | `t550accel/` | LIS2HH12 accelerometer for screen rotation |
+| `t550disp/` | Display-only WDDM driver on the firmware's picture memory |
 | `tools/` | `t550info.c` (app and power mode helper), `setup.c` (installer), `guidcheck.c` (checks the power setting GUIDs against the Windows SDK during the build), icon, resources, build script |
 
 ## Not included yet

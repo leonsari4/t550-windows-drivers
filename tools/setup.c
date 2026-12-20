@@ -8,7 +8,7 @@
  *      certificate that is not yet valid
  *   3. turns Windows test signing on (bcdedit), needed for self-signed
  *      kernel drivers; takes effect after a restart
- *   4. installs the five driver packages (pnputil /add-driver /install)
+ *   4. installs the six driver packages (pnputil /add-driver /install)
  *   5. adds "T550 Drivers" (t550info.exe) to the Start menu and the
  *      desktop, and "SM-T550 Drivers" to Settings > Apps (uninstall)
  *   6. installs and starts the "T550 power mode helper" service
@@ -56,9 +56,10 @@ typedef struct {
 #include "version.h"    /* T550_VERSION */
 #include "files.h"      /* g_Files[] */
 
-static const wchar_t *g_Drivers[] = {L"t550plat", L"t550touch", L"t550keys", L"t550batt", L"t550accel"};
+static const wchar_t *g_Drivers[] = {L"t550plat", L"t550touch", L"t550keys", L"t550batt", L"t550accel", L"t550disp"};
 static const wchar_t *g_DriverNames[] = {L"CPU speed driver", L"Touchscreen driver", L"Buttons driver",
-                                         L"Battery and USB driver", L"Rotation sensor driver"};
+                                         L"Battery and USB driver", L"Rotation sensor driver",
+                                         L"Built-in screen driver"};
 #define NDRIVERS (sizeof(g_Drivers) / sizeof(g_Drivers[0]))
 #define CERT_SUBJECT L"T550 Windows Drivers (test)"
 #define UNINSTALL_KEY L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\T550Drivers"
@@ -794,7 +795,8 @@ static DWORD WINAPI InstallWorker(LPVOID Param)
             swprintf(line, ARRAYSIZE(line), L"installed");
         } else if (code == 259) {
             st = ST_WARN;
-            swprintf(line, ARRAYSIZE(line), L"added, but no device (firmware v0.57?)");
+            swprintf(line, ARRAYSIZE(line), L"added, but no device (needs firmware %s)",
+                     wcscmp(g_Drivers[i], L"t550disp") ? L"v0.57" : L"v0.58");
         } else {
             st = ST_FAIL;
             if (code == RUN_TIMEOUT) {
@@ -1031,7 +1033,7 @@ static void PaintWelcome(HDC Dc, int W, int Y)
         Txt(Dc, g_FHead, COL_TEXT, x, y, w, S(30), L"Remove the SM-T550 drivers", DT_LEFT | DT_VCENTER);
         y += S(40);
         Txt(Dc, g_FText, COL_TEXT, x, y, w, S(120),
-            L"This removes the five T550 drivers, their certificate, the T550 Drivers app and its shortcuts. "
+            L"This removes the six T550 drivers, their certificate, the T550 Drivers app and its shortcuts. "
             L"Windows keeps running from the SD card, but without CPU speed control, touch, battery level, "
             L"buttons and rotation until the drivers are installed again.",
             DT_LEFT | DT_WORDBREAK);
