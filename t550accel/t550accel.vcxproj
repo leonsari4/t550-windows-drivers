@@ -57,6 +57,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="accel.c" />
+    <ClCompile Include="als.c" />
     <ClCompile Include="..\common\t550hw.c" />
     <ClCompile Include="..\common\spmi.c" />
     <ClCompile Include="..\common\bbi2c.c" />

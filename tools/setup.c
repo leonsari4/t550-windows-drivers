@@ -795,8 +795,13 @@ static DWORD WINAPI InstallWorker(LPVOID Param)
             swprintf(line, ARRAYSIZE(line), L"installed");
         } else if (code == 259) {
             st = ST_WARN;
-            swprintf(line, ARRAYSIZE(line), L"added, but no device (needs firmware %s)",
-                     wcscmp(g_Drivers[i], L"t550disp") ? L"v0.57" : L"v0.58");
+            if (wcscmp(g_Drivers[i], L"t550disp") == 0) {
+                /* also 259 when Windows prefers Microsoft's own driver for the screen device */
+                st = ST_OK;
+                swprintf(line, ARRAYSIZE(line), L"added as a spare; Windows keeps its own screen driver");
+            } else {
+                swprintf(line, ARRAYSIZE(line), L"added, but no device (needs firmware v0.57)");
+            }
         } else {
             st = ST_FAIL;
             if (code == RUN_TIMEOUT) {

@@ -126,6 +126,7 @@ typedef struct {
     BOOL           Disabled;    /* "DISABLED in the registry" */
     BOOL           Present;     /* ACPI device present */
     BOOL           Started;
+    BOOL           Other;       /* the device runs with another driver (Microsoft's) */
     ULONG          Problem;     /* device manager problem code, 0 = none */
     wchar_t        Ver[48];
 } DRV;
@@ -371,6 +372,7 @@ static void ReadDevNodes(void)
     for (i = 0; i < NDRV; i++) {
         g_Drv[i].Present = FALSE;
         g_Drv[i].Started = FALSE;
+        g_Drv[i].Other = FALSE;
         g_Drv[i].Problem = 0;
         g_Drv[i].Ver[0] = 0;
         if (g_Drv[i].Guid == NULL) {
@@ -402,7 +404,14 @@ static void ReadDevNodes(void)
                         g_Drv[i].Started = (st & DN_STARTED) != 0;
                         g_Drv[i].Problem = (st & DN_HAS_PROBLEM) ? prob : 0;
                         if (g_Drv[i].Guid == NULL) {
+                            wchar_t svc[64] = L"";
+                            ULONG   ssize = sizeof(svc) - sizeof(wchar_t);
+
                             g_Drv[i].Running = g_Drv[i].Started && g_Drv[i].Problem == 0;
+                            if (CM_Get_DevNode_Registry_PropertyW(dn, CM_DRP_SERVICE, NULL, svc, &ssize, 0) ==
+                                CR_SUCCESS) {
+                                g_Drv[i].Other = _wcsicmp(svc, g_Drv[i].Service) != 0;
+                            }
                         }
                     }
                     if (CM_Get_DevNode_PropertyW(dn, &DEVPKEY_Device_DriverVersion, &type, (PBYTE)g_Drv[i].Ver,
@@ -443,7 +452,7 @@ static void DrvState(int I, wchar_t *Out, size_t Len, COLORREF *C)
         wcscpy_s(Out, Len, L"switched off in the registry");
         *C = COL_OFF;
     } else if (d->Running) {
-        wcscpy_s(Out, Len, L"running");
+        wcscpy_s(Out, Len, d->Other ? L"running (Microsoft's driver)" : L"running");
         *C = COL_OK;
     } else if (!d->Present) {
         swprintf(Out, Len, L"no device (firmware older than %s, or Volume Up held at start)",

@@ -22,6 +22,7 @@
 #include <initguid.h>
 #include "../common/t550ioctl.h"
 #include "../common/t550vhf.h"
+#include "als.h"
 
 #define GPIO_SDA        6
 #define GPIO_SCL        7
@@ -213,6 +214,8 @@ typedef struct _ACCEL {
     LONG             RawX, RawY, RawZ;      /* chip, milli-g (Lock) */
     SHORT            LastX, LastY, LastZ;   /* last sent (worker) */
     ULONG            Reports, Reads;
+
+    ALS              Als;           /* light sensor on the same bus */
 } ACCEL, *PACCEL;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(ACCEL, AccelGet)
@@ -403,9 +406,8 @@ static BOOLEAN Wanted(const PROPS *Pr)
            Pr->PowerState != POWER_OFF;
 }
 
-static VOID AccelTick(PVOID Context)
+static VOID AccelTickAxes(PACCEL A)
 {
-    PACCEL    A = (PACCEL)Context;
     ULONGLONG now = T550NowUs();
     ULONG     period;
     PROPS     pr;
@@ -502,6 +504,17 @@ static VOID AccelTick(PVOID Context)
     period = max(min(pr.IntervalMs, 1000u), 20u) * 1000;
     KeReleaseGuardedMutex(&A->Lock);
     T550WorkerSetPeriod(&A->Worker, period);
+}
+
+/* the worker: rotation first, then the light sensor (it keeps its own, slower time) */
+static VOID AccelTick(PVOID Context)
+{
+    PACCEL A = (PACCEL)Context;
+
+    AccelTickAxes(A);
+    KeAcquireGuardedMutex(&A->Lock);
+    AlsTick(&A->Als, T550NowUs());
+    KeReleaseGuardedMutex(&A->Lock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -716,6 +729,7 @@ static NTSTATUS AccelDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     } else {
         T550Log(&A->Log, "VhfStart failed 0x%08x", s);
     }
+    AlsCreate(&A->Als, WdfDeviceWdmGetDeviceObject(dev), &A->Log, &A->Bus);
     return STATUS_SUCCESS;
 }
 
@@ -723,6 +737,7 @@ static VOID AccelCleanup(WDFOBJECT Object)
 {
     PACCEL A = AccelGet((WDFDEVICE)Object);
 
+    AlsDelete(&A->Als);
     if (A->Vhf != NULL) {
         A->VhfStarted = FALSE;
         VhfDelete(A->Vhf, TRUE);
@@ -750,6 +765,7 @@ static NTSTATUS AccelD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSt
     A->ChipOk = FALSE;
     A->Active = FALSE;
     A->RetryAtUs = 0;
+    AlsReset(&A->Als);
     s = T550WorkerStart(&A->Worker, 100000, FALSE, LOW_REALTIME_PRIORITY, AccelTick, A);
     if (NT_SUCCESS(s)) {
         A->Running = TRUE;
@@ -769,6 +785,7 @@ static NTSTATUS AccelD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState
         A->Running = FALSE;
     }
     if (A->Tlmm.Va != NULL) {
+        AlsOff(&A->Als);
         if (A->ChipOk) {
             (VOID)ChipOn(A, FALSE);
         }
@@ -805,7 +822,7 @@ static VOID AccelIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
             SET_CALL  set[SET_TRACE];
             ULONGLONG now;
 
-            T550Text(&t, "T550 rotation sensor driver 1.2%s\r\n", A->Disabled ? " (DISABLED in the registry)" : "");
+            T550Text(&t, "T550 rotation sensor driver 1.3%s\r\n", A->Disabled ? " (DISABLED in the registry)" : "");
             KeAcquireGuardedMutex(&A->Lock);
             chipOk = A->ChipOk;
             active = A->Active;
@@ -848,6 +865,9 @@ static VOID AccelIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
 
                 T550Text(&t, "Set %3u        : %u.%03u s ago: reporting %u, power %u, %u ms, change %u\r\n", i + 1,
                          ago / 1000, ago % 1000, c->Reporting, c->Power, c->Interval, c->Sens);
+            }
+            if (!A->Disabled) {
+                AlsStatus(&A->Als, &t);
             }
             T550Text(&t, "\r\nLog:\r\n");
             t.Used += T550LogDump(&A->Log, t.Buf + t.Used, t.Size - t.Used);
