@@ -12,6 +12,11 @@
  *   Windows X = chip Y, Windows Y = -chip X, Windows Z = chip Z.
  * The mapping can be changed with the "Mount" setting (0..7) if rotation
  * turns out wrong on a particular tablet.
+ *
+ * Locks: Lock (guarded mutex) = chip and bus, worker and IOCTLs only.
+ * PropLock (spin lock) = what Windows set and the latest sample: the VHF
+ * report callbacks may run at DISPATCH_LEVEL (vhf.h: IRQL <= DISPATCH_LEVEL),
+ * where a guarded mutex must not be used.  Order: Lock, then PropLock.
  */
 #include "../common/t550hw.h"
 #include <initguid.h>
@@ -163,17 +168,22 @@ typedef struct _ACCEL {
     ULONGLONG        RetryAtUs;
     ULONG            Fails;
 
-    /* Windows-side properties */
+    /* Windows-side properties and the latest sample (PropLock) */
+    KSPIN_LOCK       PropLock;
     UCHAR            ReportingState;
     UCHAR            PowerState;
     ULONG            IntervalMs;
     USHORT           Sensitivity;
     UCHAR            SensorState;
     BOOLEAN          SendNext;
-
-    LONG             RawX, RawY, RawZ;      /* chip, milli-g */
     SHORT            WinX, WinY, WinZ;      /* reported, milli-g */
-    SHORT            LastX, LastY, LastZ;
+    ULONG            GetFeatures, SetFeatures, GetInputs, BadRequests;
+    UCHAR            SetReporting, SetPower;    /* raw values of the last Set Feature */
+    ULONG            SetInterval;
+    USHORT           SetSens;
+
+    LONG             RawX, RawY, RawZ;      /* chip, milli-g (Lock) */
+    SHORT            LastX, LastY, LastZ;   /* last sent (worker) */
     ULONG            Reports, Reads;
 } ACCEL, *PACCEL;
 
@@ -204,9 +214,28 @@ static VOID MapAxes(PACCEL A)
     case 3: x = -by; y = bx;  break;    /* quarter turn the other way */
     }
     z = (A->Mount & 4) ? -bz : bz;
-    A->WinX = (SHORT)max(min(x, 32767), -32767);
-    A->WinY = (SHORT)max(min(y, 32767), -32767);
-    A->WinZ = (SHORT)max(min(z, 32767), -32767);
+    {
+        KIRQL irql;
+
+        KeAcquireSpinLock(&A->PropLock, &irql);
+        A->WinX = (SHORT)max(min(x, 32767), -32767);
+        A->WinY = (SHORT)max(min(y, 32767), -32767);
+        A->WinZ = (SHORT)max(min(z, 32767), -32767);
+        KeReleaseSpinLock(&A->PropLock, irql);
+    }
+}
+
+/* sensor state for Windows; TRUE if it changed */
+static BOOLEAN SetSensorState(PACCEL A, UCHAR State)
+{
+    KIRQL   irql;
+    BOOLEAN changed;
+
+    KeAcquireSpinLock(&A->PropLock, &irql);
+    changed = (A->SensorState != State);
+    A->SensorState = State;
+    KeReleaseSpinLock(&A->PropLock, irql);
+    return changed;
 }
 
 static NTSTATUS ChipOn(PACCEL A, BOOLEAN On)
@@ -274,31 +303,71 @@ static VOID SendInput(PACCEL A, UCHAR Event)
 {
     INPUT_REPORT    r;
     HID_XFER_PACKET p;
+    KIRQL           irql;
 
     if (!A->VhfStarted) {
         return;
     }
     r.ReportId = RID_SENSOR;
-    r.SensorState = A->SensorState;
     r.Event = Event;
+    KeAcquireSpinLock(&A->PropLock, &irql);
+    r.SensorState = A->SensorState;
     r.X = A->WinX;
     r.Y = A->WinY;
     r.Z = A->WinZ;
+    KeReleaseSpinLock(&A->PropLock, irql);
     p.reportBuffer = (PUCHAR)&r;
     p.reportBufferLen = sizeof(r);
     p.reportId = RID_SENSOR;
     if (NT_SUCCESS(VhfReadReportSubmit(A->Vhf, &p))) {
         A->Reports++;
-        A->LastX = A->WinX;
-        A->LastY = A->WinY;
-        A->LastZ = A->WinZ;
+        A->LastX = r.X;
+        A->LastY = r.Y;
+        A->LastZ = r.Z;
     }
 }
 
-static BOOLEAN Wanted(PACCEL A)
+typedef struct _PROPS {
+    UCHAR   ReportingState;
+    UCHAR   PowerState;
+    ULONG   IntervalMs;
+    USHORT  Sensitivity;
+    BOOLEAN SendNext;
+    SHORT   WinX, WinY, WinZ;
+} PROPS;
+
+/* what Windows set, read once per tick; the "send now" request is taken */
+static VOID TakeProps(PACCEL A, PROPS *Pr)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&A->PropLock, &irql);
+    Pr->ReportingState = A->ReportingState;
+    Pr->PowerState = A->PowerState;
+    Pr->IntervalMs = A->IntervalMs;
+    Pr->Sensitivity = A->Sensitivity;
+    Pr->SendNext = A->SendNext;
+    A->SendNext = FALSE;
+    Pr->WinX = A->WinX;
+    Pr->WinY = A->WinY;
+    Pr->WinZ = A->WinZ;
+    KeReleaseSpinLock(&A->PropLock, irql);
+}
+
+/* put a "send now" request back (nothing could be sent this tick) */
+static VOID SendLater(PACCEL A)
+{
+    KIRQL irql;
+
+    KeAcquireSpinLock(&A->PropLock, &irql);
+    A->SendNext = TRUE;
+    KeReleaseSpinLock(&A->PropLock, irql);
+}
+
+static BOOLEAN Wanted(const PROPS *Pr)
 {
     /* reporting events (all / threshold, with or without wake) and full power */
-    return (A->ReportingState != 0 && A->ReportingState != 3) && (A->PowerState == 0 || A->PowerState == 1);
+    return (Pr->ReportingState != 0 && Pr->ReportingState != 3) && (Pr->PowerState == 0 || Pr->PowerState == 1);
 }
 
 static VOID AccelTick(PVOID Context)
@@ -306,61 +375,78 @@ static VOID AccelTick(PVOID Context)
     PACCEL    A = (PACCEL)Context;
     ULONGLONG now = T550NowUs();
     ULONG     period;
+    PROPS     pr;
 
     KeAcquireGuardedMutex(&A->Lock);
+    TakeProps(A, &pr);
     if (!A->ChipOk) {
         if (now >= A->RetryAtUs) {
             if (!NT_SUCCESS(ChipInit(A))) {
                 /* every 3 s for 10 minutes, then every 30 s (its supply comes from t550plat) */
                 A->RetryAtUs = now + (A->Tries < 200 ? 3000000 : 30000000);
             } else {
-                A->SensorState = STATE_READY;
-                A->SendNext = TRUE;
+                (VOID)SetSensorState(A, STATE_READY);
+                pr.SendNext = TRUE;
             }
+        }
+        if (pr.SendNext) {
+            SendLater(A);
         }
         KeReleaseGuardedMutex(&A->Lock);
         T550WorkerSetPeriod(&A->Worker, 500000);
         return;
     }
-    if (!Wanted(A)) {
+    if (!Wanted(&pr)) {
         if (A->Active) {
             (VOID)ChipOn(A, FALSE);
+        }
+        if (pr.SendNext) {
+            SendLater(A);
         }
         KeReleaseGuardedMutex(&A->Lock);
         T550WorkerSetPeriod(&A->Worker, 250000);
         return;
     }
     if (!A->Active) {
-        if (NT_SUCCESS(ChipOn(A, TRUE))) {
-            A->SendNext = TRUE;
-        }
+        (VOID)ChipOn(A, TRUE);
+        SendLater(A);                               /* first sample goes out at once */
         KeReleaseGuardedMutex(&A->Lock);
         T550WorkerSetPeriod(&A->Worker, 40000);    /* first sample after power-up */
         return;
     }
     if (NT_SUCCESS(ChipRead(A))) {
-        LONG sens = max(A->Sensitivity, 1);
+        LONG  sens = max(pr.Sensitivity, 1);
+        KIRQL irql;
+        SHORT x, y, z;
 
         A->Fails = 0;
-        if (A->SensorState != STATE_READY) {
-            A->SensorState = STATE_READY;
-            A->SendNext = TRUE;
+        if (SetSensorState(A, STATE_READY)) {
+            pr.SendNext = TRUE;
         }
-        if (A->SendNext || A->ReportingState == 1 || A->ReportingState == 4 ||
-            T550_ABS(A->WinX - A->LastX) >= sens || T550_ABS(A->WinY - A->LastY) >= sens || T550_ABS(A->WinZ - A->LastZ) >= sens) {
+        KeAcquireSpinLock(&A->PropLock, &irql);
+        x = A->WinX;
+        y = A->WinY;
+        z = A->WinZ;
+        KeReleaseSpinLock(&A->PropLock, irql);
+        if (pr.SendNext || pr.ReportingState == 1 || pr.ReportingState == 4 ||
+            T550_ABS(x - A->LastX) >= sens || T550_ABS(y - A->LastY) >= sens || T550_ABS(z - A->LastZ) >= sens) {
             SendInput(A, EVENT_DATA_UPDATED);
-            A->SendNext = FALSE;
         }
-    } else if (++A->Fails >= 10) {
-        T550Log(&A->Log, "10 failed reads: re-initialising");
-        A->ChipOk = FALSE;
-        A->Active = FALSE;
-        A->SensorState = STATE_ERROR;
-        SendInput(A, EVENT_STATE_CHANGED);
-        A->RetryAtUs = now + 1000000;
-        T550I2cRecover(&A->Bus);
+    } else {
+        if (pr.SendNext) {
+            SendLater(A);
+        }
+        if (++A->Fails >= 10) {
+            T550Log(&A->Log, "10 failed reads: re-initialising");
+            A->ChipOk = FALSE;
+            A->Active = FALSE;
+            (VOID)SetSensorState(A, STATE_ERROR);
+            SendInput(A, EVENT_STATE_CHANGED);
+            A->RetryAtUs = now + 1000000;
+            T550I2cRecover(&A->Bus);
+        }
     }
-    period = max(min(A->IntervalMs, 1000u), 20u) * 1000;
+    period = max(min(pr.IntervalMs, 1000u), 20u) * 1000;
     KeReleaseGuardedMutex(&A->Lock);
     T550WorkerSetPeriod(&A->Worker, period);
 }
@@ -368,6 +454,7 @@ static VOID AccelTick(PVOID Context)
 /* ------------------------------------------------------------------ */
 /* VHF callbacks                                                      */
 /* ------------------------------------------------------------------ */
+/* the VHF callbacks below may run at DISPATCH_LEVEL: PropLock only, no bus access */
 static VOID FillFeature(PACCEL A, FEATURE_REPORT *F)
 {
     RtlZeroMemory(F, sizeof(*F));
@@ -387,14 +474,20 @@ static VOID AccelGetFeature(PVOID Ctx, VHFOPERATIONHANDLE Op, PVOID OpCtx, PHID_
     PACCEL         A = (PACCEL)Ctx;
     FEATURE_REPORT f;
     NTSTATUS       s = STATUS_INVALID_PARAMETER;
+    KIRQL          irql;
 
     UNREFERENCED_PARAMETER(OpCtx);
+    KeAcquireSpinLock(&A->PropLock, &irql);
     if (Pkt->reportId == RID_SENSOR && Pkt->reportBufferLen >= sizeof(f)) {
-        KeAcquireGuardedMutex(&A->Lock);
         FillFeature(A, &f);
-        KeReleaseGuardedMutex(&A->Lock);
-        RtlCopyMemory(Pkt->reportBuffer, &f, sizeof(f));
+        A->GetFeatures++;
         s = STATUS_SUCCESS;
+    } else {
+        A->BadRequests++;
+    }
+    KeReleaseSpinLock(&A->PropLock, irql);
+    if (NT_SUCCESS(s)) {
+        RtlCopyMemory(Pkt->reportBuffer, &f, sizeof(f));
     }
     VhfAsyncOperationComplete(Op, s);
 }
@@ -403,13 +496,19 @@ static VOID AccelSetFeature(PVOID Ctx, VHFOPERATIONHANDLE Op, PVOID OpCtx, PHID_
 {
     PACCEL   A = (PACCEL)Ctx;
     NTSTATUS s = STATUS_INVALID_PARAMETER;
+    KIRQL    irql;
 
     UNREFERENCED_PARAMETER(OpCtx);
     if (Pkt->reportId == RID_SENSOR && Pkt->reportBufferLen >= sizeof(FEATURE_REPORT)) {
         FEATURE_REPORT f;
 
         RtlCopyMemory(&f, Pkt->reportBuffer, sizeof(f));
-        KeAcquireGuardedMutex(&A->Lock);
+        KeAcquireSpinLock(&A->PropLock, &irql);
+        A->SetFeatures++;
+        A->SetReporting = f.ReportingState;
+        A->SetPower = f.PowerState;
+        A->SetInterval = f.ReportInterval;
+        A->SetSens = f.Sensitivity;
         if (f.ReportingState <= 5) {
             A->ReportingState = f.ReportingState;
         }
@@ -421,8 +520,12 @@ static VOID AccelSetFeature(PVOID Ctx, VHFOPERATIONHANDLE Op, PVOID OpCtx, PHID_
         }
         A->Sensitivity = f.Sensitivity;
         A->SendNext = TRUE;
-        KeReleaseGuardedMutex(&A->Lock);
+        KeReleaseSpinLock(&A->PropLock, irql);
         s = STATUS_SUCCESS;
+    } else {
+        KeAcquireSpinLock(&A->PropLock, &irql);
+        A->BadRequests++;
+        KeReleaseSpinLock(&A->PropLock, irql);
     }
     VhfAsyncOperationComplete(Op, s);
 }
@@ -432,19 +535,25 @@ static VOID AccelGetInput(PVOID Ctx, VHFOPERATIONHANDLE Op, PVOID OpCtx, PHID_XF
     PACCEL       A = (PACCEL)Ctx;
     INPUT_REPORT r;
     NTSTATUS     s = STATUS_INVALID_PARAMETER;
+    KIRQL        irql;
 
     UNREFERENCED_PARAMETER(OpCtx);
+    KeAcquireSpinLock(&A->PropLock, &irql);
     if (Pkt->reportId == RID_SENSOR && Pkt->reportBufferLen >= sizeof(r)) {
-        KeAcquireGuardedMutex(&A->Lock);
         r.ReportId = RID_SENSOR;
         r.SensorState = A->SensorState;
         r.Event = 4;    /* poll response */
         r.X = A->WinX;
         r.Y = A->WinY;
         r.Z = A->WinZ;
-        KeReleaseGuardedMutex(&A->Lock);
-        RtlCopyMemory(Pkt->reportBuffer, &r, sizeof(r));
+        A->GetInputs++;
         s = STATUS_SUCCESS;
+    } else {
+        A->BadRequests++;
+    }
+    KeReleaseSpinLock(&A->PropLock, irql);
+    if (NT_SUCCESS(s)) {
+        RtlCopyMemory(Pkt->reportBuffer, &r, sizeof(r));
     }
     VhfAsyncOperationComplete(Op, s);
 }
@@ -486,6 +595,7 @@ static NTSTATUS AccelDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     RtlZeroMemory(A, sizeof(*A));
     A->Device = dev;
     KeInitializeGuardedMutex(&A->Lock);
+    KeInitializeSpinLock(&A->PropLock);
     T550LogInit(&A->Log);
     A->ReportingState = 0;
     A->PowerState = 1;
@@ -621,17 +731,54 @@ static VOID AccelIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
         s = WdfRequestRetrieveOutputBuffer(Request, 256, (PVOID *)&buf, &len);
         if (NT_SUCCESS(s)) {
             T550TextInit(&t, buf, len);
-            T550Text(&t, "T550 rotation sensor driver 1.0%s\r\n", A->Disabled ? " (DISABLED in the registry)" : "");
+            KIRQL   irql;
+            BOOLEAN chipOk, active;
+            ULONG   reads, reports, mount, interval, getF, setF, getI, bad, setInt;
+            LONG    rx, ry, rz;
+            SHORT   wx, wy, wz;
+            UCHAR   rep, pwr, setRep, setPwr;
+            USHORT  sens, setSens;
+
+            T550Text(&t, "T550 rotation sensor driver 1.1%s\r\n", A->Disabled ? " (DISABLED in the registry)" : "");
             KeAcquireGuardedMutex(&A->Lock);
-            T550Text(&t, "Sensor         : %s, %s, %u reads, %u reports to Windows\r\n",
-                     A->ChipOk ? "LIS2HH12 working" : "NOT found", A->Active ? "measuring" : "idle", A->Reads,
-                     A->Reports);
-            T550Text(&t, "Chip axes      : x %ld  y %ld  z %ld milli-g\r\n", A->RawX, A->RawY, A->RawZ);
-            T550Text(&t, "Windows axes   : x %d  y %d  z %d milli-g (mount variant %u)\r\n", A->WinX, A->WinY,
-                     A->WinZ, A->Mount);
-            T550Text(&t, "Windows asks   : reporting %u, power %u, every %u ms, change %u milli-g\r\n",
-                     A->ReportingState, A->PowerState, A->IntervalMs, A->Sensitivity);
+            chipOk = A->ChipOk;
+            active = A->Active;
+            reads = A->Reads;
+            reports = A->Reports;
+            mount = A->Mount;
+            rx = A->RawX;
+            ry = A->RawY;
+            rz = A->RawZ;
+            KeAcquireSpinLock(&A->PropLock, &irql);
+            wx = A->WinX;
+            wy = A->WinY;
+            wz = A->WinZ;
+            rep = A->ReportingState;
+            pwr = A->PowerState;
+            interval = A->IntervalMs;
+            sens = A->Sensitivity;
+            getF = A->GetFeatures;
+            setF = A->SetFeatures;
+            getI = A->GetInputs;
+            bad = A->BadRequests;
+            setRep = A->SetReporting;
+            setPwr = A->SetPower;
+            setInt = A->SetInterval;
+            setSens = A->SetSens;
+            KeReleaseSpinLock(&A->PropLock, irql);
             KeReleaseGuardedMutex(&A->Lock);
+            T550Text(&t, "Sensor         : %s, %s, %u reads, %u reports to Windows\r\n",
+                     chipOk ? "LIS2HH12 working" : "NOT found", active ? "measuring" : "idle", reads, reports);
+            T550Text(&t, "Chip axes      : x %ld  y %ld  z %ld milli-g\r\n", rx, ry, rz);
+            T550Text(&t, "Windows axes   : x %d  y %d  z %d milli-g (mount variant %u)\r\n", wx, wy, wz, mount);
+            T550Text(&t, "Windows asks   : reporting %u, power %u, every %u ms, change %u milli-g\r\n", rep, pwr,
+                     interval, sens);
+            T550Text(&t, "Windows calls  : %u get-feature, %u set-feature, %u get-input, %u refused%s\r\n", getF, setF,
+                     getI, bad, (getF + setF + getI) == 0 ? " - Windows' sensor driver never asked" : "");
+            if (setF != 0) {
+                T550Text(&t, "Last set       : reporting %u, power %u, interval %u ms, change %u\r\n", setRep, setPwr,
+                         setInt, setSens);
+            }
             T550Text(&t, "\r\nLog:\r\n");
             t.Used += T550LogDump(&A->Log, t.Buf + t.Used, t.Size - t.Used);
             info = min(t.Used + 1, len);
@@ -648,7 +795,7 @@ static VOID AccelIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
                 KeAcquireGuardedMutex(&A->Lock);
                 A->Mount = (ULONG)in->Value;
                 MapAxes(A);
-                A->SendNext = TRUE;
+                SendLater(A);
                 KeReleaseGuardedMutex(&A->Lock);
                 if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE,
                                                                   WDF_NO_OBJECT_ATTRIBUTES, &key))) {

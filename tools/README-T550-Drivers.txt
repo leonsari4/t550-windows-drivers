@@ -15,16 +15,21 @@ t550plat   CPU speed follows the load like Android: 200 MHz up to 1.2 GHz
            (1190 MHz - the stock top speed that Samsung calls 1.2 GHz),
            with the stock Samsung voltages for this chip; temperature
            protection (slows down at 80 C, 800 MHz at 85 C, 400 MHz at
-           105 C). Also switches on the rotation sensor's power supply.
-           "Shut down" turns the tablet off ("Restart" restarts it).
+           105 C). In the automatic mode it follows the Windows power
+           mode slider (see "Windows power modes"). Optional overclock
+           up to 1401.6 MHz (see "Overclock"). Also switches on the
+           rotation sensor's power supply. "Shut down" turns the tablet
+           off ("Restart" restarts it). USB devices connect at full
+           speed (12 Mbit/s) by default, which makes USB sticks work;
+           switch it off in the app's settings to try high speed.
            Task Manager cannot show the changing speed (it only knows
            Windows' own power management); the T550 Drivers app shows it.
-t550touch  Touchscreen (10 fingers). The Back key sends Backspace (the
-           arrow key above Enter): it deletes in text fields and goes back
-           in Explorer. In T550 Drivers > Settings > "Back touch key" it
-           can be Alt + Left arrow instead (Back in Edge, Explorer,
-           Settings and most apps), the browser Back key, Escape, or
-           nothing. The Recent key opens Task View (Win+Tab).
+t550touch  Touchscreen (10 fingers). The Back key goes back: it sends
+           Alt + Left arrow (Back in Edge, Explorer, Settings and most
+           apps). In T550 Drivers > Settings > "Back touch key" it can be
+           Backspace instead (the arrow key above Enter: deletes in text
+           fields), the browser Back key, Escape, or nothing. The Recent
+           key opens Task View (Win+Tab).
 t550keys   Volume Up / Down, Home = Windows key. The power key and closing
            the cover turn the screen (backlight) off and on again. The
            screen also follows Windows' "turn off the screen after" setting.
@@ -48,15 +53,56 @@ The T550 Drivers app
 --------------------
 Start menu or desktop > "T550 Drivers" (t550info.exe, asks for
 administrator rights).
-  Overview   CPU speed and load graph, battery, USB, rotation, screen,
-             system information and the state of every driver.
-  Settings   CPU speed mode and limit, brightness, screen off, cover and
-             power key, Back touch key, charging, OTG power, rotation fix.
+  Overview   CPU speed graph, load of every core, battery, USB,
+             rotation, screen, system information and the state of
+             every driver.
+  Settings   CPU speed mode, fixed speed and limit, overclock speed and
+             voltage, brightness, screen off, cover and power key, Back
+             touch key, charging, OTG power, USB speed, rotation fix.
   Report     everything as text: "Copy" or "Save on the desktop" for a
              bug report.
 
 If the screen rotates the wrong way, pick another "Rotation fix" entry
 (try "1: upside down" first).
+
+The installer also adds the "T550 power mode helper" service
+(t550info.exe /service, starts with Windows, no window). Windows 10 tells
+only programs about the power mode slider, not drivers; the helper passes
+it on to the CPU speed driver.
+
+
+Windows power modes
+-------------------
+In the automatic speed mode the CPU follows the power mode slider (click
+the battery icon in the taskbar):
+  Battery saver        at most 800 MHz, slow to speed up
+  Better battery       at most 1094 MHz
+  Better performance   up to the top speed, 998 MHz at once under load
+    (the default)
+  Best performance     never below 800 MHz, top speed at once under load
+  Game mode            never below 400 MHz, 1190 MHz at once under load
+The top speed is 1190 MHz, or the overclock speed when overclock is on.
+Battery saver also counts when it switches on by itself. The power plans
+"Power saver" and "High performance" count like Better battery and Best
+performance.
+
+
+Overclock (at your own risk)
+----------------------------
+T550 Drivers > Settings > Processor > "Overclock" allows 1248, 1305.6,
+1363.2 or 1401.6 MHz, with a CPU voltage (VDD_APC) of 1.25 V to 1.40 V
+in 12.5 mV steps. It stays off until you switch it on. Above 1190 MHz
+the chip runs outside Samsung's limits: Windows can freeze or crash, and
+more voltage means more heat and more wear.
+  - Overclock speeds start 30 s after the driver starts, and pause while
+    the CPU is 70 C or warmer (until it is below 62 C again).
+  - If Windows does not shut down properly while overclocked (a crash,
+    a freeze, holding the power key), the next start runs without
+    overclock, and the app says so.
+  - Overclock speeds never get less voltage than the stock top speed,
+    and never more than 1.40 V.
+  - All four cores share one clock and one voltage, so there is no
+    speed per core; the app shows the load of every core.
 
 
 If something goes wrong
@@ -71,7 +117,8 @@ Every driver can also be switched off permanently with the registry value
 HKLM\SYSTEM\CurrentControlSet\Services\<driver>\Parameters\Disable = 1.
 
 Remove everything: Settings > Apps > "SM-T550 Drivers" > Uninstall
-(or run T550-Drivers-Setup.exe /uninstall).
+(or run T550-Drivers-Setup.exe /uninstall). This also removes the T550
+power mode helper service.
 
 
 Test mode

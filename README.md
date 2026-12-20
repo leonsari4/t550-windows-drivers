@@ -9,12 +9,12 @@ app (status and settings). Download it from [Releases](../../releases).
 
 | Driver | What it does |
 |---|---|
-| `t550plat` | CPU speed follows the load like Android: 200 MHz to 1.2 GHz (1190 MHz, the stock top speed that Samsung calls 1.2 GHz), with the stock voltages and temperature limits. Switches on the rotation sensor's supply. Makes **Shut down** turn the tablet off. |
-| `t550touch` | Touchscreen (10 fingers). Back key = Backspace by default (Alt + Left, browser Back, Escape or nothing in the app's settings); Recent key = Task View. |
+| `t550plat` | CPU speed follows the load like Android: 200 MHz to 1.2 GHz (1190 MHz, the stock top speed that Samsung calls 1.2 GHz), with the stock voltages and temperature limits. Follows the Windows power mode (battery saver ... best performance). Optional [overclock](#overclock-at-your-own-risk) up to 1401.6 MHz at up to 1.40 V. Switches on the rotation sensor's supply. Makes **Shut down** turn the tablet off. USB devices connect at full speed (12 Mbit/s) by default, so USB sticks work. |
+| `t550touch` | Touchscreen (10 fingers). Back key = Back (Alt + Left) by default (Backspace, browser Back, Escape or nothing in the app's settings); Recent key = Task View. |
 | `t550keys` | Volume keys, Home = Windows key. The power key and the cover turn the screen off and on. |
 | `t550batt` | Battery level and time left, charging like Android (4.30 V, Samsung's temperature rules), power for USB devices on an OTG adapter with hot-plug. |
 | `t550accel` | Rotation sensor (automatic screen rotation). |
-| `t550info` | The **T550 Drivers** app: overview (CPU speed graph, battery, USB, rotation, system, every driver's state), settings, and a report to copy or save. |
+| `t550info` | The **T550 Drivers** app: overview (CPU speed graph, load per core, battery, USB, rotation, system, every driver's state), settings with the overclock sliders, and a report to copy or save. Also the **T550 power mode helper** service (`t550info.exe /service`), which passes the Windows power mode to `t550plat`. |
 
 ## Install
 
@@ -31,6 +31,37 @@ Steps:
 The drivers are signed with a test certificate that each build creates, so the installer trusts
 that certificate and turns on Windows test signing ("Test Mode" on the desktop).
 
+## Windows power modes
+
+In the automatic speed mode the CPU speed follows the power mode slider (click the battery icon):
+
+| Power mode slider | CPU speed |
+|---|---|
+| Battery saver | at most 800 MHz, slow to speed up |
+| Better battery | at most 1094 MHz |
+| Better performance (the default; "Balanced" in Windows 11) | up to the top speed, jumps to 998 MHz under load |
+| Best performance | never below 800 MHz, jumps to the top speed under load |
+| Game mode (a game in front) | never below 400 MHz, jumps to 1190 MHz under load |
+
+The top speed is 1190 MHz, or the overclock speed when overclock is on. Battery saver also counts
+when it switches on by itself, and so do the power plans Power saver (like Better battery) and High
+performance (like Best performance) and the plan's "minimum / maximum processor state". Windows 10
+tells only programs, not drivers, about the slider, so the installer adds the small
+**T550 power mode helper** service for it.
+
+## Overclock (at your own risk)
+
+T550 Drivers > Settings > Processor > **Overclock** allows 1248, 1305.6, 1363.2 or 1401.6 MHz,
+with a CPU voltage (VDD_APC) of 1.25 V to 1.40 V in 12.5 mV steps. Off by default. Above 1190 MHz
+the chip runs outside Samsung's limits: Windows can freeze or crash, and the chip gets hotter and
+wears faster.
+
+- Overclock speeds start 30 s after the driver starts, and pause while the CPU is 70 °C or warmer (until it cools to 62 °C).
+- If Windows does not shut down properly while overclocked (a crash, a freeze, holding the power key), overclock switches itself off at the next start.
+- Overclock speeds never run below the stock top-speed voltage, and never above 1.40 V.
+- All four cores share one clock and one voltage, so there is no per-core speed: the app shows the load per core.
+- Task Manager does not show the real speed yet (it shows Windows' own value); the app does.
+
 ## If something goes wrong
 
 Hold **Volume Up** while Windows starts, from the Windows logo until the desktop: then no T550 driver
@@ -42,6 +73,7 @@ A single driver can be switched off with the registry value
 ## Remove
 
 Settings > Apps > **SM-T550 Drivers** > Uninstall, or run `T550-Drivers-Setup.exe /uninstall`.
+This also removes the T550 power mode helper service.
 
 ## Building
 
@@ -59,12 +91,12 @@ the drivers moved here; their tags point at the same source.
 | Folder | Contents |
 |---|---|
 | `common/` | shared code: MMIO and GPIO access, SPMI (PMIC), bit-banged I2C, logging, IOCTLs, HID definitions |
-| `t550plat/` | CPU speed (DVFS, governor, temperature), RPM channel, PMIC power-off, USB status |
+| `t550plat/` | CPU speed (DVFS, governor, power modes, overclock, temperature), RPM channel, PMIC power-off, USB status and full-speed mode |
 | `t550touch/` | Atmel maXTouch mXT1664T touchscreen and touch keys (HID through VHF) |
 | `t550keys/` | Volume keys, Home key, power key, cover (Hall sensor), LP8558 backlight |
 | `t550batt/` | MAX77849 fuel gauge, charger and MUIC; Windows battery; OTG power |
 | `t550accel/` | LIS2HH12 accelerometer for screen rotation |
-| `tools/` | `t550info.c` (app), `setup.c` (installer), icon, resources, build script |
+| `tools/` | `t550info.c` (app and power mode helper), `setup.c` (installer), `guidcheck.c` (checks the power setting GUIDs against the Windows SDK during the build), icon, resources, build script |
 
 ## Not included yet
 

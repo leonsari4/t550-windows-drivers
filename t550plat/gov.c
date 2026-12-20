@@ -1,6 +1,9 @@
 /*
  * gov.c - CPU frequency governor modelled on Android's "interactive"
- * governor, plus the stock msm-thermal limits.
+ * governor, plus the stock msm-thermal limits, the overclock limits and the
+ * Windows power settings: battery saver, power plan, minimum / maximum
+ * processor state, and the power mode slider (sent by the T550 service,
+ * because Windows 10 has no kernel notification for it).
  *
  * Load = busiest CPU's non-idle share over the last sample, from
  * ZwQuerySystemInformation(SystemProcessorPerformanceInformation).
@@ -25,16 +28,41 @@ NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(
     _Out_opt_ PULONG ReturnLength);
 
 #define GOV_PERIOD_US           30000
-#define GO_HISPEED_LOAD         90
-#define HISPEED_IDX             IDX_998
 #define MIN_SAMPLE_US           80000
 #define ABOVE_HISPEED_DELAY_US  40000
 #define THERMAL_EVERY           8       /* ticks: about 250 ms like stock poll-ms */
+#define UP_FAIL_HOLD_US         1000000 /* after a failed change up: stay below that speed for 1 s */
 
-/* target load per frequency (percent) */
-static const ULONG s_TargetLoad[NFREQ] = { 75, 75, 80, 85, 90, 90, 90 };
+/* target load per frequency (percent): stock interactive values; profiles shift them */
+static const ULONG s_TargetLoad[NFREQ] = { 75, 75, 80, 85, 90, 90, 90, 90, 90, 90, 90 };
 
-static ULONG KhzToIdxCeil(ULONG Khz)
+typedef struct _GOV_PROFILE {
+    const CHAR *Name;
+    ULONG       CapIdx;         /* highest speed of the profile (IDX_TOP: whatever is allowed) */
+    ULONG       FloorIdx;       /* lowest speed of the profile */
+    ULONG       HispeedIdx;     /* jump target at high load (IDX_TOP: the highest allowed) */
+    ULONG       GoHispeedLoad;  /* percent */
+    LONG        TargetAdj;      /* added to the target loads: higher = slower to speed up */
+} GOV_PROFILE;
+
+/*
+ * Named after the Windows 10 power slider: its default position "Better
+ * performance" is the balanced scheme (reported as EffectivePowerModeBalanced;
+ * Windows 11 calls it "Balanced").  PROF_PERF is used only for game mode,
+ * mixed reality and the legacy high performance overlay (the only systems
+ * that report EffectivePowerModeHighPerformance).
+ */
+static const GOV_PROFILE s_Prof[NPROF] = {
+    { "battery saver",      IDX_800,  0,       IDX_533,       99,  10 },
+    { "better battery",     IDX_1094, 0,       IDX_800,       95,   5 },
+    { "better performance", IDX_TOP,  0,       IDX_998,       90,   0 },
+    { "high performance",   IDX_TOP,  IDX_400, IDX_STOCK_TOP, 80, -10 },
+    { "best performance",   IDX_TOP,  IDX_800, IDX_TOP,       70, -15 },
+};
+
+#include "powerguids.h"   /* compared with the Windows SDK by tools\guidcheck.c in CI */
+
+ULONG KhzToIdxCeil(ULONG Khz)
 {
     ULONG i;
 
@@ -46,7 +74,7 @@ static ULONG KhzToIdxCeil(ULONG Khz)
     return NFREQ - 1;
 }
 
-static ULONG KhzToIdxFloor(ULONG Khz)
+ULONG KhzToIdxFloor(ULONG Khz)
 {
     ULONG i, r = 0;
 
@@ -56,6 +84,53 @@ static ULONG KhzToIdxFloor(ULONG Khz)
         }
     }
     return r;
+}
+
+/* highest speed the hardware, the fuses, the overclock setting and (without voltage control) the voltage allow */
+ULONG GovTopIdx(PPLAT P)
+{
+    ULONG top = IDX_STOCK_TOP;
+    LONG  oc = InterlockedCompareExchange(&P->OcKhz, 0, 0);
+
+    if (InterlockedCompareExchange(&P->OcOn, 0, 0) && oc >= (LONG)g_Freq[IDX_OC_FIRST].Khz) {
+        top = KhzToIdxFloor((ULONG)oc);
+    }
+    top = min(top, P->MaxIdxAllowed);
+    if (!P->VoltOk) {
+        while (top > 0 && !DvfsOkWithoutVolt(P, top)) {
+            top--;
+        }
+    }
+    return top;
+}
+
+/* profile for the automatic mode, from the Windows power settings */
+static ULONG ChooseProfile(PPLAT P)
+{
+    LONG win = InterlockedCompareExchange(&P->WinMode, 0, 0);
+    LONG plan = InterlockedCompareExchange(&P->PlanKind, 0, 0);
+
+    if (InterlockedCompareExchange(&P->SaverOn, 0, 0) == 1 || win == WINMODE_BATTERY_SAVER) {
+        return PROF_SAVER;
+    }
+    if (plan == 2) {
+        return PROF_BATTERY;            /* "Power saver" plan */
+    }
+    if (plan == 1) {
+        return PROF_MAXPERF;            /* "High performance" plan */
+    }
+    switch (win) {
+    case WINMODE_BETTER_BATTERY:
+        return PROF_BATTERY;
+    case WINMODE_HIGH_PERF:
+    case WINMODE_GAME:
+    case WINMODE_MIXED_REALITY:
+        return PROF_PERF;
+    case WINMODE_MAX_PERF:
+        return PROF_MAXPERF;
+    default:
+        return PROF_BALANCED;
+    }
 }
 
 static ULONG SampleLoad(PPLAT P)
@@ -115,13 +190,23 @@ static VOID ThermalUpdate(PPLAT P)
     if (!P->CpuTempValid) {
         P->ThermalCapIdx = IDX_998;     /* no temperature: stay below the top speeds */
         P->ThermalFloorIdx = 0;
+        P->OcHot = TRUE;                /* and no overclock */
         return;
     }
     P->CpuTemp = t;
 
-    /* stock msm-thermal: limit 80 C, hysteresis 10 C, freq-step 2 */
+    /* overclock speeds only while the CPU is below 70 C (back on below 62 C) */
+    if (t >= OC_HOT_C) {
+        P->OcHot = TRUE;
+    } else if (t < OC_COOL_C) {
+        P->OcHot = FALSE;
+    }
+
+    /* stock msm-thermal: limit 80 C, hysteresis 10 C, freq-step 2 (counted from the speed in use) */
     if (t >= 80) {
-        P->ThermalCapIdx = (P->ThermalCapIdx > IDX_400 + 2) ? P->ThermalCapIdx - 2 : IDX_400;
+        ULONG from = min(P->ThermalCapIdx, P->CurIdx);
+
+        P->ThermalCapIdx = (from > IDX_400 + 2) ? from - 2 : IDX_400;
     } else if (t < 70) {
         P->ThermalCapIdx = min(P->ThermalCapIdx + 2, (ULONG)IDX_TOP);
     }
@@ -145,9 +230,11 @@ static VOID ThermalUpdate(PPLAT P)
 
 static VOID GovTick(PVOID Context)
 {
-    PPLAT     P = (PPLAT)Context;
-    ULONGLONG now;
-    ULONG     load, cur, target, maxIdx, minIdx, mode, userMax;
+    PPLAT              P = (PPLAT)Context;
+    const GOV_PROFILE *pr;
+    ULONGLONG          now;
+    ULONG              load, cur, target, maxIdx, minIdx, mode, userMax, top, prof, hispeed, tries;
+    LONG               pct;
 
     load = SampleLoad(P);       /* outside the lock: worker-only data */
 
@@ -167,14 +254,18 @@ static VOID GovTick(PVOID Context)
         return;
     }
 
-    /* limits */
+    /* limits: hardware, overclock, thermal, settings */
     mode = (ULONG)InterlockedCompareExchange(&P->Mode, 0, 0);
     userMax = (ULONG)InterlockedCompareExchange(&P->UserMaxKhz, 0, 0);
-    maxIdx = P->MaxIdxAllowed;
+    top = GovTopIdx(P);
+    maxIdx = top;
     if (!P->PllOk || (P->Rpm.Ready == FALSE)) {
         maxIdx = min(maxIdx, (ULONG)IDX_800);
     }
     maxIdx = min(maxIdx, P->ThermalCapIdx);
+    if (P->OcHot || now < P->OcFromUs) {
+        maxIdx = min(maxIdx, (ULONG)IDX_STOCK_TOP);
+    }
     if (P->Hot105) {
         maxIdx = min(maxIdx, (ULONG)IDX_400);
     }
@@ -184,24 +275,45 @@ static VOID GovTick(PVOID Context)
     if (P->CfgMaxKhz != 0) {
         maxIdx = min(maxIdx, KhzToIdxFloor(P->CfgMaxKhz));
     }
-    if (mode == T550_PLAT_MODE_SAVER || mode == T550_PLAT_MODE_FIXED) {
-        maxIdx = min(maxIdx, (ULONG)IDX_800);
+    if (now < P->UpFailUntilUs && P->UpFailIdx > 0) {
+        maxIdx = min(maxIdx, P->UpFailIdx - 1);
     }
-    minIdx = KhzToIdxCeil(P->CfgMinKhz);
+
+    /* profile: battery saver mode, or the Windows power settings in the automatic mode */
+    prof = (mode == T550_PLAT_MODE_SAVER) ? PROF_SAVER :
+           (mode == T550_PLAT_MODE_AUTO) ? ChooseProfile(P) : PROF_BALANCED;
+    pr = &s_Prof[prof];
+    P->Profile = prof;
+    if (mode == T550_PLAT_MODE_AUTO || mode == T550_PLAT_MODE_SAVER) {
+        maxIdx = min(maxIdx, pr->CapIdx);
+    }
+    minIdx = max(KhzToIdxCeil(P->CfgMinKhz), (mode == T550_PLAT_MODE_AUTO) ? pr->FloorIdx : 0);
     minIdx = max(minIdx, P->ThermalFloorIdx);
-    if (mode == T550_PLAT_MODE_FIXED) {
-        minIdx = IDX_800;
+    if (mode == T550_PLAT_MODE_AUTO) {
+        /* power plan "maximum / minimum processor state", as a share of the highest speed */
+        pct = InterlockedCompareExchange(&P->ProcMaxPct, 0, 0);
+        if (pct >= 0 && pct < 100) {
+            maxIdx = min(maxIdx, KhzToIdxFloor((ULONG)((ULONGLONG)g_Freq[top].Khz * (ULONG)pct / 100)));
+        }
+        pct = InterlockedCompareExchange(&P->ProcMinPct, 0, 0);
+        if (pct > 0) {
+            minIdx = max(minIdx, KhzToIdxCeil((ULONG)((ULONGLONG)g_Freq[top].Khz * (ULONG)min(pct, 100) / 100)));
+        }
     }
     if (minIdx > maxIdx) {
         minIdx = maxIdx;
     }
+    hispeed = (pr->HispeedIdx >= IDX_TOP) ? maxIdx : min(pr->HispeedIdx, maxIdx);
+    P->HispeedIdx = hispeed;
 
     /* interactive-style choice */
-    if (mode == T550_PLAT_MODE_MAX || mode == T550_PLAT_MODE_FIXED) {
+    if (mode == T550_PLAT_MODE_MAX) {
         target = maxIdx;
+    } else if (mode == T550_PLAT_MODE_FIXED) {
+        target = KhzToIdxFloor((ULONG)InterlockedCompareExchange(&P->FixedKhz, 0, 0));
     } else {
-        if (load >= GO_HISPEED_LOAD && cur < HISPEED_IDX) {
-            target = HISPEED_IDX;
+        if (load >= pr->GoHispeedLoad && cur < hispeed) {
+            target = hispeed;
             P->HispeedSinceUs = now;
         } else {
             ULONGLONG want = (ULONGLONG)g_Freq[cur].Khz * load;
@@ -209,14 +321,17 @@ static VOID GovTick(PVOID Context)
 
             target = NFREQ - 1;
             for (i = 0; i < NFREQ; i++) {
-                if ((ULONGLONG)g_Freq[i].Khz * s_TargetLoad[i] >= want) {
+                LONG tl = (LONG)s_TargetLoad[i] + pr->TargetAdj;
+
+                tl = max(30, min(tl, 99));
+                if ((ULONGLONG)g_Freq[i].Khz * (ULONG)tl >= want) {
                     target = i;
                     break;
                 }
             }
             /* above_hispeed_delay */
-            if (target > HISPEED_IDX && target > cur && now - P->HispeedSinceUs < ABOVE_HISPEED_DELAY_US) {
-                target = max(cur, (ULONG)HISPEED_IDX);
+            if (target > hispeed && target > cur && now - P->HispeedSinceUs < ABOVE_HISPEED_DELAY_US) {
+                target = max(cur, hispeed);
             }
         }
         /* min_sample_time before going down */
@@ -233,19 +348,108 @@ static VOID GovTick(PVOID Context)
         target = minIdx;
     }
 
-    if (target != cur) {
+    /* change; a refused step up is retried one speed lower (at most three tries a tick) */
+    for (tries = 0; tries < 3 && target != cur && P->HwOk; tries++) {
         NTSTATUS s = DvfsSetIndex(P, target);
 
-        if (!NT_SUCCESS(s) && target > cur) {
-            /* could not go up (e.g. TURBO refused): limits are updated, retry later */
-            T550Log(&P->Log, "gov: %u -> %u kHz refused (0x%08x)", g_Freq[cur].Khz, g_Freq[target].Khz, s);
+        if (NT_SUCCESS(s) || target < cur) {
+            break;
         }
-        if (P->CurIdx >= HISPEED_IDX && cur < HISPEED_IDX) {
-            P->HispeedSinceUs = now;
+        T550Log(&P->Log, "gov: %u -> %u kHz refused (0x%08x)", g_Freq[cur].Khz, g_Freq[target].Khz, s);
+        P->UpFailIdx = target;
+        P->UpFailUntilUs = now + UP_FAIL_HOLD_US;
+        cur = P->CurIdx;            /* a failed change may have left the clock elsewhere */
+        if (target == 0 || target - 1 <= cur) {
+            break;
         }
+        target--;
+    }
+    if (P->CurIdx >= hispeed && cur < hispeed) {
+        P->HispeedSinceUs = now;
     }
     DvfsMaintenance(P);
     KeReleaseGuardedMutex(&P->Lock);
+}
+
+/* ------------------------------------------------------------------ */
+/* Windows power settings (power plan, processor state, battery saver) */
+/* ------------------------------------------------------------------ */
+static BOOLEAN GuidIs(LPCGUID A, const GUID *B)
+{
+    return RtlCompareMemory(A, B, sizeof(GUID)) == sizeof(GUID);
+}
+
+static POWER_SETTING_CALLBACK PowerSettingCb;
+
+static NTSTATUS PowerSettingCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context)
+{
+    PPLAT P = (PPLAT)Context;
+    ULONG v = 0;
+
+    if (SettingGuid == NULL || Value == NULL || P == NULL) {
+        return STATUS_SUCCESS;
+    }
+    if (GuidIs(SettingGuid, &T550_GUID_POWERSCHEME_PERSONALITY)) {
+        GUID g;
+        LONG kind = 3;
+
+        if (ValueLength >= sizeof(GUID)) {
+            RtlCopyMemory(&g, Value, sizeof(GUID));
+            if (GuidIs(&g, &T550_GUID_TYPICAL_POWER_SAVINGS)) {
+                kind = 0;
+            } else if (GuidIs(&g, &T550_GUID_MIN_POWER_SAVINGS)) {
+                kind = 1;
+            } else if (GuidIs(&g, &T550_GUID_MAX_POWER_SAVINGS)) {
+                kind = 2;
+            }
+            InterlockedExchange(&P->PlanKind, kind);
+        }
+        return STATUS_SUCCESS;
+    }
+    if (ValueLength < sizeof(ULONG)) {
+        return STATUS_SUCCESS;
+    }
+    RtlCopyMemory(&v, Value, sizeof(ULONG));
+    if (GuidIs(SettingGuid, &T550_GUID_PROCESSOR_THROTTLE_MAXIMUM)) {
+        InterlockedExchange(&P->ProcMaxPct, (LONG)min(v, 100u));
+    } else if (GuidIs(SettingGuid, &T550_GUID_PROCESSOR_THROTTLE_MINIMUM)) {
+        InterlockedExchange(&P->ProcMinPct, (LONG)min(v, 100u));
+    } else if (GuidIs(SettingGuid, &T550_GUID_POWER_SAVING_STATUS)) {
+        InterlockedExchange(&P->SaverOn, v ? 1 : 0);
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID PowerSettingsRegister(PPLAT P)
+{
+    static const GUID *const guids[5] = {
+        &T550_GUID_POWERSCHEME_PERSONALITY, &T550_GUID_PROCESSOR_THROTTLE_MAXIMUM,
+        &T550_GUID_PROCESSOR_THROTTLE_MINIMUM, &T550_GUID_POWER_SAVING_STATUS, NULL};
+    ULONG i;
+
+    for (i = 0; i < ARRAYSIZE(P->PsReg) && guids[i] != NULL; i++) {
+        if (P->PsReg[i] == NULL) {
+            NTSTATUS s = PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(P->Device), guids[i],
+                                                        PowerSettingCb, P, &P->PsReg[i]);
+
+            if (!NT_SUCCESS(s)) {
+                P->PsReg[i] = NULL;
+                T550Log(&P->Log, "power setting %u: registration failed 0x%08x", i, s);
+            }
+        }
+    }
+}
+
+VOID PowerSettingsUnregister(PPLAT P)
+{
+    ULONG i;
+
+    for (i = 0; i < ARRAYSIZE(P->PsReg); i++) {
+        if (P->PsReg[i] != NULL) {
+            (VOID)PoUnregisterPowerSettingCallback(P->PsReg[i]);
+            P->PsReg[i] = NULL;
+        }
+    }
 }
 
 NTSTATUS GovStart(PPLAT P)
@@ -304,18 +508,49 @@ VOID GovStop(PPLAT P)
 
 VOID GovStatus(PPLAT P, T550_TEXT *T)
 {
-    static const CHAR *modes[] = { "auto (by load)", "battery saver (max 800 MHz)", "maximum", "fixed 800 MHz" };
+    static const CHAR *modes[] = { "auto (by load)", "battery saver (max 800 MHz)", "maximum", "fixed" };
+    /* EFFECTIVE_POWER_MODE 0..6, with the Windows 10 slider names */
+    static const CHAR *winModes[] = { "battery saver", "better battery", "better performance (balanced)",
+                                      "high performance (legacy slider)", "best performance", "game mode",
+                                      "mixed reality" };
+    static const CHAR *plans[] = { "balanced", "high performance", "power saver", "other" };
     ULONG     mode = (ULONG)InterlockedCompareExchange(&P->Mode, 0, 0);
+    LONG      win = InterlockedCompareExchange(&P->WinMode, 0, 0);
+    LONG      plan = InterlockedCompareExchange(&P->PlanKind, 0, 0);
+    LONG      saver = InterlockedCompareExchange(&P->SaverOn, 0, 0);
+    LONG      pmin = InterlockedCompareExchange(&P->ProcMinPct, 0, 0);
+    LONG      pmax = InterlockedCompareExchange(&P->ProcMaxPct, 0, 0);
     ULONG     i;
     ULONGLONG total = 0;
 
-    T550Text(T, "Mode           : %s, user cap %u MHz\r\n", mode < 4 ? modes[mode] : "?",
-             (ULONG)InterlockedCompareExchange(&P->UserMaxKhz, 0, 0) / 1000);
+    if (mode == T550_PLAT_MODE_FIXED) {
+        T550Text(T, "Mode           : fixed %u MHz, user cap %u MHz\r\n",
+                 (ULONG)InterlockedCompareExchange(&P->FixedKhz, 0, 0) / 1000,
+                 (ULONG)InterlockedCompareExchange(&P->UserMaxKhz, 0, 0) / 1000);
+    } else {
+        T550Text(T, "Mode           : %s, user cap %u MHz\r\n", mode < 4 ? modes[mode] : "?",
+                 (ULONG)InterlockedCompareExchange(&P->UserMaxKhz, 0, 0) / 1000);
+    }
+    if (mode == T550_PLAT_MODE_MAX || mode == T550_PLAT_MODE_FIXED) {
+        T550Text(T, "Profile        : - (not used in this mode)\r\n");
+    } else {
+        T550Text(T, "Profile        : %s (jump to %u MHz at %u %% load)\r\n", s_Prof[P->Profile % NPROF].Name,
+                 g_Freq[P->HispeedIdx % NFREQ].Khz / 1000, s_Prof[P->Profile % NPROF].GoHispeedLoad);
+    }
+    T550Text(T, "Windows power  : mode %s, battery saver %s, plan %s, ",
+             (win >= 0 && win <= 6) ? winModes[win] : "unknown (T550 service not running)",
+             saver < 0 ? "?" : (saver ? "ON" : "off"), (plan >= 0 && plan <= 3) ? plans[plan] : "?");
+    if (pmin >= 0 && pmax >= 0) {
+        T550Text(T, "processor state %d..%d %%\r\n", pmin, pmax);
+    } else {
+        T550Text(T, "processor state ?\r\n");
+    }
     T550Text(T, "Load           : %u %% (CPU0-3: %u %u %u %u)\r\n", P->Load,
              P->LoadCpu[0], P->LoadCpu[1], P->LoadCpu[2], P->LoadCpu[3]);
-    T550Text(T, "Thermal        : CPU %d C%s, cap %u MHz%s%s\r\n", P->CpuTemp,
+    T550Text(T, "Thermal        : CPU %d C%s, cap %u MHz%s%s%s\r\n", P->CpuTemp,
              P->CpuTempValid ? "" : " (no reading)", g_Freq[P->ThermalCapIdx].Khz / 1000,
-             P->Hot105 ? ", EMERGENCY 400 MHz" : "", P->ThermalFloorIdx ? ", cold: min 533 MHz" : "");
+             P->Hot105 ? ", EMERGENCY 400 MHz" : "", P->ThermalFloorIdx ? ", cold: min 533 MHz" : "",
+             (P->OcHot && InterlockedCompareExchange(&P->OcOn, 0, 0)) ? ", too warm for overclock" : "");
     T550Text(T, "Changes        : %u, failures %u\r\n", P->Transitions, P->Failures);
     for (i = 0; i < NFREQ; i++) {
         total += P->TimeInIdxUs[i];
@@ -324,6 +559,9 @@ VOID GovStatus(PPLAT P, T550_TEXT *T)
     for (i = 0; i < NFREQ; i++) {
         ULONG pct = total ? (ULONG)((P->TimeInIdxUs[i] * 100) / total) : 0;
 
+        if (i >= IDX_OC_FIRST && P->TimeInIdxUs[i] == 0 && GovTopIdx(P) < i) {
+            continue;       /* overclock speeds only when used or allowed */
+        }
         T550Text(T, " %u:%u%%", g_Freq[i].Khz / 1000, pct);
     }
     T550Text(T, "\r\n");

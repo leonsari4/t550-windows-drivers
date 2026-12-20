@@ -11,10 +11,12 @@
  *
  * The capacitive keys (T15; bit 0 Recent, bit 1 Back as in Samsung's
  * mxt_t driver for board revision 3 and later): Recent = Win+Tab (Task
- * View); Back = Backspace by default, or Alt+Left, browser Back, Escape or
- * nothing (setting "BackKey", t550info).  A held key is always released
- * when the screen turns off or the controller is reset, so a key can never
- * stay down (Windows would repeat it).
+ * View); Back = Alt+Left by default (the "back" shortcut of Explorer,
+ * browsers and Settings; Backspace did nothing outside text fields), or
+ * Backspace, browser Back, Escape or nothing (setting "BackKey", t550info).
+ * A held key is always released when the screen turns off or the
+ * controller is reset, so a key can never stay down (Windows would repeat
+ * it).
  */
 #include "../common/t550hw.h"
 #include <initguid.h>
@@ -946,6 +948,7 @@ static NTSTATUS TouchDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     KeInitializeGuardedMutex(&T->Lock);
     T550LogInit(&T->Log);
     T->Bus.HalfUs = 2;
+    T->BackKey = T550_BACKKEY_DEFAULT;
 
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         UNICODE_STRING n;

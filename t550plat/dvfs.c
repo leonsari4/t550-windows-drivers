@@ -14,6 +14,14 @@
  * Ordering (stock cpr_scale_voltage): going up MX vote -> APC voltage ->
  * mem-acc -> frequency; going down frequency -> mem-acc -> APC voltage ->
  * MX vote (the MX vote is lowered later by the governor).
+ *
+ * Overclock (owner's choice in t550info, off by default): the speeds above
+ * 1190.4 MHz from the stock A53 PLL table, all at one voltage set by the
+ * owner (1.25 V .. 1.40 V, never below the TURBO open-loop voltage).
+ *
+ * Faults: a failed voltage write is retried; only repeated failures turn
+ * voltage control off, and then the speed is held at 800 MHz or below
+ * (1.0.6 stopped at 400 MHz for good after one failure).
  */
 #include "plat.h"
 
@@ -85,6 +93,11 @@ const FREQ_ENTRY g_Freq[NFREQ] = {
     {  998400, 5, FUSE_TURBO, SRC_A53PLL, 1, 52 },  /* 19.2 * 52 */
     { 1094400, 6, FUSE_TURBO, SRC_A53PLL, 1, 57 },  /* 19.2 * 57 */
     { 1190400, 7, FUSE_TURBO, SRC_A53PLL, 1, 62 },  /* 19.2 * 62 */
+    /* overclock: stock apcs_pll_freq entries (VCO 0, M 0, N 1) and 1305.6 between them */
+    { 1248000, 7, FUSE_TURBO, SRC_A53PLL, 1, 65 },  /* 19.2 * 65 */
+    { 1305600, 7, FUSE_TURBO, SRC_A53PLL, 1, 68 },  /* 19.2 * 68 */
+    { 1363200, 7, FUSE_TURBO, SRC_A53PLL, 1, 71 },  /* 19.2 * 71 */
+    { 1401600, 7, FUSE_TURBO, SRC_A53PLL, 1, 73 },  /* 19.2 * 73 */
 };
 
 /* stock cpr-regulator properties */
@@ -150,6 +163,26 @@ ULONG DvfsReadApcUv(PPLAT P)
     return UltHfUv(v);
 }
 
+/* highest VDD_APC allowed right now: stock limit, or the overclock limit while overclock is armed */
+static ULONG ApcLimitUv(PPLAT P)
+{
+    return InterlockedCompareExchange(&P->OcOn, 0, 0) ? APC_OC_MAX_UV : APC_MAX_UV;
+}
+
+/* voltage for a table index: open-loop corner voltage, or the overclock voltage */
+ULONG DvfsIdxUv(PPLAT P, ULONG Idx)
+{
+    ULONG uv;
+
+    if (Idx < IDX_OC_FIRST) {
+        return P->CornerUv[g_Freq[Idx].Fuse];
+    }
+    uv = (ULONG)InterlockedCompareExchange(&P->OcUv, 0, 0);
+    uv = max(uv, P->CornerUv[FUSE_TURBO]);
+    uv = max(uv, (ULONG)APC_OC_MIN_UV);
+    return min(uv, (ULONG)APC_OC_MAX_UV);
+}
+
 /* Compute the S2 set point for a voltage, rounding up like the stock driver */
 static BOOLEAN ApcVsetFor(PPLAT P, ULONG Uv, UCHAR *Vset, ULONG *Actual)
 {
@@ -170,44 +203,60 @@ static BOOLEAN ApcVsetFor(PPLAT P, ULONG Uv, UCHAR *Vset, ULONG *Actual)
         *Vset = (UCHAR)(lv | 0x60);
         *Actual = 750000 + lv * 25000;
     }
-    return (*Actual >= APC_MIN_UV && *Actual <= APC_MAX_UV);
+    return (*Actual >= APC_MIN_UV && *Actual <= ApcLimitUv(P));
 }
 
 static NTSTATUS ApcSetUv(PPLAT P, ULONG Uv)
 {
     UCHAR    vset = 0, rb = 0;
-    ULONG    actual = 0, old = P->CurApcUv;
-    NTSTATUS s;
+    ULONG    actual = 0, old = P->CurApcUv, limit = ApcLimitUv(P), now, tryN;
+    NTSTATUS s = STATUS_UNSUCCESSFUL;
 
     if (!P->VoltOk) {
         return STATUS_NOT_SUPPORTED;
     }
-    if (Uv < APC_MIN_UV || Uv > APC_MAX_UV || !ApcVsetFor(P, Uv, &vset, &actual)) {
-        T550Log(&P->Log, "APC: refused %u uV (outside %u..%u)", Uv, APC_MIN_UV, APC_MAX_UV);
+    if (Uv < APC_MIN_UV || Uv > limit || !ApcVsetFor(P, Uv, &vset, &actual)) {
+        T550Log(&P->Log, "APC: refused %u uV (outside %u..%u)", Uv, APC_MIN_UV, limit);
         return STATUS_INVALID_PARAMETER;
     }
     if (actual == old) {
         return STATUS_SUCCESS;
     }
-    s = T550SpmiWrite(&P->S2, REG_VSET, vset);
-    if (NT_SUCCESS(s)) {
-        s = T550SpmiRead(&P->S2, REG_VSET, &rb);
-        if (NT_SUCCESS(s) && rb != vset) {
-            s = STATUS_DEVICE_DATA_ERROR;
+    /* write and read back, up to three times (one bad SPMI transfer must not end voltage control) */
+    for (tryN = 0; tryN < 3; tryN++) {
+        s = T550SpmiWrite(&P->S2, REG_VSET, vset);
+        if (NT_SUCCESS(s)) {
+            s = T550SpmiRead(&P->S2, REG_VSET, &rb);
+            if (NT_SUCCESS(s) && rb != vset) {
+                s = STATUS_DEVICE_DATA_ERROR;
+            }
         }
+        if (NT_SUCCESS(s)) {
+            break;
+        }
+        P->LastSpmiStatus = P->S2.LastStatus;
+        KeStallExecutionProcessor(20);
     }
     if (!NT_SUCCESS(s)) {
-        /* Find out what the regulator is really at */
-        ULONG now = DvfsReadApcUv(P);
-
-        T550Log(&P->Log, "APC: setting %u uV failed (0x%08x), reads %u uV", actual, s, now);
+        /* find out what the regulator is really at */
+        now = DvfsReadApcUv(P);
+        P->VoltFails++;
+        P->VoltFailRun++;
+        T550Log(&P->Log, "APC: setting %u uV failed 3x (0x%08x, spmi status %02x, read %02x), reads %u uV (run %u)",
+                actual, s, P->LastSpmiStatus, rb, now, P->VoltFailRun);
         if (now != 0) {
             P->CurApcUv = now;
         }
-        P->VoltOk = FALSE;
-        (VOID)RtlStringCbCopyA(P->NoVoltReason, sizeof(P->NoVoltReason), "voltage write failed");
+        if (P->VoltFailRun >= 5) {
+            /* the regulator does not take writes: stay at speeds that need no change */
+            P->VoltOk = FALSE;
+            P->MaxIdxAllowed = min(P->MaxIdxAllowed, (ULONG)IDX_800);
+            (VOID)RtlStringCbCopyA(P->NoVoltReason, sizeof(P->NoVoltReason), "voltage writes keep failing");
+            T550Log(&P->Log, "APC: 5 failures in a row - voltage control off, at most 800 MHz");
+        }
         return s;
     }
+    P->VoltFailRun = 0;
     if (actual > old) {
         /* wait for the ramp (stock: DIV_ROUND_UP(delta, step_rate)) plus margin */
         ULONG us = (actual - old + P->ApcStepRate - 1) / P->ApcStepRate + 20;
@@ -459,6 +508,66 @@ static NTSTATUS TurboPrepare(PPLAT P)
 /* ------------------------------------------------------------------ */
 /* operating point change                                             */
 /* ------------------------------------------------------------------ */
+
+/*
+ * Without voltage control (none from the start, or lost after repeated
+ * write failures): may this speed run at the voltage the regulator is at?
+ * Only GPLL0 rates up to 800 MHz, and only if their open-loop voltage is
+ * met, or if they are not above the boot speed while the voltage is not
+ * below the boot voltage (the boot state is known to work).
+ */
+BOOLEAN DvfsOkWithoutVolt(PPLAT P, ULONG Idx)
+{
+    if (Idx >= NFREQ || Idx > IDX_800 || g_Freq[Idx].Src != SRC_GPLL0) {
+        return FALSE;
+    }
+    if (P->CurApcUv >= P->CornerUv[g_Freq[Idx].Fuse]) {
+        return TRUE;
+    }
+    return (BOOLEAN)(P->CurApcUv >= P->BootApcUv && Idx <= P->BootIdx);
+}
+
+/* which table entry is the mux running? NFREQ if none */
+static ULONG IdxFromHw(PPLAT P)
+{
+    ULONG cfg = T550Rd(&P->Apcs, APCS_CFG_RCGR);
+    ULONG src = (cfg & CFG_SRC_MASK) >> CFG_SRC_SHIFT;
+    ULONG half = cfg & CFG_DIV_MASK;
+    ULONG l = T550Rd(&P->Pll, PLL_L) & 0xFF;
+    ULONG i;
+
+    for (i = 0; i < NFREQ; i++) {
+        if (g_Freq[i].Src == src && g_Freq[i].DivField == (half ? half : 1) &&
+            (src != SRC_A53PLL || g_Freq[i].PllL == l)) {
+            return i;
+        }
+    }
+    return NFREQ;
+}
+
+/*
+ * A mux switch did not complete: find out where the clock really is and
+ * carry on; only three failures in a row stop scaling (the CPU then stays
+ * at the speed the hardware reports).
+ */
+static VOID MuxFault(PPLAT P, const CHAR *What, NTSTATUS S)
+{
+    ULONG idx = IdxFromHw(P);
+
+    P->Failures++;
+    P->MuxFails++;
+    P->MuxFailRun++;
+    if (idx < NFREQ) {
+        P->CurIdx = idx;
+    }
+    T550Log(&P->Log, "mux: switch to %s failed 0x%08x (cmd %08x cfg %08x), clock now %u kHz (run %u)", What, S,
+            T550Rd(&P->Apcs, APCS_CMD_RCGR), T550Rd(&P->Apcs, APCS_CFG_RCGR),
+            idx < NFREQ ? g_Freq[idx].Khz : 0, P->MuxFailRun);
+    if (P->MuxFailRun >= 3 || idx >= NFREQ) {
+        T550Log(&P->Log, "mux: giving up - scaling stopped");
+        P->HwOk = FALSE;
+    }
+}
 NTSTATUS DvfsSetIndex(PPLAT P, ULONG Idx)
 {
     const FREQ_ENTRY *t;
@@ -470,6 +579,10 @@ NTSTATUS DvfsSetIndex(PPLAT P, ULONG Idx)
     if (!P->HwOk || Idx >= NFREQ || Idx > P->MaxIdxAllowed) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (Idx >= IDX_OC_FIRST &&
+        (!InterlockedCompareExchange(&P->OcOn, 0, 0) || T550NowUs() < P->OcFromUs || P->OcHot)) {
+        return STATUS_NOT_SUPPORTED;            /* overclock speeds only when armed */
+    }
     if (Idx == from) {
         return STATUS_SUCCESS;
     }
@@ -477,13 +590,13 @@ NTSTATUS DvfsSetIndex(PPLAT P, ULONG Idx)
     newFuse = t->Fuse;
 
     if (!P->VoltOk) {
-        /* no voltage control: only GPLL0 rates at or below the boot rate */
-        if (t->Src != SRC_GPLL0 || Idx > IDX_800) {
+        /* no voltage control: only GPLL0 rates the present voltage is enough for */
+        if (!DvfsOkWithoutVolt(P, Idx)) {
             return STATUS_NOT_SUPPORTED;
         }
         newUv = P->CurApcUv;
     } else {
-        newUv = P->CornerUv[newFuse];
+        newUv = DvfsIdxUv(P, Idx);
     }
 
     if (t->Src == SRC_A53PLL) {
@@ -513,9 +626,7 @@ NTSTATUS DvfsSetIndex(PPLAT P, ULONG Idx)
     usedPll = (g_Freq[from].Src == SRC_A53PLL);
     s = MuxSet(P, SRC_GPLL0, g_Freq[IDX_400].DivField);
     if (!NT_SUCCESS(s)) {
-        T550Log(&P->Log, "mux: switch to safe rate failed 0x%08x - scaling stopped", s);
-        P->HwOk = FALSE;
-        P->Failures++;
+        MuxFault(P, "safe rate", s);
         return s;
     }
     P->CurIdx = IDX_400;
@@ -533,13 +644,15 @@ NTSTATUS DvfsSetIndex(PPLAT P, ULONG Idx)
     if (Idx != IDX_400) {
         s = MuxSet(P, t->Src, t->DivField);
         if (!NT_SUCCESS(s)) {
-            T550Log(&P->Log, "mux: switch to %u kHz failed 0x%08x - scaling stopped", t->Khz, s);
-            P->HwOk = FALSE;
-            P->Failures++;
+            MuxFault(P, "target rate", s);
             return s;
         }
     }
     P->CurIdx = Idx;
+    P->MuxFailRun = 0;
+    if (Idx >= IDX_OC_FIRST) {
+        P->OcUses++;
+    }
     if (usedPll && t->Src != SRC_A53PLL) {
         PllDisable(P);
     }
@@ -559,9 +672,22 @@ NTSTATUS DvfsSetIndex(PPLAT P, ULONG Idx)
     return STATUS_SUCCESS;
 }
 
-/* Lower the MX vote again some time after leaving TURBO */
+/*
+ * Lower the MX vote again some time after leaving TURBO; retry a voltage
+ * that could not be lowered; apply a changed overclock voltage while an
+ * overclock speed runs (raised at once, lowered like any other step down).
+ */
 VOID DvfsMaintenance(PPLAT P)
 {
+    if (P->VoltOk && P->CurIdx < NFREQ) {
+        ULONG want = DvfsIdxUv(P, P->CurIdx);
+
+        if (P->CurApcUv > want && P->CurFuse == g_Freq[P->CurIdx].Fuse) {
+            (VOID)ApcSetUv(P, want);
+        } else if (P->CurApcUv < want && P->CurIdx >= IDX_OC_FIRST) {
+            (VOID)ApcSetUv(P, want);
+        }
+    }
     if (P->Rpm.Ready && P->MxFloor != 0 && P->MxVote > P->MxFloor &&
         g_Freq[P->CurIdx].Fuse != FUSE_TURBO &&
         T550NowUs() - P->TurboLeftUs > 2000000) {
@@ -583,8 +709,15 @@ VOID DvfsRestoreBoot(PPLAT P)
 
     if (up) {
         /* voltage, mem-acc, then frequency */
-        (VOID)ApcSetUv(P, P->BootApcUv);
+        if (!NT_SUCCESS(ApcSetUv(P, P->BootApcUv))) {
+            T550Log(&P->Log, "restore: voltage not raised - clock left at %u kHz", g_Freq[P->CurIdx].Khz);
+            return;     /* never a higher clock without the voltage for it */
+        }
         T550Wr(&P->MemAcc, 0, (T550Rd(&P->MemAcc, 0) & ~MEMACC_MASK) | (P->BootMemAcc & MEMACC_MASK));
+    } else if (!P->VoltOk && !DvfsOkWithoutVolt(P, P->BootIdx)) {
+        T550Log(&P->Log, "restore: no voltage control, %u uV too low for the boot clock - clock left at %u kHz",
+                P->CurApcUv, g_Freq[P->CurIdx].Khz);
+        return;
     }
     if (NT_SUCCESS(MuxSet(P, SRC_GPLL0, g_Freq[IDX_400].DivField)) &&
         NT_SUCCESS(MuxSet(P, SRC_GPLL0, g_Freq[P->BootIdx].DivField))) {
@@ -808,8 +941,20 @@ VOID DvfsStatus(PPLAT P, T550_TEXT *T)
              P->CxVote, P->MxVote, P->CxFloor, P->MxFloor);
     T550Text(T, "L7 (PLL 1.8 V) : %u mV\r\n", PmicLdoUv(&P->L7, &en7) / 1000);
     T550Text(T, "Max allowed    : %u MHz   voltage control: %s   TURBO: %s\r\n",
-             g_Freq[P->MaxIdxAllowed].Khz / 1000, P->VoltOk ? "yes" : P->NoVoltReason,
+             g_Freq[GovTopIdx(P)].Khz / 1000, P->VoltOk ? "yes" : P->NoVoltReason,
              P->TurboOk ? "confirmed" : (P->NoTurboReason[0] != '-' ? P->NoTurboReason : "not used yet"));
+    {
+        LONG ocKhz = InterlockedCompareExchange(&P->OcKhz, 0, 0);
+        LONG ocOn = InterlockedCompareExchange(&P->OcOn, 0, 0);
+
+        T550Text(T, "Overclock      : %s, up to %u MHz at %u mV%s%s, used %u times\r\n",
+                 ocKhz == 0 ? "off" : (ocOn ? "ON" : "set but not active"), (ULONG)ocKhz / 1000,
+                 DvfsIdxUv(P, IDX_TOP) / 1000,
+                 P->OcCrashOff ? ", SWITCHED OFF: Windows did not shut down properly while overclocked" : "",
+                 P->OcHot ? ", paused: CPU too warm" : "", P->OcUses);
+    }
+    T550Text(T, "Faults         : voltage %u (in a row %u, last spmi status %02x), clock switch %u\r\n",
+             P->VoltFails, P->VoltFailRun, P->LastSpmiStatus, P->MuxFails);
     T550Text(T, "Open-loop      : SVS %u  NOM %u  TURBO %u mV (fuse steps %d %d %d, +50 mV Samsung boost)\r\n",
              P->CornerUv[1] / 1000, P->CornerUv[2] / 1000, P->CornerUv[3] / 1000,
              P->FuseSteps[1], P->FuseSteps[2], P->FuseSteps[3]);

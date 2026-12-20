@@ -33,9 +33,21 @@ typedef struct _T550_SET_VALUE {
 } T550_SET_VALUE;
 
 /* Keys for the platform driver (t550plat) */
-#define T550_KEY_PLAT_MODE      1   /* 0 auto (by load), 1 battery saver (max 800 MHz),
-                                       2 maximum (always top speed), 3 fixed 800 MHz */
+#define T550_KEY_PLAT_MODE      1   /* 0 auto (by load and the Windows power mode), 1 battery saver
+                                       (max 800 MHz), 2 maximum (always top speed), 3 fixed speed */
 #define T550_KEY_PLAT_MAXKHZ    2   /* user cap in kHz, 0 = no cap */
+#define T550_KEY_PLAT_OC_KHZ    3   /* overclock: highest speed in kHz (1248000..1401600), 0 = off */
+#define T550_KEY_PLAT_OC_UV     4   /* overclock: VDD_APC in microvolts (1250000..1400000) */
+#define T550_KEY_PLAT_FIXED_KHZ 5   /* speed of the fixed mode in kHz */
+#define T550_KEY_PLAT_WINMODE   6   /* Windows power mode (EFFECTIVE_POWER_MODE 0..6, -1 unknown),
+                                       sent by the T550 service (t550info.exe /service) */
+#define T550_KEY_PLAT_USB_FORCEFS 7 /* 1 = USB devices run at full speed (12 Mbit/s): no high-speed handshake */
+
+/* overclock limits (also checked by the driver) */
+#define T550_OC_MIN_KHZ         1248000
+#define T550_OC_MAX_KHZ         1401600
+#define T550_OC_MIN_UV          1250000
+#define T550_OC_MAX_UV          1400000
 
 /* Keys for the buttons driver (t550keys) */
 #define T550_KEY_KEYS_BRIGHTNESS 10 /* backlight level 1..255 */
@@ -49,8 +61,9 @@ typedef struct _T550_SET_VALUE {
 
 /* Keys for the touchscreen driver (t550touch) */
 #define T550_KEY_TOUCH_BACKKEY   40 /* what the Back touch key sends, T550_BACKKEY_* */
-#define T550_BACKKEY_BACKSPACE   0  /* Backspace (the long left arrow key) - default */
-#define T550_BACKKEY_ALT_LEFT    1  /* Alt + Left arrow: "back" in Explorer, browsers, Settings */
+#define T550_BACKKEY_BACKSPACE   0  /* Backspace (the long left arrow key) */
+#define T550_BACKKEY_ALT_LEFT    1  /* Alt + Left arrow: "back" in Explorer, browsers, Settings - default */
+#define T550_BACKKEY_DEFAULT     T550_BACKKEY_ALT_LEFT
 #define T550_BACKKEY_BROWSER     2  /* consumer AC Back (browser back key) */
 #define T550_BACKKEY_ESCAPE      3  /* Escape */
 #define T550_BACKKEY_NONE        4  /* nothing */

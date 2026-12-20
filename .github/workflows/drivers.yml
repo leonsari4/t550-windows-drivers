@@ -48,6 +48,11 @@ jobs:
           Get-Content tools\version.h
           "DRVDATE=$((Get-Date).ToString('MM/dd/yyyy'))" >> $env:GITHUB_ENV
 
+      - name: Check the power setting GUIDs against the Windows SDK
+        run: |
+          cmd /c "tools\build-tools.cmd check"
+          if ($LASTEXITCODE -ne 0) { throw "t550plat power setting GUIDs differ from the Windows SDK" }
+
       - name: Build drivers (ARM64)
         run: |
           $msb = "$env:VSDIR\MSBuild\Current\Bin\amd64\MSBuild.exe"

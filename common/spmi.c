@@ -70,21 +70,26 @@ VOID T550SpmiClose(PT550_SPMI_PERIPH P)
     P->Open = FALSE;
 }
 
-static NTSTATUS SpmiWaitDone(PT550_MMIO Chan)
+static NTSTATUS SpmiWaitDone(PT550_SPMI_PERIPH P, PT550_MMIO Chan)
 {
-    ULONG t;
+    ULONG t, st = 0;
 
     for (t = 0; t < 1000; t++) {
-        ULONG st = T550Rd(Chan, SPMI_STATUS);
-
+        st = T550Rd(Chan, SPMI_STATUS);
         if (st & 0x1) {
             if (st & 0x4) {
+                P->LastStatus = st;
                 return STATUS_ACCESS_DENIED;
             }
-            return (st & 0xA) ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
+            if (st & 0xA) {
+                P->LastStatus = st;
+                return STATUS_IO_DEVICE_ERROR;
+            }
+            return STATUS_SUCCESS;
         }
         KeStallExecutionProcessor(1);
     }
+    P->LastStatus = st | 0x100;     /* 0x100: timed out */
     return STATUS_IO_TIMEOUT;
 }
 
@@ -96,7 +101,7 @@ NTSTATUS T550SpmiRead(PT550_SPMI_PERIPH P, UCHAR Reg, UCHAR *Val)
         return STATUS_DEVICE_NOT_READY;
     }
     T550Wr(&P->Rd, SPMI_CMD, (SPMI_OP_EXT_READL << 27) | ((ULONG)Reg << 4));
-    s = SpmiWaitDone(&P->Rd);
+    s = SpmiWaitDone(P, &P->Rd);
     if (NT_SUCCESS(s)) {
         *Val = (UCHAR)(T550Rd(&P->Rd, SPMI_RDATA0) & 0xFF);
     }
@@ -110,5 +115,5 @@ NTSTATUS T550SpmiWrite(PT550_SPMI_PERIPH P, UCHAR Reg, UCHAR Val)
     }
     T550Wr(&P->Wr, SPMI_WDATA0, Val);
     T550Wr(&P->Wr, SPMI_CMD, (SPMI_OP_EXT_WRITEL << 27) | ((ULONG)Reg << 4));
-    return SpmiWaitDone(&P->Wr);
+    return SpmiWaitDone(P, &P->Wr);
 }

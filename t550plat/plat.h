@@ -18,13 +18,14 @@
 #include "../common/t550ioctl.h"
 
 /* ------------------------------------------------------------------ */
-/* frequency table (stock speed0-bin-v0)                              */
+/* frequency table: stock speed0-bin-v0, then the overclock speeds of the  */
+/* stock A53 PLL table (apcs_pll_freq: 1248, 1363.2, 1401.6 MHz) + 1305.6   */
 /* ------------------------------------------------------------------ */
-#define NFREQ           7
+#define NFREQ           11
 
 typedef struct _FREQ_ENTRY {
     ULONG Khz;
-    ULONG Corner;      /* virtual corner 1..7 */
+    ULONG Corner;      /* virtual corner 1..7 (information only) */
     ULONG Fuse;        /* fuse corner 1 SVS, 2 NOM, 3 TURBO (stock corner map 1 1 2 2 3 3 3) */
     ULONG Src;         /* APCS mux source: 4 = GPLL0 (800 MHz), 5 = A53 PLL */
     ULONG DivField;    /* APCS mux divider field = 2*div - 1 */
@@ -39,6 +40,9 @@ typedef struct _FREQ_ENTRY {
 #define IDX_533         2
 #define IDX_800         3
 #define IDX_998         4
+#define IDX_1094        5
+#define IDX_STOCK_TOP   6   /* 1190.4 MHz: Samsung's "1.2 GHz" */
+#define IDX_OC_FIRST    7   /* 1248 MHz and up: overclock, only when switched on in t550info */
 #define IDX_TOP         (NFREQ - 1)
 
 extern const FREQ_ENTRY g_Freq[NFREQ];
@@ -114,6 +118,40 @@ extern const ULONG g_TsensHwId[TSENS_N];
 /* ------------------------------------------------------------------ */
 #define APC_MIN_UV      1050000     /* stock S2 regulator-min-microvolt */
 #define APC_MAX_UV      1350000     /* stock S2 regulator-max-microvolt */
+#define APC_OC_MIN_UV   1250000     /* overclock voltage setting: lowest value */
+#define APC_OC_MAX_UV   1400000     /* overclock voltage setting: hard upper limit (owner's choice) */
+#define OC_DEFAULT_UV   1350000
+#define OC_START_DELAY_US   30000000ULL     /* overclock only 30 s after the driver starts */
+#define OC_HOT_C        70      /* overclock speeds off from this CPU temperature ... */
+#define OC_COOL_C       62      /* ... and on again below this one */
+
+/* governor profiles, chosen from the mode and the Windows power settings */
+#define PROF_SAVER      0       /* battery saver: at most 800 MHz */
+#define PROF_BATTERY    1       /* "better battery" / power saver plan */
+#define PROF_BALANCED   2       /* slider "better performance" (the default) = balanced */
+#define PROF_PERF       3       /* game mode, mixed reality, legacy high performance slider */
+#define PROF_MAXPERF    4       /* "best performance" / high performance plan */
+#define NPROF           5
+
+/* Windows EFFECTIVE_POWER_MODE values (powersetting.h), sent by the T550 service */
+#define WINMODE_UNKNOWN         (-1)
+#define WINMODE_BATTERY_SAVER   0
+#define WINMODE_BETTER_BATTERY  1
+#define WINMODE_BALANCED        2
+#define WINMODE_HIGH_PERF       3
+#define WINMODE_MAX_PERF        4
+#define WINMODE_GAME            5
+#define WINMODE_MIXED_REALITY   6
+
+/* USB port trace (what the port does while a device is plugged in) */
+#define USB_TRACE_N     48
+
+typedef struct _USB_TRACE_ENTRY {
+    ULONG Us;           /* time since the device was seen */
+    ULONG Portsc;
+    ULONG Cmd;
+    ULONG Sts;
+} USB_TRACE_ENTRY;
 
 /* ------------------------------------------------------------------ */
 /* device context                                                     */
@@ -185,7 +223,7 @@ typedef struct _PLAT {
     ULONG            MxFloor;       /* lowest MX vote that keeps L3 >= boot level */
     ULONG            CxFloor;
     ULONGLONG        TurboLeftUs;   /* time the CPU left TURBO (for MX hysteresis) */
-    ULONG            MaxIdxAllowed; /* hardware/fuse limit */
+    ULONG            MaxIdxAllowed; /* hardware/fuse limit (overclock indices only when switched on) */
 
     /* governor */
     T550_WORKER      Worker;
@@ -211,6 +249,51 @@ typedef struct _PLAT {
     ULONGLONG        IdxSinceUs;
     volatile LONG    Mode;          /* T550_PLAT_MODE_* */
     volatile LONG    UserMaxKhz;
+    volatile LONG    FixedKhz;      /* speed of the fixed mode */
+    ULONG            Profile;       /* PROF_* used by the last tick */
+    ULONG            HispeedIdx;    /* of the profile in use */
+
+    /* overclock (owner's setting, off by default) */
+    volatile LONG    OcKhz;         /* highest overclock speed, 0 = off */
+    volatile LONG    OcUv;          /* VDD_APC for the overclock speeds */
+    volatile LONG    OcOn;          /* overclock armed for this session */
+    BOOLEAN          OcCrashOff;    /* switched off at start: last session did not end cleanly */
+    BOOLEAN          OcHot;
+    ULONGLONG        OcFromUs;
+    ULONG            OcUses;
+
+    /* Windows power settings */
+    PVOID            PsReg[5];      /* PoRegisterPowerSettingCallback handles */
+    volatile LONG    WinMode;       /* WINMODE_* from the T550 service */
+    volatile LONG    SaverOn;       /* battery saver: -1 unknown, 0 off, 1 on */
+    volatile LONG    PlanKind;      /* -1 unknown, 0 balanced, 1 high performance, 2 power saver, 3 other */
+    volatile LONG    ProcMaxPct;    /* plan "maximum processor state", -1 unknown */
+    volatile LONG    ProcMinPct;    /* plan "minimum processor state", -1 unknown */
+
+    /* faults (a failed change no longer stops the governor for good) */
+    ULONG            VoltFailRun;
+    ULONG            VoltFails;
+    ULONG            MuxFails;
+    ULONG            MuxFailRun;
+    ULONG            UpFailIdx;     /* a speed change up to this index failed ... */
+    ULONGLONG        UpFailUntilUs; /* ... so stay below it until then */
+    ULONG            LastSpmiStatus;
+
+    /* USB port watch: full-speed option and plug-in trace */
+    T550_WORKER      UsbWorker;
+    BOOLEAN          UsbWorkerRunning;
+    volatile LONG    UsbForceFs;
+    ULONG            UsbFsWrites;
+    ULONG            UsbPrevCcs;
+    ULONG            UsbTraces;     /* plug-ins traced */
+    ULONG            UsbTraceN;
+    BOOLEAN          UsbTracing;
+    ULONGLONG        UsbTraceStartUs;
+    ULONG            UsbLastSc;
+    ULONG            UsbLastCmd;
+    KGUARDED_MUTEX   UsbLock;       /* trace (worker) against the status text */
+    USB_TRACE_ENTRY  UsbTrace[USB_TRACE_N];
+    BOOLEAN          ShutdownRegistered;
 } PLAT, *PPLAT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PLAT, PlatGet)
@@ -229,9 +312,9 @@ VOID     DvfsInitVotes(_Inout_ PPLAT P);
 VOID     DvfsMaintenance(_Inout_ PPLAT P);
 VOID     DvfsRestoreBoot(_Inout_ PPLAT P);
 ULONG    DvfsReadApcUv(_Inout_ PPLAT P);
-ULONG    PmicLdoUv(_In_ PT550_SPMI_PERIPH Ldo, _Out_opt_ BOOLEAN *Enabled);
-ULONG    PmicSmpsUv(_In_ PT550_SPMI_PERIPH Smps, _Out_opt_ BOOLEAN *Enabled);
-VOID     DvfsStatus(_In_ PPLAT P, _Inout_ T550_TEXT *T);
+ULONG    PmicLdoUv(_Inout_ PT550_SPMI_PERIPH Ldo, _Out_opt_ BOOLEAN *Enabled);
+ULONG    PmicSmpsUv(_Inout_ PT550_SPMI_PERIPH Smps, _Out_opt_ BOOLEAN *Enabled);
+VOID     DvfsStatus(_Inout_ PPLAT P, _Inout_ T550_TEXT *T);
 
 /* tsens.c */
 NTSTATUS TsensInit(_Inout_ PPLAT P);
@@ -243,5 +326,14 @@ VOID     TsensStatus(_In_ PPLAT P, _Inout_ T550_TEXT *T);
 NTSTATUS GovStart(_Inout_ PPLAT P);
 VOID     GovStop(_Inout_ PPLAT P);
 VOID     GovStatus(_In_ PPLAT P, _Inout_ T550_TEXT *T);
+ULONG    GovTopIdx(_In_ PPLAT P);
+ULONG    KhzToIdxCeil(ULONG Khz);
+ULONG    KhzToIdxFloor(ULONG Khz);
+VOID     PowerSettingsRegister(_Inout_ PPLAT P);
+VOID     PowerSettingsUnregister(_Inout_ PPLAT P);
+
+/* dvfs.c (overclock, no voltage control) */
+ULONG    DvfsIdxUv(_In_ PPLAT P, ULONG Idx);
+BOOLEAN  DvfsOkWithoutVolt(_In_ PPLAT P, ULONG Idx);
 
 #endif /* PLAT_H */

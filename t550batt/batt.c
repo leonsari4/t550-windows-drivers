@@ -49,6 +49,8 @@
 #define FG_VFSOC        0xFF
 
 /* charger */
+#define CHG_INT_OK      0xB2        /* bit 2 BATP_OK: battery present (Samsung's "present" test) */
+#define   INT_OK_BATP   0x04
 #define CHG_DTLS_00     0xB3        /* CHGIN_DTLS [6:5], 3 = valid input */
 #define CHG_DTLS_01     0xB4        /* CHG_DTLS [3:0], BAT_DTLS [6:4] */
 #define CHG_DTLS_02     0xB5        /* BYP_DTLS [3:0]; bit 0 = over current (OTG) */
@@ -147,6 +149,8 @@ typedef struct _BATT {
     /* charger / MUIC */
     BOOLEAN        PmOk;
     UCHAR          Dtls00, Dtls01, Cnfg00, Status1, Status2;
+    UCHAR          IntOk;           /* CHG_INT_OK, for the report */
+    BOOLEAN        IntOkValid;
     UCHAR          BootCnfg02, BootCnfg09;
     BOOLEAN        BootSaved;
     BOOLEAN        ExtPower;
@@ -162,6 +166,7 @@ typedef struct _BATT {
     ULONG          Recharges;
     ULONGLONG      LastRechargeUs;
     ULONG          FgFailRun;       /* consecutive failed gauge readings */
+    ULONG          FgFails;         /* all failed gauge readings */
 
     /* OTG */
     UCHAR          LastAdc;
@@ -244,7 +249,13 @@ static BOOLEAN FgPoll(PBATT B, BOOLEAN Full)
     if (!NT_SUCCESS(FgRead16(B, FG_STATUS, &v))) {
         return FALSE;
     }
-    B->Absent = (v & 0x0008) ? TRUE : FALSE;        /* Bst */
+    /*
+     * Bst ("battery absent" from the gauge's thermistor input).  Samsung uses
+     * it only to skip the temperature reading; it is set on this tablet
+     * while the charger is plugged in, so it never decides presence here
+     * (1.0.6 did, and Windows showed a crossed-out battery while charging).
+     */
+    B->Absent = (v & 0x0008) ? TRUE : FALSE;
     if (!NT_SUCCESS(FgRead16(B, FG_REPSOC, &v))) {
         return FALSE;
     }
@@ -762,6 +773,7 @@ static VOID BattTick(PVOID Context)
         NT_SUCCESS(ChgRead(B, CHG_CNFG_00, &B->Cnfg00))) {
         BOOLEAN ext;
 
+        B->IntOkValid = NT_SUCCESS(ChgRead(B, CHG_INT_OK, &B->IntOk));
         if (!B->PmOk) {
             T550Log(&B->Log, "charger answering (MUIC adc %02x, input %u)", B->Status1 & 0x1F, (B->Dtls00 >> 5) & 3);
         }
@@ -803,13 +815,20 @@ static VOID BattTick(PVOID Context)
             if (B->PmOk) {
                 SwellingCheck(B);
             }
-        } else if (++B->FgFailRun >= 3 && B->FgOk) {
-            /* three failed readings in a row (one alone makes Windows show "no battery") */
+        } else if (++B->FgFailRun >= 20 && B->FgOk) {
+            /*
+             * 20 failed readings in a row, 2 s apart: Windows then shows "no
+             * battery".  Until then it keeps the last values (a few failed
+             * readings are normal on the bit-banged bus).
+             */
             B->FgOk = FALSE;
             T550Log(&B->Log, "fuel gauge not answering (0x%08x)", B->Fg.LastError);
             notify = TRUE;
         }
-        B->NextFgUs = now + (ok ? FG_EVERY_US : 1000000ULL);
+        if (!ok) {
+            B->FgFails++;
+        }
+        B->NextFgUs = now + (ok ? FG_EVERY_US : 2000000ULL);
     }
 
     st = PowerStateLocked(B);
@@ -843,7 +862,8 @@ static NTSTATUS BattQueryTag(PVOID Context, PULONG BatteryTag)
 {
     PBATT B = (PBATT)Context;
 
-    if (!B->FgOk || B->Absent) {
+    /* built-in battery: present whenever the gauge answers (not by Bst, see FgPoll) */
+    if (!B->FgOk) {
         *BatteryTag = BATTERY_TAG_INVALID;
         return STATUS_NO_SUCH_DEVICE;
     }
@@ -1230,7 +1250,7 @@ static VOID BattIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
         s = WdfRequestRetrieveOutputBuffer(Request, 256, (PVOID *)&buf, &len);
         if (NT_SUCCESS(s)) {
             T550TextInit(&t, buf, len);
-            T550Text(&t, "T550 battery driver 1.0%s\r\n", B->Disabled ? " (DISABLED in the registry)" : "");
+            T550Text(&t, "T550 battery driver 1.1%s\r\n", B->Disabled ? " (DISABLED in the registry)" : "");
             KeAcquireGuardedMutex(&B->Lock);
             T550Text(&t, "Battery        : %u %% shown (gauge %u.%u %%, voltage-based %u.%u %%, full = %u.%u %%)\r\n",
                      B->Pct, B->RawSoc / 10, B->RawSoc % 10, B->VfSoc / 10, B->VfSoc % 10, B->ScaleMax / 10,
@@ -1240,6 +1260,11 @@ static VOID BattIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                      T550_ABS(B->TempDeci) % 10, B->TempValid ? "" : " (no reading)");
             T550Text(&t, "Capacity       : %u mAh full, %u mAh design, %u cycles, gauge %s\r\n", B->FullMah,
                      B->DesignMah, B->Cycles, B->FgOk ? "OK" : "NOT answering");
+            T550Text(&t, "Presence       : %s to Windows; gauge Bst %u, charger BATP_OK %s (CHG_INT_OK %02x); "
+                     "gauge read failures %u (in a row %u)\r\n",
+                     B->FgOk ? "battery present" : "NO BATTERY", B->Absent ? 1 : 0,
+                     B->IntOkValid ? ((B->IntOk & INT_OK_BATP) ? "1" : "0") : "?", B->IntOk, B->FgFails,
+                     B->FgFailRun);
             T550Text(&t, "Charger        : %s, %s, input type %u, %u / %u mA%s%s\r\n",
                      B->PmOk ? "OK" : "NOT answering", B->ExtPower ? "plugged in" : "on battery", B->Status2 & 7,
                      B->InputMa, B->ChargeMa, B->FastApplied ? " (fast)" : "",

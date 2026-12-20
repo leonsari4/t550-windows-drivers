@@ -1,0 +1,21 @@
+/*
+ * powerguids.h - Windows power setting GUIDs used by t550plat, under our own
+ * names (the WDK only declares them). tools\guidcheck.c compares every value
+ * with the Windows SDK during the CI build, so a typo fails the build.
+ */
+#pragma once
+
+/* GUID_POWERSCHEME_PERSONALITY: the active plan's personality */
+DEFINE_GUID(T550_GUID_POWERSCHEME_PERSONALITY, 0x245d8541, 0x3943, 0x4422, 0xb0, 0x25, 0x13, 0xa7, 0x84, 0xf6, 0x79, 0xb7);
+/* GUID_MIN_POWER_SAVINGS: "High performance" */
+DEFINE_GUID(T550_GUID_MIN_POWER_SAVINGS, 0x8c5e7fda, 0xe8bf, 0x4a96, 0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c);
+/* GUID_MAX_POWER_SAVINGS: "Power saver" */
+DEFINE_GUID(T550_GUID_MAX_POWER_SAVINGS, 0xa1841308, 0x3541, 0x4fab, 0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a);
+/* GUID_TYPICAL_POWER_SAVINGS: "Balanced" */
+DEFINE_GUID(T550_GUID_TYPICAL_POWER_SAVINGS, 0x381b4222, 0xf694, 0x41f0, 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e);
+/* GUID_PROCESSOR_THROTTLE_MAXIMUM: "Maximum processor state" (percent) */
+DEFINE_GUID(T550_GUID_PROCESSOR_THROTTLE_MAXIMUM, 0xbc5038f7, 0x23e0, 0x4960, 0x96, 0xda, 0x33, 0xab, 0xaf, 0x59, 0x35, 0xec);
+/* GUID_PROCESSOR_THROTTLE_MINIMUM: "Minimum processor state" (percent) */
+DEFINE_GUID(T550_GUID_PROCESSOR_THROTTLE_MINIMUM, 0x893dee8e, 0x2bef, 0x41e0, 0x89, 0xc6, 0xb5, 0x5d, 0x09, 0x29, 0x96, 0x4c);
+/* GUID_POWER_SAVING_STATUS: battery saver off (0) / on (1) */
+DEFINE_GUID(T550_GUID_POWER_SAVING_STATUS, 0xe00958c0, 0xc213, 0x4ace, 0xac, 0x77, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5);

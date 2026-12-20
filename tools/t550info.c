@@ -6,8 +6,14 @@
  *             load graph), battery, USB, rotation, screen/touch/buttons,
  *             system, and the version and state of every driver
  *   Settings  the driver settings (IOCTL_T550_SET_VALUE; the drivers keep
- *             them in their Parameters registry key)
+ *             them in their Parameters registry key), with the overclock
+ *             speed and voltage sliders
  *   Report    everything as text, to copy or save for a bug report
+ *
+ *   t550info.exe /service   the T550 power mode helper (a Windows service,
+ *             installed by the setup): passes the Windows power mode slider
+ *             (battery saver ... best performance) to the CPU speed driver,
+ *             which has no kernel notification for it on Windows 10
  *
  * The values come from the drivers' status texts (IOCTL_T550_GET_STATUS,
  * "Key            : value" lines), the driver versions from the device
@@ -84,6 +90,11 @@
 #define IDC_MOUNT       109
 #define IDC_BACKKEY     110
 #define IDC_README      111
+#define IDC_FIXED       112
+#define IDC_OCON        113
+#define IDC_OCKHZ       114
+#define IDC_OCUV        115
+#define IDC_USBFS       116
 #define IDC_COPY        120
 #define IDC_SAVE        121
 #define IDC_AUTO        122
@@ -91,7 +102,9 @@
 #define IDT_REFRESH     1
 
 #define HIST            120     /* graph: 2 minutes at one sample a second */
-#define GRAPH_MAX_MHZ   1200
+#define GRAPH_MAX_MHZ   1200    /* graph top; 1400 while an overclock speed is allowed */
+#define NTA             12      /* "time at speed" entries */
+#define SVC_NAME        L"T550PowerMode"
 
 /* ------------------------------------------------------------------ */
 /* data                                                               */
@@ -126,9 +139,16 @@ typedef struct {
     LONG    CpuTemp;
     BOOL    CpuTempOk, RpmOpen;
     wchar_t Mode[64];
-    ULONG   TaMhz[8], TaPct[8];
+    ULONG   TaMhz[NTA], TaPct[NTA];
     int     TaN;
+    ULONG   CoreLoad[4];
+    BOOL    CoresOk;
+    wchar_t Profile[40];
+    wchar_t WinMode[64];
+    wchar_t Oc[96];
+    BOOL    OcOn, OcCrash, OcHot;
     wchar_t UsbPort[128];
+    BOOL    UsbFsKnown, UsbFs;
     /* battery (t550batt) */
     ULONG   Pct, CellMv, FullMah, DesignMah, Cycles, InMa, ChgMa;
     LONG    Ma, AvgMa, TempDeci;
@@ -141,6 +161,8 @@ typedef struct {
     BOOL    AccChip, AccActive;
     LONG    Ax, Ay, Az;
     ULONG   Mount;
+    BOOL    AccCallsKnown;
+    ULONG   AccGetF, AccSetF, AccGetI, AccRep, AccPwr, AccMs;
     /* touch (t550touch) */
     BOOL    TouchChip, KeysObj;
     ULONG   Fingers, BackPresses, RecentPresses;
@@ -188,8 +210,10 @@ enum { C_CPU, C_BATT, C_USB, C_ROT, C_TOUCH, C_SYS, C_DRV, NCARD };
 static RECT g_CardRc[NCARD];
 
 static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BackKey,
-            g_Readme;
-static HWND g_Lbl[7];
+            g_Readme, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs;
+#define NLBL 9
+static HWND g_Lbl[NLBL];
+static BOOL g_OcCrashOff;   /* registry: overclock was switched off after a bad shut down */
 #define NSEC 5
 static RECT g_Sec[NSEC];
 static HWND g_Copy, g_Save, g_Auto, g_Edit;
@@ -198,24 +222,37 @@ static WNDPROC g_ComboProc, g_TrackProc;
 static const wchar_t *g_SecTitle[NSEC] = {L"Processor", L"Screen and buttons", L"Battery and USB", L"Rotation",
                                           L"Help"};
 static const wchar_t *g_SecSub[NSEC] = {
-    L"How fast the CPU may run. 1190 MHz is the stock maximum (Samsung's \"1.2 GHz\").",
+    L"How fast the CPU may run. 1190 MHz is the stock maximum (Samsung's \"1.2 GHz\"); overclock allows up to "
+    L"1401.6 MHz.",
     L"Backlight, cover, power key and the Back touch key.",
-    L"Charging speed and the 5 V supply for USB devices on an OTG adapter.",
+    L"Charging speed, the 5 V supply for USB devices on an OTG adapter, and the USB speed.",
     L"Use this if the screen turns the wrong way.",
     L"If something goes wrong: hold Volume Up while Windows starts (from the Windows logo on) and no T550 "
     L"driver loads for that start."};
 
-static const wchar_t *g_ModeNames[] = {L"Automatic: speed follows the load", L"Battery saver: at most 800 MHz",
-                                       L"Always maximum (1190 MHz)", L"Fixed 800 MHz"};
+static const wchar_t *g_ModeNames[] = {L"Automatic: follows the load and the Windows power mode",
+                                       L"Battery saver: at most 800 MHz", L"Always the highest allowed speed",
+                                       L"Fixed speed (chosen below)"};
 static const LONG     g_MaxValues[] = {0, 1094400, 998400, 800000, 533333};
-static const wchar_t *g_MaxNames[] = {L"No limit: up to 1190 MHz (1.2 GHz)", L"1094 MHz", L"998 MHz", L"800 MHz",
-                                      L"533 MHz"};
+static const wchar_t *g_MaxNames[] = {L"No limit (1190 MHz, or the overclock speed when overclock is on)",
+                                      L"1094 MHz", L"998 MHz", L"800 MHz", L"533 MHz"};
+static const LONG     g_FixedValues[] = {400000, 533333, 800000, 998400, 1094400, 1190400,
+                                         1248000, 1305600, 1363200, 1401600};
+static const wchar_t *g_FixedNames[] = {L"400 MHz", L"533 MHz", L"800 MHz (default)", L"998 MHz", L"1094 MHz",
+                                        L"1190 MHz (stock maximum)", L"1248 MHz (overclock)",
+                                        L"1306 MHz (overclock)", L"1363 MHz (overclock)", L"1402 MHz (overclock)"};
+/* overclock speeds (stock A53 PLL table) and voltages (12.5 mV steps of the regulator) */
+static const LONG     g_OcSpeeds[] = {1248000, 1305600, 1363200, 1401600};
+#define OC_UV_MIN       T550_OC_MIN_UV
+#define OC_UV_STEP      12500
+#define OC_UV_STEPS     ((T550_OC_MAX_UV - T550_OC_MIN_UV) / OC_UV_STEP)    /* 12 */
+#define OC_UV_DEFAULT   1350000
 static const wchar_t *g_ChargeNames[] = {L"Off: slow, as the charger starts", L"By charger type (like Android)",
                                          L"Always fast"};
 static const wchar_t *g_MountNames[] = {
     L"0: normal (default)", L"1: upside down", L"2: quarter turn right", L"3: quarter turn left",
     L"4: normal, Z flipped", L"5: upside down, Z flipped", L"6: right, Z flipped", L"7: left, Z flipped"};
-static const wchar_t *g_BackNames[] = {L"Backspace (default)", L"Back: Alt + Left arrow (browser, Explorer, Settings)",
+static const wchar_t *g_BackNames[] = {L"Backspace", L"Back: Alt + Left arrow (default; browser, Explorer, Settings)",
                                        L"Browser Back key", L"Escape", L"Nothing"};
 
 static int S(int V)
@@ -497,7 +534,7 @@ static void ParseTimeAt(const char *V)
     const char *p = V;
 
     g_V.TaN = 0;
-    while (g_V.TaN < 8) {
+    while (g_V.TaN < NTA) {
         char         *e;
         unsigned long mhz, pct;
 
@@ -536,6 +573,34 @@ static void ParseAll(void)
         }
         if ((v = Val(r, "Load")) != NULL) {
             (void)sscanf(v, "%lu", &g_V.Load);
+            if ((t = LineFind(v, "(CPU0-3: ")) != NULL) {
+                g_V.CoresOk = sscanf(t, "%lu %lu %lu %lu", &g_V.CoreLoad[0], &g_V.CoreLoad[1], &g_V.CoreLoad[2],
+                                     &g_V.CoreLoad[3]) == 4;
+            }
+        }
+        if ((v = Val(r, "Profile")) != NULL) {
+            UpTo(v, "(\r\n", g_V.Profile, ARRAYSIZE(g_V.Profile));
+        }
+        if ((v = Val(r, "Windows power")) != NULL && (t = LineFind(v, "mode ")) != NULL) {
+            UpTo(t, ",\r\n", g_V.WinMode, ARRAYSIZE(g_V.WinMode));
+        }
+        if ((v = Val(r, "Overclock")) != NULL) {
+            g_V.OcOn = strncmp(v, "ON", 2) == 0;
+            g_V.OcCrash = LineHas(v, "SWITCHED OFF");
+            g_V.OcHot = LineHas(v, "too warm");
+            if (g_V.OcCrash) {
+                wcscpy_s(g_V.Oc, ARRAYSIZE(g_V.Oc), L"switched off: Windows did not shut down properly");
+            } else if (g_V.OcOn) {
+                unsigned long mhz = 0, mv = 0;
+
+                if ((t = LineFind(v, "up to ")) != NULL) {
+                    (void)sscanf(t, "%lu MHz at %lu mV", &mhz, &mv);
+                }
+                swprintf(g_V.Oc, ARRAYSIZE(g_V.Oc), L"on: up to %lu MHz at %lu mV%s", mhz, mv,
+                         g_V.OcHot ? L" (paused: warm)" : L"");
+            } else {
+                wcscpy_s(g_V.Oc, ARRAYSIZE(g_V.Oc), L"off");
+            }
         }
         if ((v = Val(r, "CPU voltage")) != NULL) {
             (void)sscanf(v, "%lu", &g_V.ApcMv);
@@ -553,6 +618,10 @@ static void ParseAll(void)
             ParseTimeAt(v);
         }
         ValW(r, "USB port", g_V.UsbPort, ARRAYSIZE(g_V.UsbPort));
+        if ((v = Val(r, "USB full speed")) != NULL) {
+            g_V.UsbFsKnown = TRUE;
+            g_V.UsbFs = strncmp(v, "on", 2) == 0;
+        }
     }
 
     r = g_Rep[D_BATT];
@@ -608,6 +677,13 @@ static void ParseAll(void)
         }
         if ((v = Val(r, "Windows axes")) != NULL) {
             (void)sscanf(v, "x %ld y %ld z %ld milli-g (mount variant %lu", &g_V.Ax, &g_V.Ay, &g_V.Az, &g_V.Mount);
+        }
+        if ((v = Val(r, "Windows calls")) != NULL) {
+            g_V.AccCallsKnown = sscanf(v, "%lu get-feature, %lu set-feature, %lu get-input", &g_V.AccGetF,
+                                       &g_V.AccSetF, &g_V.AccGetI) == 3;
+        }
+        if ((v = Val(r, "Windows asks")) != NULL) {
+            (void)sscanf(v, "reporting %lu, power %lu, every %lu ms", &g_V.AccRep, &g_V.AccPwr, &g_V.AccMs);
         }
     }
 
@@ -1021,6 +1097,7 @@ static void Graph(HDC Dc, int X, int Y, int W, int H)
 {
     POINT   pts[HIST + 2];
     int     n = g_HistN, i, k;
+    int     top = (g_V.MaxMhz > GRAPH_MAX_MHZ) ? 1400 : GRAPH_MAX_MHZ;    /* overclock: 1.4 GHz scale */
     HPEN    pen, old;
     HBRUSH  br;
     HGDIOBJ ob;
@@ -1031,17 +1108,18 @@ static void Graph(HDC Dc, int X, int Y, int W, int H)
 
         Fill(Dc, X, gy, X + W, gy + 1, COL_GRID);
     }
-    Txt(Dc, g_FSmall, COL_TEXT2, X + S(6), Y + S(2), S(80), S(16), L"1.2 GHz", DT_LEFT | DT_TOP);
+    Txt(Dc, g_FSmall, COL_TEXT2, X + S(6), Y + S(2), S(80), S(16), top > GRAPH_MAX_MHZ ? L"1.4 GHz" : L"1.2 GHz",
+        DT_LEFT | DT_TOP);
     if (n < 2) {
         Txt(Dc, g_FSmall, COL_TEXT2, X, Y, W, H, L"collecting\u2026", DT_CENTER | DT_VCENTER);
         return;
     }
     for (k = 0; k < n; k++) {
         int idx = (g_HistHead - n + k + HIST) % HIST;
-        int mhz = min((int)g_HistMhz[idx], GRAPH_MAX_MHZ);
+        int mhz = min((int)g_HistMhz[idx], top);
 
         pts[k].x = X + (int)((LONGLONG)(W - 1) * (HIST - n + k) / (HIST - 1));
-        pts[k].y = Y + H - 1 - (int)((LONGLONG)(H - 2) * mhz / GRAPH_MAX_MHZ);
+        pts[k].y = Y + H - 1 - (int)((LONGLONG)(H - 2) * mhz / top);
     }
     pts[n].x = pts[n - 1].x;
     pts[n].y = Y + H - 1;
@@ -1112,7 +1190,12 @@ static void CardCpu(HDC Dc, const RECT *R)
     swprintf(a, ARRAYSIZE(a), L"%lu", g_V.Mhz);
     swprintf(b, ARRAYSIZE(b), L"max %lu MHz", g_V.MaxMhz);
     y = Big(Dc, x, y, w, a, L"MHz", b);
-    swprintf(a, ARRAYSIZE(a), L"%lu %%  (busiest core)", g_V.Load);
+    if (g_V.CoresOk) {
+        swprintf(a, ARRAYSIZE(a), L"%lu %%  \u00B7  cores %lu \u00B7 %lu \u00B7 %lu \u00B7 %lu %%", g_V.Load,
+                 g_V.CoreLoad[0], g_V.CoreLoad[1], g_V.CoreLoad[2], g_V.CoreLoad[3]);
+    } else {
+        swprintf(a, ARRAYSIZE(a), L"%lu %%  (busiest core)", g_V.Load);
+    }
     y = Row(Dc, R, y, L"Load", a, COL_TEXT);
     if (g_V.CpuTempOk) {
         swprintf(a, ARRAYSIZE(a), L"%ld \u00B0C", g_V.CpuTemp);
@@ -1120,7 +1203,24 @@ static void CardCpu(HDC Dc, const RECT *R)
         wcscpy_s(a, ARRAYSIZE(a), L"no reading");
     }
     y = Row(Dc, R, y, L"Temperature", a, (g_V.CpuTempOk && g_V.CpuTemp >= 80) ? COL_WARN : COL_TEXT);
-    y = Row(Dc, R, y, L"Mode", g_V.Mode, COL_TEXT);
+    if (g_V.Profile[0] != 0 && wcsncmp(g_V.Mode, L"auto", 4) == 0) {
+        /* automatic: the profile comes from the Windows power mode / plan / battery saver */
+        BOOL helperOff = wcsncmp(g_V.WinMode, L"unknown", 7) == 0;
+
+        swprintf(b, ARRAYSIZE(b), L"automatic \u00B7 %s", g_V.Profile);
+        while (wcslen(b) > 0 && b[wcslen(b) - 1] == L' ') {
+            b[wcslen(b) - 1] = 0;
+        }
+        if (helperOff) {
+            wcscat_s(b, ARRAYSIZE(b), L" \u00B7 power mode helper off");
+        }
+        y = Row(Dc, R, y, L"Mode", b, helperOff ? COL_WARN : COL_TEXT);
+    } else {
+        y = Row(Dc, R, y, L"Mode", g_V.Mode, COL_TEXT);
+    }
+    if (g_V.Oc[0] != 0) {
+        y = Row(Dc, R, y, L"Overclock", g_V.Oc, g_V.OcCrash ? COL_WARN : (g_V.OcOn ? COL_ACCENT : COL_TEXT));
+    }
     if (!g_V.RpmOpen) {
         y = Row(Dc, R, y, L"Limit", L"800 MHz: no connection to the RPM (see Report)", COL_WARN);
     } else {
@@ -1248,6 +1348,10 @@ static void CardUsb(HDC Dc, const RECT *R)
         wcscpy_s(a, ARRAYSIZE(a), g_V.UsbPort[0] ? g_V.UsbPort : L"unknown");
     }
     y = Row(Dc, R, y, L"Device", a, COL_TEXT);
+    if (g_V.UsbFsKnown) {
+        y = Row(Dc, R, y, L"Speed", g_V.UsbFs ? L"full speed only (12 Mbit/s, see Settings)" : L"high speed allowed",
+                COL_TEXT);
+    }
     if (g_V.Overloads != 0) {
         swprintf(a, ARRAYSIZE(a), L"%lu (power restarted %lu\u00D7)", g_V.Overloads, g_V.Restarts);
     } else {
@@ -1295,7 +1399,21 @@ static void CardRot(HDC Dc, const RECT *R)
     swprintf(a, ARRAYSIZE(a), L"%lu \u00D7 %lu", (ULONG)dm.dmPelsWidth, (ULONG)dm.dmPelsHeight);
     y = Row(Dc, R, y, L"Screen", a, COL_TEXT);
     swprintf(a, ARRAYSIZE(a), L"variant %lu%s", g_V.Mount, g_V.Mount ? L"" : L" (normal)");
-    (void)Row(Dc, R, y, L"Rotation fix", a, COL_TEXT);
+    y = Row(Dc, R, y, L"Rotation fix", a, COL_TEXT);
+    if (g_V.AccCallsKnown) {
+        COLORREF c = COL_TEXT;
+
+        if (g_V.AccGetF + g_V.AccSetF + g_V.AccGetI == 0) {
+            wcscpy_s(a, ARRAYSIZE(a), L"never asked for data (sensor driver not loaded?)");
+            c = COL_WARN;
+        } else if (g_V.AccRep != 0 && g_V.AccRep != 3 && g_V.AccPwr <= 1) {
+            swprintf(a, ARRAYSIZE(a), L"wants data every %lu ms", g_V.AccMs);
+        } else {
+            swprintf(a, ARRAYSIZE(a), L"connected, sensor not needed now (%lu calls)",
+                     g_V.AccGetF + g_V.AccSetF + g_V.AccGetI);
+        }
+        (void)Row(Dc, R, y, L"Windows", a, c);
+    }
 }
 
 static void CardTouch(HDC Dc, const RECT *R)
@@ -1391,7 +1509,7 @@ static void CardDrv(HDC Dc, const RECT *R)
 
 static void LayoutOverview(int W)
 {
-    static const int hgt[NCARD] = {326, 252, 228, 206, 232, 232, 236};
+    static const int hgt[NCARD] = {350, 252, 252, 230, 232, 232, 236};
     int              m = S(16), gap = S(12), minw = S(330), cols, cw, colY[3], i, j;
 
     cols = (W - 2 * m + gap) / (minw + gap);
@@ -1550,23 +1668,43 @@ static HWND Combo(HWND Parent, int Id, const wchar_t *const *Items, int Count)
     return h;
 }
 
+/* trackbar with the page's wheel handling */
+static HWND Track(HWND Parent, int Id, int Lo, int Hi, int Page, BOOL Ticks)
+{
+    HWND    h = Ctl(Parent, TRACKBAR_CLASSW, L"", TBS_HORZ | (Ticks ? TBS_AUTOTICKS : TBS_NOTICKS) | WS_TABSTOP, Id);
+    WNDPROC old;
+
+    SendMessageW(h, TBM_SETRANGE, TRUE, MAKELPARAM(Lo, Hi));
+    SendMessageW(h, TBM_SETPAGESIZE, 0, Page);
+    SendMessageW(h, TBM_SETLINESIZE, 0, 1);
+    old = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)TrackSub);
+    if (g_TrackProc == NULL) {
+        g_TrackProc = old;
+    }
+    return h;
+}
+
 static void CreateSettings(HWND P)
 {
-    static const wchar_t *labels[7] = {L"Speed mode", L"Speed limit", L"Brightness", L"Back touch key",
-                                       L"Charging", L"Rotation fix", L""};
-    WNDPROC old;
-    int     i;
+    static const wchar_t *labels[NLBL] = {L"Speed mode", L"Speed limit", L"Brightness", L"Back touch key",
+                                          L"Charging", L"Rotation fix", L"Fixed speed", L"Overclock speed",
+                                          L"Overclock voltage"};
+    int i;
 
-    for (i = 0; i < 6; i++) {
+    for (i = 0; i < NLBL; i++) {
         g_Lbl[i] = Ctl(P, L"STATIC", labels[i], SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, -1);
     }
     g_Mode = Combo(P, IDC_MODE, g_ModeNames, ARRAYSIZE(g_ModeNames));
+    g_Fixed = Combo(P, IDC_FIXED, g_FixedNames, ARRAYSIZE(g_FixedNames));
     g_MaxKhz = Combo(P, IDC_MAXKHZ, g_MaxNames, ARRAYSIZE(g_MaxNames));
-    g_Bright = Ctl(P, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, IDC_BRIGHT);
-    SendMessageW(g_Bright, TBM_SETRANGE, TRUE, MAKELPARAM(8, 255));
-    SendMessageW(g_Bright, TBM_SETPAGESIZE, 0, 16);
-    old = (WNDPROC)SetWindowLongPtrW(g_Bright, GWLP_WNDPROC, (LONG_PTR)TrackSub);
-    g_TrackProc = old;
+    g_OcOn = Ctl(P, L"BUTTON", L"Overclock: allow speeds above 1190 MHz (at your own risk)",
+                 BS_AUTOCHECKBOX | WS_TABSTOP, IDC_OCON);
+    g_OcKhz = Track(P, IDC_OCKHZ, 0, (int)ARRAYSIZE(g_OcSpeeds) - 1, 1, TRUE);
+    g_OcKhzVal = Ctl(P, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, -1);
+    g_OcUv = Track(P, IDC_OCUV, 0, OC_UV_STEPS, 2, TRUE);
+    g_OcUvVal = Ctl(P, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, -1);
+    g_OcWarn = Ctl(P, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1);
+    g_Bright = Track(P, IDC_BRIGHT, 8, 255, 16, FALSE);
     g_ScreenOff = Ctl(P, L"BUTTON", L"Screen off", BS_PUSHBUTTON | WS_TABSTOP, IDC_SCREENOFF);
     g_Cover = Ctl(P, L"BUTTON", L"Closing the cover turns the screen off", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_COVER);
     g_PowerLock = Ctl(P, L"BUTTON", L"Lock Windows when the power key turns the screen off",
@@ -1575,6 +1713,9 @@ static void CreateSettings(HWND P)
     g_Charge = Combo(P, IDC_CHARGE, g_ChargeNames, ARRAYSIZE(g_ChargeNames));
     g_Otg = Ctl(P, L"BUTTON", L"Power USB devices automatically when an OTG adapter is plugged in",
                 BS_AUTOCHECKBOX | WS_TABSTOP, IDC_OTG);
+    g_UsbFs = Ctl(P, L"BUTTON", L"USB devices at full speed only (12 Mbit/s): makes USB sticks work; switch off to "
+                                L"try high speed",
+                  BS_AUTOCHECKBOX | BS_MULTILINE | WS_TABSTOP, IDC_USBFS);
     g_Mount = Combo(P, IDC_MOUNT, g_MountNames, ARRAYSIZE(g_MountNames));
     g_Readme = Ctl(P, L"BUTTON", L"Open the README", BS_PUSHBUTTON | WS_TABSTOP, IDC_README);
 }
@@ -1589,6 +1730,33 @@ static HDWP Place(HDWP Dw, HWND H, int X, int Y, int W, int Ht)
 }
 
 static void UpdateScroll(HWND W, int Kind);
+
+/* the overclock warning under the sliders (t550info settings) */
+static const wchar_t g_OcWarnText[] =
+    L"Above 1190 MHz the processor runs outside Samsung's limits: Windows can freeze or crash, and more voltage "
+    L"means more heat and wear. Overclock speeds start 30 s after Windows starts and pause from 70 \u00B0C on; "
+    L"after a crash or a freeze, the next start runs without overclock.";
+static const wchar_t g_OcCrashText[] =
+    L"Overclock was switched off because Windows did not shut down properly while overclocked (a crash, a freeze "
+    L"or a forced power off). Try a lower speed or a higher voltage before switching it on again.";
+
+/* height of wrapped text in a control's font */
+static int TextHeight(HWND H, const wchar_t *T, int W)
+{
+    HDC     dc = GetDC(H);
+    HGDIOBJ old;
+    RECT    r;
+
+    if (dc == NULL) {
+        return S(84);
+    }
+    old = SelectObject(dc, (HGDIOBJ)SendMessageW(H, WM_GETFONT, 0, 0));
+    SetRect(&r, 0, 0, max(W, 1), 0);
+    DrawTextW(dc, T, -1, &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    SelectObject(dc, old);
+    ReleaseDC(H, dc);
+    return r.bottom - r.top;
+}
 
 static void LayoutSettings(void)
 {
@@ -1605,7 +1773,7 @@ static void LayoutSettings(void)
     ctlX = cx + pad + lblW;
     ctlW = cardW - 2 * pad - lblW;
     y = m - g_Scroll[1];
-    dw = BeginDeferWindowPos(20);
+    dw = BeginDeferWindowPos(32);
 
     /* processor */
     g_Sec[0].left = cx;
@@ -1615,9 +1783,33 @@ static void LayoutSettings(void)
     dw = Place(dw, g_Lbl[0], cx + pad, y, lblW, ctlH);
     dw = Place(dw, g_Mode, ctlX, y, ctlW, S(320));
     y += rowH;
+    dw = Place(dw, g_Lbl[6], cx + pad, y, lblW, ctlH);
+    dw = Place(dw, g_Fixed, ctlX, y, ctlW, S(360));
+    y += rowH;
     dw = Place(dw, g_Lbl[1], cx + pad, y, lblW, ctlH);
     dw = Place(dw, g_MaxKhz, ctlX, y, ctlW, S(320));
     y += rowH;
+    dw = Place(dw, g_OcOn, cx + pad, y, cardW - 2 * pad, S(30));
+    y += S(40);
+    {
+        int valW = S(96), tbW = max(S(80), ctlW - valW - S(8));
+
+        dw = Place(dw, g_Lbl[7], cx + pad, y, lblW, ctlH);
+        dw = Place(dw, g_OcKhz, ctlX, y, tbW, ctlH);
+        dw = Place(dw, g_OcKhzVal, ctlX + tbW + S(8), y, valW, ctlH);
+        y += rowH;
+        dw = Place(dw, g_Lbl[8], cx + pad, y, lblW, ctlH);
+        dw = Place(dw, g_OcUv, ctlX, y, tbW, ctlH);
+        dw = Place(dw, g_OcUvVal, ctlX + tbW + S(8), y, valW, ctlH);
+        y += rowH;
+    }
+    {
+        int tw = cardW - 2 * pad;
+        int th = max(TextHeight(g_OcWarn, g_OcWarnText, tw), TextHeight(g_OcWarn, g_OcCrashText, tw)) + S(4);
+
+        dw = Place(dw, g_OcWarn, cx + pad, y, tw, th);
+        y += th + S(4);
+    }
     g_Sec[0].bottom = y + S(4);
     y = g_Sec[0].bottom + S(12);
 
@@ -1650,6 +1842,8 @@ static void LayoutSettings(void)
     y += rowH;
     dw = Place(dw, g_Otg, cx + pad, y, cardW - 2 * pad, S(30));
     y += S(40);
+    dw = Place(dw, g_UsbFs, cx + pad, y, cardW - 2 * pad, S(44));
+    y += S(52);
     g_Sec[2].bottom = y + S(4);
     y = g_Sec[2].bottom + S(12);
 
@@ -1702,6 +1896,39 @@ static void PaintSettings(HDC Dc, int W, int H)
     }
 }
 
+/* overclock slider positions <-> values */
+static LONG OcKhzAt(LRESULT Pos)
+{
+    return g_OcSpeeds[max(0, min((int)Pos, (int)ARRAYSIZE(g_OcSpeeds) - 1))];
+}
+
+static LONG OcUvAt(LRESULT Pos)
+{
+    return OC_UV_MIN + OC_UV_STEP * max(0, min((int)Pos, OC_UV_STEPS));
+}
+
+static void OcLabels(void)
+{
+    wchar_t t[48];
+    LONG    khz = OcKhzAt(SendMessageW(g_OcKhz, TBM_GETPOS, 0, 0));
+    LONG    uv = OcUvAt(SendMessageW(g_OcUv, TBM_GETPOS, 0, 0));
+
+    swprintf(t, ARRAYSIZE(t), L"%ld.%ld MHz", khz / 1000, (khz % 1000) / 100);
+    SetWindowTextW(g_OcKhzVal, t);
+    swprintf(t, ARRAYSIZE(t), L"%ld.%ld mV", uv / 1000, (uv % 1000) / 100);
+    SetWindowTextW(g_OcUvVal, t);
+}
+
+/* the warning under the sliders; red after a bad shut down */
+static void OcText(void)
+{
+    BOOL crash = g_OcCrashOff && SendMessageW(g_OcOn, BM_GETCHECK, 0, 0) != BST_CHECKED;
+
+    SetWindowTextW(g_OcWarn, crash ? g_OcCrashText : g_OcWarnText);
+    InvalidateRect(g_OcWarn, NULL, TRUE);
+}
+
+
 static void LoadSettings(void)
 {
     DWORD v;
@@ -1710,6 +1937,37 @@ static void LoadSettings(void)
     g_Loading = TRUE;
     v = RegValue(L"t550plat", L"Mode", 0);
     SendMessageW(g_Mode, CB_SETCURSEL, (v <= 3) ? v : 0, 0);
+    v = RegValue(L"t550plat", L"FixedKhz", 800000);
+    sel = 2;
+    for (i = 0; i < (int)ARRAYSIZE(g_FixedValues); i++) {
+        if ((DWORD)g_FixedValues[i] == v) {
+            sel = i;
+        }
+    }
+    SendMessageW(g_Fixed, CB_SETCURSEL, sel, 0);
+    sel = 0;
+    {
+        DWORD on = RegValue(L"t550plat", L"OcMaxKhz", 0);
+        DWORD last = RegValue(L"t550plat", L"OcLastKhz", (DWORD)g_OcSpeeds[0]);
+        DWORD want = on ? on : last, uv = RegValue(L"t550plat", L"OcUv", OC_UV_DEFAULT);
+        int   pos = 0;
+
+        for (i = 0; i < (int)ARRAYSIZE(g_OcSpeeds); i++) {
+            if ((DWORD)g_OcSpeeds[i] <= want) {
+                pos = i;
+            }
+        }
+        SendMessageW(g_OcOn, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(g_OcKhz, TBM_SETPOS, TRUE, pos);
+        if (uv < (DWORD)T550_OC_MIN_UV || uv > (DWORD)T550_OC_MAX_UV) {
+            uv = OC_UV_DEFAULT;
+        }
+        SendMessageW(g_OcUv, TBM_SETPOS, TRUE, (LPARAM)((uv - OC_UV_MIN + OC_UV_STEP / 2) / OC_UV_STEP));
+        g_OcCrashOff = RegValue(L"t550plat", L"OcCrashOff", 0) != 0;
+        OcLabels();
+        OcText();
+    }
+    SendMessageW(g_UsbFs, BM_SETCHECK, RegValue(L"t550plat", L"UsbForceFs", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
     v = RegValue(L"t550plat", L"UserMaxKhz", 0);
     for (i = 0; i < (int)ARRAYSIZE(g_MaxValues); i++) {
         if ((DWORD)g_MaxValues[i] == v) {
@@ -1721,8 +1979,8 @@ static void LoadSettings(void)
     SendMessageW(g_Bright, TBM_SETPOS, TRUE, (v >= 8 && v <= 255) ? v : 205);
     SendMessageW(g_Cover, BM_SETCHECK, RegValue(L"t550keys", L"CoverControl", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_PowerLock, BM_SETCHECK, RegValue(L"t550keys", L"PowerLock", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
-    v = RegValue(L"t550touch", L"BackKey", T550_BACKKEY_BACKSPACE);
-    SendMessageW(g_BackKey, CB_SETCURSEL, (v <= T550_BACKKEY_MAX) ? v : 0, 0);
+    v = RegValue(L"t550touch", L"BackKey", T550_BACKKEY_DEFAULT);
+    SendMessageW(g_BackKey, CB_SETCURSEL, (v <= T550_BACKKEY_MAX) ? v : T550_BACKKEY_DEFAULT, 0);
     SendMessageW(g_Otg, BM_SETCHECK, RegValue(L"t550batt", L"OtgPower", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
     v = RegValue(L"t550batt", L"FastCharge", 1);
     SendMessageW(g_Charge, CB_SETCURSEL, (v <= 2) ? v : 1, 0);
@@ -1838,6 +2096,44 @@ static void OnCommand(int Id, int Code)
         if (Code == CBN_SELCHANGE) {
             (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_MODE, (LONG)SendMessageW(g_Mode, CB_GETCURSEL, 0, 0));
         }
+        break;
+    case IDC_FIXED:
+        if (Code == CBN_SELCHANGE) {
+            i = SendMessageW(g_Fixed, CB_GETCURSEL, 0, 0);
+            if (i >= 0 && i < (LRESULT)ARRAYSIZE(g_FixedValues)) {
+                (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_FIXED_KHZ, g_FixedValues[i]);
+            }
+        }
+        break;
+    case IDC_OCON:
+        if (SendMessageW(g_OcOn, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            LONG    khz = OcKhzAt(SendMessageW(g_OcKhz, TBM_GETPOS, 0, 0));
+            LONG    uv = OcUvAt(SendMessageW(g_OcUv, TBM_GETPOS, 0, 0));
+            wchar_t q[640];
+
+            swprintf(q, ARRAYSIZE(q),
+                     L"Switch overclock on: up to %ld.%ld MHz at %ld.%ld mV?\n\n"
+                     L"This runs the processor above Samsung's limits. Windows can freeze or crash, and the chip "
+                     L"gets hotter and wears faster. You use it at your own risk.\n\n"
+                     L"Safety: overclock speeds start 30 s after Windows starts and pause above 70 \u00B0C. After "
+                     L"a crash, overclock switches itself off. If Windows does not start, hold Volume Up from the "
+                     L"Windows logo on: then no T550 driver loads.",
+                     khz / 1000, (khz % 1000) / 100, uv / 1000, (uv % 1000) / 100);
+            if (MessageBoxW(g_Wnd, q, L"Overclock", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES ||
+                !SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_OC_UV, uv) ||
+                !SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_OC_KHZ, khz)) {
+                SendMessageW(g_OcOn, BM_SETCHECK, BST_UNCHECKED, 0);
+            } else {
+                g_OcCrashOff = FALSE;
+            }
+        } else {
+            (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_OC_KHZ, 0);
+        }
+        OcText();
+        break;
+    case IDC_USBFS:
+        (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_USB_FORCEFS,
+                       SendMessageW(g_UsbFs, BM_GETCHECK, 0, 0) == BST_CHECKED);
         break;
     case IDC_MAXKHZ:
         if (Code == CBN_SELCHANGE) {
@@ -2037,12 +2333,21 @@ static LRESULT CALLBACK PageProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
         return 0;
 
     case WM_HSCROLL:
-        if ((HWND)Lp == g_Bright && !g_Loading) {
+        if (!g_Loading) {
             WORD code = LOWORD(Wp);
+            BOOL done = (code == TB_ENDTRACK || code == TB_THUMBPOSITION);
 
-            if (code == TB_ENDTRACK || code == TB_THUMBPOSITION) {
+            if ((HWND)Lp == g_Bright && done) {
                 (void)SetValue(&GUID_T550_KEYS, T550_KEY_KEYS_BRIGHTNESS,
                                (LONG)SendMessageW(g_Bright, TBM_GETPOS, 0, 0));
+            } else if ((HWND)Lp == g_OcKhz || (HWND)Lp == g_OcUv) {
+                OcLabels();         /* live value while dragging */
+                if (done && (HWND)Lp == g_OcUv) {
+                    (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_OC_UV, OcUvAt(SendMessageW(g_OcUv, TBM_GETPOS, 0, 0)));
+                } else if (done && SendMessageW(g_OcOn, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                    (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_OC_KHZ,
+                                   OcKhzAt(SendMessageW(g_OcKhz, TBM_GETPOS, 0, 0)));
+                }
             }
         }
         return 0;
@@ -2051,7 +2356,12 @@ static LRESULT CALLBACK PageProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
     case WM_CTLCOLORBTN: {
         HDC cdc = (HDC)Wp;
 
-        SetTextColor(cdc, COL_TEXT);
+        if ((HWND)Lp == g_OcWarn) {
+            SetTextColor(cdc, (g_OcCrashOff && SendMessageW(g_OcOn, BM_GETCHECK, 0, 0) != BST_CHECKED) ? COL_BAD
+                                                                                                    : COL_WARN);
+        } else {
+            SetTextColor(cdc, COL_TEXT);
+        }
         if (kind == 1 || (HWND)Lp == g_Edit) {
             SetBkColor(cdc, COL_CARD);
             return (LRESULT)g_BrCard;
@@ -2158,6 +2468,128 @@ static LRESULT CALLBACK MainProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
     return DefWindowProcW(W, Msg, Wp, Lp);
 }
 
+/* ------------------------------------------------------------------ */
+/* /service: T550 power mode helper (LocalSystem, automatic start)    */
+/* ------------------------------------------------------------------ */
+/*
+ * Windows 10 tells only user mode about the power mode slider
+ * (PowerRegisterForEffectivePowerModeNotifications, powrprof.dll, 1809 and
+ * later; the kernel version came with Windows 11 24H2).  This service
+ * passes it to t550plat (T550_KEY_PLAT_WINMODE), which picks its governor
+ * profile from it.  Loaded by name so that the app still starts on a
+ * Windows without the function.
+ */
+typedef VOID (WINAPI *PFN_EPM_CALLBACK)(int Mode, VOID *Context);
+typedef HRESULT (WINAPI *PFN_EPM_REGISTER)(ULONG Version, PFN_EPM_CALLBACK Callback, VOID *Context,
+                                           VOID **Handle);
+typedef HRESULT (WINAPI *PFN_EPM_UNREGISTER)(VOID *Handle);
+
+static SERVICE_STATUS_HANDLE g_SvcHandle;
+static SERVICE_STATUS        g_SvcStatus;
+static HANDLE                g_SvcStop;
+static volatile LONG         g_SvcMode = -1;
+
+static void SvcSend(LONG Mode)
+{
+    HANDLE         h = OpenDriver(&GUID_T550_PLAT);
+    T550_SET_VALUE v;
+    DWORD          got = 0;
+
+    if (h == INVALID_HANDLE_VALUE) {
+        return;     /* driver not running (yet): sent again within 30 s */
+    }
+    v.Key = T550_KEY_PLAT_WINMODE;
+    v.Value = Mode;
+    (void)DeviceIoControl(h, IOCTL_T550_SET_VALUE, &v, sizeof(v), NULL, 0, &got, NULL);
+    CloseHandle(h);
+}
+
+static VOID WINAPI SvcModeChanged(int Mode, VOID *Context)
+{
+    (void)Context;
+    if (Mode >= 0 && Mode <= 6) {
+        InterlockedExchange(&g_SvcMode, Mode);
+        SvcSend(Mode);
+    }
+}
+
+static void SvcSetState(DWORD State)
+{
+    g_SvcStatus.dwCurrentState = State;
+    g_SvcStatus.dwControlsAccepted = (State == SERVICE_RUNNING) ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0;
+    g_SvcStatus.dwWaitHint = (State == SERVICE_RUNNING || State == SERVICE_STOPPED) ? 0 : 5000;
+    (void)SetServiceStatus(g_SvcHandle, &g_SvcStatus);
+}
+
+static DWORD WINAPI SvcCtrl(DWORD Ctrl, DWORD Type, LPVOID Data, LPVOID Ctx)
+{
+    (void)Type;
+    (void)Data;
+    (void)Ctx;
+    switch (Ctrl) {
+    case SERVICE_CONTROL_STOP:
+    case SERVICE_CONTROL_SHUTDOWN:
+        SvcSetState(SERVICE_STOP_PENDING);
+        SetEvent(g_SvcStop);
+        return NO_ERROR;
+    case SERVICE_CONTROL_INTERROGATE:
+        return NO_ERROR;
+    default:
+        return ERROR_CALL_NOT_IMPLEMENTED;
+    }
+}
+
+static VOID WINAPI SvcMain(DWORD Argc, LPWSTR *Argv)
+{
+    HMODULE            pp;
+    PFN_EPM_REGISTER   reg = NULL;
+    PFN_EPM_UNREGISTER unreg = NULL;
+    VOID              *handle = NULL;
+
+    (void)Argc;
+    (void)Argv;
+    g_SvcHandle = RegisterServiceCtrlHandlerExW(SVC_NAME, SvcCtrl, NULL);
+    if (g_SvcHandle == NULL) {
+        return;
+    }
+    memset(&g_SvcStatus, 0, sizeof(g_SvcStatus));
+    g_SvcStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    SvcSetState(SERVICE_START_PENDING);
+    g_SvcStop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (g_SvcStop == NULL) {
+        g_SvcStatus.dwWin32ExitCode = GetLastError();
+        SvcSetState(SERVICE_STOPPED);
+        return;
+    }
+    pp = LoadLibraryExW(L"powrprof.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (pp != NULL) {
+        reg = (PFN_EPM_REGISTER)(void *)GetProcAddress(pp, "PowerRegisterForEffectivePowerModeNotifications");
+        unreg = (PFN_EPM_UNREGISTER)(void *)GetProcAddress(pp, "PowerUnregisterFromEffectivePowerModeNotifications");
+    }
+    SvcSetState(SERVICE_RUNNING);
+    /* version 2 knows game mode and mixed reality (1903+); the callback runs once at once with the current mode */
+    if (reg != NULL && FAILED(reg(2, SvcModeChanged, NULL, &handle))) {
+        handle = NULL;
+        if (FAILED(reg(1, SvcModeChanged, NULL, &handle))) {
+            handle = NULL;
+        }
+    }
+    /* the driver forgets the mode when it restarts (update, resume): send it again every 30 s */
+    while (WaitForSingleObject(g_SvcStop, 30000) == WAIT_TIMEOUT) {
+        LONG m = InterlockedCompareExchange(&g_SvcMode, 0, 0);
+
+        if (m >= 0) {
+            SvcSend(m);
+        }
+    }
+    if (handle != NULL && unreg != NULL) {
+        (void)unreg(handle);
+    }
+    SvcSend(-1);    /* "unknown": the driver falls back to the power plan and battery saver */
+    CloseHandle(g_SvcStop);
+    SvcSetState(SERVICE_STOPPED);
+}
+
 int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, PWSTR Cmd, int Show)
 {
     INITCOMMONCONTROLSEX icc;
@@ -2168,8 +2600,12 @@ int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, PWSTR Cmd, int Show)
     int                  cx, cy;
 
     (void)Prev;
-    (void)Cmd;
     g_Inst = Inst;
+    if (Cmd != NULL && wcsstr(Cmd, L"/service") != NULL) {
+        static SERVICE_TABLE_ENTRYW table[] = {{(LPWSTR)SVC_NAME, SvcMain}, {NULL, NULL}};
+
+        return StartServiceCtrlDispatcherW(table) ? 0 : 1;
+    }
     SetProcessDPIAware();
     sdc = GetDC(NULL);
     g_Dpi = (UINT)GetDeviceCaps(sdc, LOGPIXELSY);

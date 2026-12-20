@@ -11,6 +11,8 @@
  *   4. installs the five driver packages (pnputil /add-driver /install)
  *   5. adds "T550 Drivers" (t550info.exe) to the Start menu and the
  *      desktop, and "SM-T550 Drivers" to Settings > Apps (uninstall)
+ *   6. installs and starts the "T550 power mode helper" service
+ *      (t550info.exe /service: passes the Windows power mode to t550plat)
  *
  *   T550-Drivers-Setup.exe /uninstall   removes everything again
  *   T550-Drivers-Setup.exe /quiet       no window, no restart
@@ -60,6 +62,8 @@ static const wchar_t *g_DriverNames[] = {L"CPU speed driver", L"Touchscreen driv
 #define NDRIVERS (sizeof(g_Drivers) / sizeof(g_Drivers[0]))
 #define CERT_SUBJECT L"T550 Windows Drivers (test)"
 #define UNINSTALL_KEY L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\T550Drivers"
+#define SVC_NAME      L"T550PowerMode"
+#define SVC_DISPLAY   L"T550 power mode helper"
 
 static wchar_t g_Dir[MAX_PATH];
 static wchar_t g_LogPath[MAX_PATH];
@@ -220,6 +224,99 @@ static void CloseRunningApp(void)
         Sleep(100);
     }
     Sleep(300);     /* let the process end */
+}
+
+/* ------------------------------------------------------------------ */
+/* the power mode helper service (t550info.exe /service)              */
+/* ------------------------------------------------------------------ */
+/* stop it (it keeps t550info.exe open) and wait up to 5 s */
+static void ServiceStop(void)
+{
+    SC_HANDLE      scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), svc;
+    SERVICE_STATUS st;
+    int            i;
+
+    if (scm == NULL) {
+        return;
+    }
+    svc = OpenServiceW(scm, SVC_NAME, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (svc != NULL) {
+        if (ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
+            Log(L"stopping the power mode helper");
+            for (i = 0; i < 50 && QueryServiceStatus(svc, &st) && st.dwCurrentState != SERVICE_STOPPED; i++) {
+                Sleep(100);
+            }
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+}
+
+/*
+ * create (or update) and start it; automatic start, LocalSystem (the T550 devices are open to SYSTEM and
+ * administrators only).  Returns 0 running, 1 installed but not started, 2 not installed.
+ */
+static int ServiceInstall(void)
+{
+    SC_HANDLE            scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE), svc;
+    SERVICE_DESCRIPTIONW desc;
+    wchar_t              cmd[MAX_PATH + 32];
+    int                  ret = 2;
+
+    if (scm == NULL) {
+        Log(L"power mode helper: no access to the service manager (error %lu)", GetLastError());
+        return 2;
+    }
+    swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\\t550info.exe\" /service", g_Dir);
+    svc = CreateServiceW(scm, SVC_NAME, SVC_DISPLAY, SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_QUERY_STATUS,
+                         SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL,
+                         NULL, NULL);
+    if (svc == NULL && GetLastError() == ERROR_SERVICE_EXISTS) {
+        svc = OpenServiceW(scm, SVC_NAME, SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_QUERY_STATUS);
+        if (svc != NULL && !ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                                                 SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL,
+                                                 SVC_DISPLAY)) {
+            Log(L"power mode helper: updating the service failed (error %lu)", GetLastError());
+        }
+    }
+    if (svc != NULL) {
+        desc.lpDescription = (LPWSTR)L"Passes the Windows power mode (battery saver ... best performance) to the "
+                                     L"SM-T550 CPU speed driver.";
+        (void)ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
+        if (StartServiceW(svc, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
+            Log(L"power mode helper: running");
+            ret = 0;
+        } else {
+            Log(L"power mode helper: installed, not started now (error %lu); starts with Windows", GetLastError());
+            ret = 1;
+        }
+        CloseServiceHandle(svc);
+    } else {
+        Log(L"power mode helper: cannot create the service (error %lu)", GetLastError());
+    }
+    CloseServiceHandle(scm);
+    return ret;
+}
+
+static void ServiceRemove(void)
+{
+    SC_HANDLE scm, svc;
+
+    ServiceStop();
+    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (scm == NULL) {
+        return;
+    }
+    svc = OpenServiceW(scm, SVC_NAME, DELETE);
+    if (svc != NULL) {
+        if (DeleteService(svc)) {
+            Log(L"power mode helper removed");
+        } else {
+            Log(L"power mode helper: removing failed (error %lu)", GetLastError());
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
 }
 
 static BOOL Extract(void)
@@ -608,7 +705,7 @@ static void SetupInstallSteps(void)
     for (i = 0; i < NDRIVERS; i++) {
         AddStep(g_DriverNames[i]);
     }
-    AddStep(L"Start menu, desktop and Apps entry");
+    AddStep(L"Shortcuts, Apps entry, power mode helper");
 }
 
 static void SetupUninstallSteps(void)
@@ -616,7 +713,7 @@ static void SetupUninstallSteps(void)
     g_NSteps = 0;
     AddStep(L"Remove the driver packages");
     AddStep(L"Remove the drivers' certificate");
-    AddStep(L"Remove the shortcuts and the Apps entry");
+    AddStep(L"Remove shortcuts, Apps entry and helper");
     AddStep(L"Remove the program files");
     AddStep(L"Switch Windows test signing off");
 }
@@ -645,6 +742,7 @@ static DWORD WINAPI InstallWorker(LPVOID Param)
 
     SetStep(0, ST_RUN, NULL);
     CloseRunningApp();
+    ServiceStop();
     if (!Extract()) {
         SetStep(0, ST_FAIL, L"failed");
         CloseLog();
@@ -717,7 +815,17 @@ static DWORD WINAPI InstallWorker(LPVOID Param)
     SetStep(3 + (int)NDRIVERS, ST_RUN, NULL);
     Shortcuts(TRUE);
     RegisterApp(TRUE);
-    SetStep(3 + (int)NDRIVERS, ST_OK, L"done");
+    switch (ServiceInstall()) {
+    case 0:
+        SetStep(3 + (int)NDRIVERS, ST_OK, L"done");
+        break;
+    case 1:
+        SetStep(3 + (int)NDRIVERS, ST_WARN, L"done; helper starts with Windows");
+        break;
+    default:
+        SetStep(3 + (int)NDRIVERS, ST_WARN, L"done; helper failed (see log)");
+        break;
+    }
     Log(L"done, %d problem(s)", failed);
     CloseLog();
 
@@ -788,6 +896,7 @@ static DWORD WINAPI UninstallWorker(LPVOID Param)
     SetStep(1, ST_OK, L"done");
 
     SetStep(2, ST_RUN, NULL);
+    ServiceRemove();
     Shortcuts(FALSE);
     RegisterApp(FALSE);
     SetStep(2, ST_OK, L"done");
