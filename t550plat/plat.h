@@ -285,6 +285,7 @@ typedef struct _PLAT {
     volatile LONG    UsbForceFs;
     ULONG            UsbFsWrites;
     ULONG            UsbFsRefused;  /* the bit did not read back as written */
+    KSPIN_LOCK       UsbScLock;     /* keeps the PORTSC read-check-write from being preempted */
     ULONG            UsbPrevCcs;
     ULONG            UsbTraces;     /* plug-ins traced */
     ULONG            UsbTraceN;

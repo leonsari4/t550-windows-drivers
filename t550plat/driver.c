@@ -141,6 +141,7 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     P->Device = dev;
     KeInitializeGuardedMutex(&P->Lock);
     KeInitializeGuardedMutex(&P->UsbLock);
+    KeInitializeSpinLock(&P->UsbScLock);
     T550LogInit(&P->Log);
     P->WinMode = WINMODE_UNKNOWN;
     P->SaverOn = -1;
@@ -360,14 +361,14 @@ static VOID UsbFsApply(PPLAT P)
     KIRQL   irql;
 
     /* read, check and write without being preempted: usbehci changes PORTSC too */
-    KeRaiseIrql(DISPATCH_LEVEL, &irql);
+    KeAcquireSpinLock(&P->UsbScLock, &irql);
     sc = T550Rd(&P->Usb, USB_PORTSC);
     if (want != ((sc & SC_PFSC) != 0) && UsbFsMayWrite(md, sc)) {
         T550Wr(&P->Usb, USB_PORTSC, (sc & ~(SC_W1C | SC_PFSC)) | (want ? SC_PFSC : 0));
         sc = T550Rd(&P->Usb, USB_PORTSC);
         wrote = TRUE;
     }
-    KeLowerIrql(irql);
+    KeReleaseSpinLock(&P->UsbScLock, irql);
     if (wrote) {
         P->UsbFsWrites++;
         if (want != ((sc & SC_PFSC) != 0) && P->UsbFsRefused++ == 0) {
