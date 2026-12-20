@@ -97,6 +97,7 @@
 #define IDC_BACKKEY     110
 #define IDC_README      111
 #define IDC_FIXED       112
+#define IDC_GPUTEST     117
 #define IDC_OCON        113
 #define IDC_OCKHZ       114
 #define IDC_OCUV        115
@@ -219,7 +220,7 @@ enum { C_CPU, C_BATT, C_USB, C_ROT, C_TOUCH, C_SYS, C_DRV, NCARD };
 static RECT g_CardRc[NCARD];
 
 static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BackKey,
-            g_Readme, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs;
+            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs;
 #define NLBL 9
 static HWND g_Lbl[NLBL];
 static BOOL g_OcCrashOff;   /* registry: overclock was switched off after a bad shut down */
@@ -2027,6 +2028,7 @@ static void CreateSettings(HWND P)
                   BS_AUTOCHECKBOX | BS_MULTILINE | WS_TABSTOP, IDC_USBFS);
     g_Mount = Combo(P, IDC_MOUNT, g_MountNames, ARRAYSIZE(g_MountNames));
     g_Readme = Ctl(P, L"BUTTON", L"Open the README", BS_PUSHBUTTON | WS_TABSTOP, IDC_README);
+    g_GpuTest = Ctl(P, L"BUTTON", L"Test the GPU", BS_PUSHBUTTON | WS_TABSTOP, IDC_GPUTEST);
 }
 
 static HDWP Place(HDWP Dw, HWND H, int X, int Y, int W, int Ht)
@@ -2172,7 +2174,8 @@ static void LayoutSettings(void)
     g_Sec[4].right = cx + cardW;
     g_Sec[4].top = y;
     y += S(92);
-    dw = Place(dw, g_Readme, cx + pad, y, S(180), ctlH);
+    dw = Place(dw, g_Readme, cx + pad, y, S(150), ctlH);
+    dw = Place(dw, g_GpuTest, cx + pad + S(162), y, S(150), ctlH);
     y += rowH;
     g_Sec[4].bottom = y + S(4);
     y = g_Sec[4].bottom + m;
@@ -2481,6 +2484,17 @@ static void OnCommand(int Id, int Code)
     case IDC_MOUNT:
         if (Code == CBN_SELCHANGE) {
             (void)SetValue(&GUID_T550_ACCEL, T550_KEY_ACCEL_MOUNT, (LONG)SendMessageW(g_Mount, CB_GETCURSEL, 0, 0));
+        }
+        break;
+    case IDC_GPUTEST:
+        if (MessageBoxW(g_Wnd, L"This switches the graphics chip on for a moment and reads its ID. It does not make "
+                        L"anything faster yet.\n\nThe tablet may freeze. Save your work first. If it freezes, hold the "
+                        L"power button until it restarts, then save a report here: it shows where the test "
+                        L"stopped.\n\nRun the test now?", L"T550 Drivers - GPU test",
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES &&
+            SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_GPUTEST, 1)) {
+            MessageBoxW(g_Wnd, L"The test has finished. Please save a report (Report > Save); the result is in the "
+                        L"lines that start with \"GPU\".", L"T550 Drivers - GPU test", MB_ICONINFORMATION);
         }
         break;
     case IDC_README:

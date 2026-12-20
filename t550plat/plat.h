@@ -172,6 +172,16 @@ typedef struct _USB_TRY {
 /* ------------------------------------------------------------------ */
 /* device context                                                     */
 /* ------------------------------------------------------------------ */
+/* result of the GPU test (gpu.c) */
+typedef struct _GPU_TEST {
+    ULONG       Runs, Step;
+    const CHAR *Error;
+    ULONG       ErrorValue;
+    BOOLEAN     HaveId, WriteOk;
+    ULONG       BootCmd, BootCfg, BootGdsc, EndGdsc;
+    ULONG       Version, Release, Config, Status, IntStatus, Back1, Back2;
+} GPU_TEST;
+
 typedef struct _PLAT {
     WDFDEVICE        Device;
     T550_LOG         Log;
@@ -325,9 +335,19 @@ typedef struct _PLAT {
     KGUARDED_MUTEX   UsbLock;       /* trace (worker) against the status text */
     USB_TRACE_ENTRY  UsbTrace[USB_TRACE_N];
     BOOLEAN          ShutdownRegistered;
+
+    GPU_TEST         Gpu;           /* gpu.c: IOCTL queue only */
+    ULONG            GpuLastStep;   /* registry: step the last test of an earlier session reached */
 } PLAT, *PPLAT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PLAT, PlatGet)
+
+/* driver.c */
+VOID     PlatRegSetFlush(_In_ PCWSTR Name, ULONG Value);
+
+/* gpu.c */
+VOID     GpuTest(_Inout_ PPLAT P);
+VOID     GpuStatus(_Inout_ PPLAT P, T550_TEXT *T);
 
 /* rpm.c */
 NTSTATUS RpmOpen(_Inout_ PPLAT P);

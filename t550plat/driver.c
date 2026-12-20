@@ -84,6 +84,11 @@ static VOID RegSetDwordFlush(WDFDRIVER Driver, PCWSTR Name, ULONG Value)
     }
 }
 
+VOID PlatRegSetFlush(PCWSTR Name, ULONG Value)
+{
+    RegSetDwordFlush(WdfGetDriver(), Name, Value);
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG cfg;
@@ -149,6 +154,7 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         usbTable = RegDword(key, L"UsbHsTable", 0);
         usbFailed = RegDword(key, L"UsbHsFailed", 0);
         usbGood = RegDword(key, L"UsbHsGood", 0);
+        P->GpuLastStep = RegDword(key, L"GpuStep", 0);
         WdfRegistryClose(key);
     } else {
         P->CfgMinKhz = 400000;
@@ -386,7 +392,7 @@ static VOID PlatIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
         s = WdfRequestRetrieveOutputBuffer(Request, 256, (PVOID *)&buf, &len);
         if (NT_SUCCESS(s)) {
             T550TextInit(&t, buf, len);
-            T550Text(&t, "T550 CPU speed driver 1.2 (overclock, power modes, USB speed)\r\n");
+            T550Text(&t, "T550 CPU speed driver 1.3 (overclock, power modes, USB speed, GPU test)\r\n");
             if (g_Disabled) {
                 T550Text(&t, "DISABLED in the registry.\r\n");
             }
@@ -407,6 +413,7 @@ static VOID PlatIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                 }
             }
             UsbStatus(P, &t);
+            GpuStatus(P, &t);
             KeReleaseGuardedMutex(&P->Lock);
             T550Text(&t, "\r\nLog:\r\n");
             t.Used += T550LogDump(&P->Log, t.Buf + t.Used, t.Size - t.Used);
@@ -502,6 +509,13 @@ static VOID PlatIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                 }
                 T550Log(&P->Log, "USB: %s (from the next plug-in)",
                         in->Value ? "full speed only" : "high speed is tested again");
+                break;
+            case T550_KEY_PLAT_GPUTEST:
+                if (in->Value != 1 || g_Disabled) {
+                    s = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                GpuTest(P);
                 break;
             default:
                 s = STATUS_INVALID_PARAMETER;

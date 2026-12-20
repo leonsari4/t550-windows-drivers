@@ -44,6 +44,8 @@ typedef struct _T550_SET_VALUE {
 #define T550_KEY_PLAT_USB_FORCEFS 7 /* 1 = USB at full speed only (12 Mbit/s); 0 = high speed, full speed if it
                                      fails (setting 0 also starts the high-speed test again) */
 
+#define T550_KEY_PLAT_GPUTEST   8   /* 1 = run the GPU test now (gpu.c); the result is in the status text */
+
 /* overclock limits (also checked by the driver) */
 #define T550_OC_MIN_KHZ         1248000
 #define T550_OC_MAX_KHZ         1401600
