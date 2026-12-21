@@ -858,10 +858,14 @@ NTSTATUS DvfsInit(PPLAT P)
     P->BootMemAcc = T550Rd(&P->MemAcc, 0) & MEMACC_MASK;
 
     /* rails */
-    (VOID)T550SpmiRead(&P->S2, REG_TYPE, &P->ApcType);
-    (VOID)T550SpmiRead(&P->S2, REG_SUBTYPE, &P->ApcSubtype);
-    (VOID)T550SpmiRead(&P->S2, REG_STEP_CTRL, &P->ApcStepCtrl);
-    (VOID)T550SpmiRead(&P->S2, REG_VSET, &b);
+    s = T550SpmiRead(&P->S2, REG_TYPE, &P->ApcType);
+    if (NT_SUCCESS(s)) s = T550SpmiRead(&P->S2, REG_SUBTYPE, &P->ApcSubtype);
+    if (NT_SUCCESS(s)) s = T550SpmiRead(&P->S2, REG_STEP_CTRL, &P->ApcStepCtrl);
+    if (NT_SUCCESS(s)) s = T550SpmiRead(&P->S2, REG_VSET, &b);
+    if (!NT_SUCCESS(s)) {
+        T550Log(&P->Log, "S2 cannot be read (0x%08x, spmi status %02x)", s, P->S2.LastStatus);
+        P->ApcType = 0;                                         /* voltage control stays off below */
+    }
     P->ApcRange = (b < 0x60) ? 0 : 1;
     P->BootApcUv = UltHfUv(b);
     P->CurApcUv = P->BootApcUv;
@@ -968,8 +972,9 @@ VOID DvfsStatus(PPLAT P, T550_TEXT *T)
                  P->OcCrashOff ? ", SWITCHED OFF: Windows did not shut down properly while overclocked" : "",
                  P->OcHot ? ", paused: CPU too warm" : "", P->OcUses);
     }
-    T550Text(T, "Faults         : voltage %u (in a row %u, last spmi status %02x), clock switch %u\r\n",
-             P->VoltFails, P->VoltFailRun, P->LastSpmiStatus, P->MuxFails);
+    T550Text(T, "Faults         : voltage %u (in a row %u, last spmi status %02x), clock switch %u, odd power chip reads repeated %u\r\n",
+             P->VoltFails, P->VoltFailRun, P->LastSpmiStatus, P->MuxFails, P->S1.OddReads + P->S2.OddReads +
+             P->L3.OddReads + P->L7.OddReads + P->UsbL7.OddReads + P->UsbL13.OddReads + P->Pon.OddReads);
     T550Text(T, "Open-loop      : SVS %u  NOM %u  TURBO %u mV (fuse steps %d %d %d, +50 mV Samsung boost)\r\n",
              P->CornerUv[1] / 1000, P->CornerUv[2] / 1000, P->CornerUv[3] / 1000,
              P->FuseSteps[1], P->FuseSteps[2], P->FuseSteps[3]);

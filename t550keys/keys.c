@@ -334,7 +334,7 @@ static ULONG SampleButtons(PKEYS K)
     if (!T550TlmmGet(&K->Tlmm, GPIO_HOME)) {
         b |= BIT_HOME;
     }
-    if (K->PonOk && NT_SUCCESS(T550SpmiRead(&K->Pon, PON_RT_STS, &pon))) {
+    if (K->PonOk && NT_SUCCESS(T550SpmiReadOnce(&K->Pon, PON_RT_STS, &pon))) {
         if (pon & PON_RESIN) {
             b |= BIT_VOLDN;
         }

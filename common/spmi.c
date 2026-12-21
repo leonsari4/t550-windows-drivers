@@ -93,7 +93,7 @@ static NTSTATUS SpmiWaitDone(PT550_SPMI_PERIPH P, PT550_MMIO Chan)
     return STATUS_IO_TIMEOUT;
 }
 
-NTSTATUS T550SpmiRead(PT550_SPMI_PERIPH P, UCHAR Reg, UCHAR *Val)
+NTSTATUS T550SpmiReadOnce(PT550_SPMI_PERIPH P, UCHAR Reg, UCHAR *Val)
 {
     NTSTATUS s;
 
@@ -106,6 +106,55 @@ NTSTATUS T550SpmiRead(PT550_SPMI_PERIPH P, UCHAR Reg, UCHAR *Val)
         *Val = (UCHAR)(T550Rd(&P->Rd, SPMI_RDATA0) & 0xFF);
     }
     return s;
+}
+
+/*
+ * A read that can be relied on.  Around the start of Windows single reads came back as 0 with status "done"
+ * (reports up to 1.0.28: L13 VSET / EN_CTL / MODE, and the S2 type, which switched voltage control off);
+ * probably several of our drivers use the arbiter at once, which Linux prevents with one lock.  So a value counts
+ * only when reads in a row agree: 2, or 4 (spread over 60 us) for a 0.  No agreement: an error, never a guess.
+ */
+#define SPMI_READ_TRIES 16
+
+NTSTATUS T550SpmiRead(PT550_SPMI_PERIPH P, UCHAR Reg, UCHAR *Val)
+{
+    NTSTATUS s = STATUS_DEVICE_DATA_ERROR;
+    ULONG    i, same = 0;
+    UCHAR    v = 0, last = 0;
+    BOOLEAN  odd = FALSE;
+
+    if (!P->Open) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    for (i = 0; i < SPMI_READ_TRIES; i++) {
+        s = T550SpmiReadOnce(P, Reg, &v);
+        if (s == STATUS_ACCESS_DENIED || s == STATUS_IO_TIMEOUT) {
+            return s;                       /* repeating does not help */
+        }
+        if (!NT_SUCCESS(s)) {
+            same = 0;                       /* failed or dropped on the bus */
+            odd = TRUE;
+        } else {
+            if (same != 0 && v != last) {
+                same = 0;
+                odd = TRUE;
+            }
+            last = v;
+            same++;
+            if (same >= (v == 0 ? 4u : 2u)) {
+                *Val = v;
+                if (odd) {
+                    P->OddReads++;
+                }
+                return STATUS_SUCCESS;
+            }
+        }
+        if (v == 0 || odd) {
+            KeStallExecutionProcessor(20);
+        }
+    }
+    P->OddReads++;
+    return NT_SUCCESS(s) ? STATUS_DEVICE_DATA_ERROR : s;
 }
 
 NTSTATUS T550SpmiWrite(PT550_SPMI_PERIPH P, UCHAR Reg, UCHAR Val)

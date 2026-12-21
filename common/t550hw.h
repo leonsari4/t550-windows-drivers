@@ -115,10 +115,12 @@ typedef struct _T550_SPMI_PERIPH {
     T550_MMIO Wr;            /* write channel page */
     T550_MMIO Rd;            /* observer (read) channel page */
     ULONG     LastStatus;    /* arbiter status of the last failed transfer (diagnostics) */
+    ULONG     OddReads;      /* reads that needed repeating because the answers differed */
 } T550_SPMI_PERIPH, *PT550_SPMI_PERIPH;
 
 NTSTATUS T550SpmiOpen(_Out_ PT550_SPMI_PERIPH P, ULONG Base);
 VOID     T550SpmiClose(_Inout_ PT550_SPMI_PERIPH P);
+NTSTATUS T550SpmiReadOnce(_Inout_ PT550_SPMI_PERIPH P, UCHAR Reg, _Out_ UCHAR *Val);  /* one plain read, for polling */
 NTSTATUS T550SpmiRead(_Inout_ PT550_SPMI_PERIPH P, UCHAR Reg, _Out_ UCHAR *Val);
 NTSTATUS T550SpmiWrite(_Inout_ PT550_SPMI_PERIPH P, UCHAR Reg, UCHAR Val);
 

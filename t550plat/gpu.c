@@ -516,6 +516,10 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
         voted = TRUE;
     }
     stray = G->DrawStray;
+    if (!P->Rpm.Ready || P->CxFloor == 0) {                     /* 1.0.28: said "CX did not go up" here */
+        G->SpeedStop = "voltage control is off since Windows started (see Max allowed); restart and test again";
+        goto votes_back;
+    }
     for (i = 0; i < GPU_SPEEDS; i++) {
         ULONG want = (cfg0 & ~CFG_FIELDS) | (SRC_GPLL0_AUX << 8) | (2 * s_Speed[i].Div - 1);
         ULONG k = s_Speed[i].Khz;
@@ -579,6 +583,7 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
         G->SpeedCxEndUv = PmicSmpsUv(&P->S1, NULL);
         KeReleaseGuardedMutex(&P->Lock);
     }
+votes_back:
     if (voted) {
         T550Wr(Smmu, APCS_GPLL_ENA_VOTE, vote);
     }
