@@ -158,6 +158,34 @@ pkt0('VFD_INDEX_MIN', 0, 5, 0, 0)
 pkt0('PC_RESTART_INDEX', 0xFFFFFFFF)
 draw('DI_PT_POINTLIST', 'USE_VISIBILITY', 0)              # dummy draw, as fd_draw on patch level 0
 pkt0('HLSQ_CONST_VSPRESV_RANGE_REG', 0)
+# diagnostics (not freedreno): count what each stage of the pipeline does in this draw
+CTR = [('PC', 0, 'a3xx_pc_perfcounter_select', 'PC_PCPERF_VERTICES_TO_VFD', 'vertices in'),
+       ('PC', 1, 'a3xx_pc_perfcounter_select', 'PC_PCPERF_PRIMITIVES_PC_VPC', 'triangles to VPC'),
+       ('PC', 2, 'a3xx_pc_perfcounter_select', 'PC_PCPERF_PRIMITIVES_KILLED_BY_VS', 'killed by VS'),
+       ('PC', 3, 'a3xx_pc_perfcounter_select', 'PC_PCPERF_PRIMITIVES_VISIBLE_BY_VS', 'visible by VS'),
+       ('VFD', 0, 'a3xx_vfd_perfcounter_select', 'VFD_PERF_FETCH_INSTRUCTIONS', 'fetches'),
+       ('VFD', 1, 'a3xx_vfd_perfcounter_select', 'VFD_PERF_UCHE_BYTE_FETCHED', 'bytes fetched'),
+       ('HLSQ', 0, 'a3xx_hlsq_perfcounter_select', 'HLSQ_PERF_VERTICES', 'VS vertices'),
+       ('HLSQ', 1, 'a3xx_hlsq_perfcounter_select', 'HLSQ_PERF_SP_VS_INSTRUCTIONS', 'VS instr loads'),
+       ('HLSQ', 2, 'a3xx_hlsq_perfcounter_select', 'HLSQ_PERF_QUADS', 'FS quads'),
+       ('HLSQ', 3, 'a3xx_hlsq_perfcounter_select', 'HLSQ_PERF_PIXELS', 'FS pixels'),
+       ('HLSQ', 4, 'a3xx_hlsq_perfcounter_select', 'HLSQ_PERF_SP_FS_INSTRUCTIONS', 'FS instr loads'),
+       ('HLSQ', 5, 'a3xx_hlsq_perfcounter_select', 'HLSQ_PERF_FS16_THREADS', 'FS threads'),
+       ('TSE', 0, 'a3xx_gras_tse_perfcounter_select', 'GRAS_TSEPERF_INPUT_PRIM', 'raster in'),
+       ('TSE', 1, 'a3xx_gras_tse_perfcounter_select', 'GRAS_TSEPERF_OUTPUT_VISIBLE_PRIM', 'raster visible'),
+       ('RAS', 0, 'a3xx_gras_ras_perfcounter_select', 'GRAS_RASPERF_4X4_TILES', '4x4 tiles'),
+       ('RB', 0, 'a3xx_rb_perfcounter_select', 'RB_RBPERF_SP_RB_QUAD', 'quads to RB'),
+       ('RB', 1, 'a3xx_rb_perfcounter_select', 'RB_RBPERF_RB_MARB_DATA', 'RB data out')]
+SEL = {'PC': 'PC_PERFCOUNTER%d_SELECT', 'VFD': 'VFD_PERFCOUNTER%d_SELECT', 'HLSQ': 'HLSQ_PERFCOUNTER%d_SELECT',
+       'TSE': 'GRAS_PERFCOUNTER%d_SELECT', 'RB': 'RB_PERFCOUNTER%d_SELECT'}
+for blk, i, en, val, _ in CTR:
+    if blk == 'RAS':
+        reg = 'GRAS_PERFCOUNTER%d_SELECT' % (2 + i)
+    else:
+        reg = SEL[blk] % i
+    assert r.regs[reg][1].get('type') == en, (reg, r.regs[reg][1].get('type'), en)
+    pkt0(reg, E(en, val))
+CTR_REGS = [(r.reg('RBBM_PERFCTR_%s_%d_LO' % (blk, i)), name) for blk, i, _, _, name in CTR]
 draw('DI_PT_TRILIST', 'IGNORE_VISIBILITY', 6)
 # ---- end of the batch: flush the render back-end to memory
 ev('CACHE_FLUSH')
@@ -207,5 +235,9 @@ with open(sys.argv[2], 'w') as o:
             o.write('    0x%08X,%s\n' % (x, ('  /* %s */' % cm[i]) if cm else ''))
         o.write('};\n')
     tab('s_DrawCmd', out, notes)
+    o.write('static const struct { USHORT Reg; const CHAR *Name; } s_DrawCtr[%d] = {\n' % len(CTR_REGS))
+    for reg, name in CTR_REGS:
+        o.write('    {0x%03X, "%s"},\n' % (reg, name))
+    o.write('};\n')
     tab('s_DrawVs', vs); tab('s_DrawFs', fs); tab('s_DrawVbo', vbo)
 print(len(out), 'dwords', patch)

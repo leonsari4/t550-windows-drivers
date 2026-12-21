@@ -35,6 +35,8 @@
  * other word of the test memory are then checked: the square must be one colour, nothing else may change.
  * 1.0.22 drew nothing into the picture: the picture address (RB_MRT_BUF_BASE) takes the address >> 1, it was
  * written unshifted.  gen.py now derives every address format from the XML and checks it against freedreno.
+ * 1.0.23: address right, the draw ran (158 us), still no pixel: 1.0.24 reads 17 pipeline counters around the
+ * draw (vertices, shader runs, triangles in and out of the rasterizer, quads at the output) to find the stage.
  *
  * Clock registers: stock kernel clock-gcc-8916.c; power domain: stock device
  * tree (0x0185901C) and gdsc.c; GPU registers: a3xx.xml (index x 4).
@@ -304,8 +306,14 @@ static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULON
     Mem[n++] = Pa + FENCE_OFF + 0x80;
     Mem[n++] = VAL_FENCE2;
     KeMemoryBarrier();
+    for (i = 0; i < ARRAYSIZE(s_DrawCtr); i++) {                /* counters before; the selects are in the list */
+        G->DrawCtr[i] = T550Rd(Gpu, REG(s_DrawCtr[i].Reg));
+    }
     T550Wr(Gpu, REG(0x1C5), n);
     G->DrawOk = GpuIdle(G, Gpu, n, 4, 10, &G->DrawUs);
+    for (i = 0; i < ARRAYSIZE(s_DrawCtr); i++) {
+        G->DrawCtr[i] = T550Rd(Gpu, REG(s_DrawCtr[i].Reg)) - G->DrawCtr[i];
+    }
     for (i = 0; i < 1000 && fence[0x20] != VAL_FENCE2; i++) {
         T550DelayUs(10);
     }
@@ -740,6 +748,15 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
                  "scissor %08x vertices %08x vs %08x fs %08x\r\n", G->DrawPa, G->DrawPa + DRAW_TARGET, G->DrawRegs[0],
                  G->DrawRegs[1], G->DrawRegs[2], G->DrawRegs[3], G->DrawRegs[4], G->DrawRegs[5], G->DrawRegs[6],
                  G->DrawRegs[7]);
+        {
+            ULONG i;
+
+            T550Text(T, "GPU pipeline   :");
+            for (i = 0; i < ARRAYSIZE(s_DrawCtr); i++) {
+                T550Text(T, "%s %s %u", i ? "," : "", s_DrawCtr[i].Name, G->DrawCtr[i]);
+            }
+            T550Text(T, "\r\n");
+        }
     }
     if (G->Error != NULL) {
         T550Text(T, "GPU error value: %08x\r\n", G->ErrorValue);
