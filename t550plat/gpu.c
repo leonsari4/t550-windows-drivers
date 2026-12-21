@@ -42,6 +42,9 @@
  * 1.0.25: in every variant both triangles are "outside view" and "zero area", also with clipping off: all corners
  * reach the rasterizer as the same point.  1.0.26 asks which link breaks: a VS writing a fixed position, a VS
  * taking x y from the input with z w fixed, the input delivered to r1.
+ * 1.0.26: fixed position reaches the rasterizer, x y from the input do not differ: the corners arrived as (w, z, y, x)
+ * because the vertex decode had component order XYZW; freedreno uses WZYX for float4 (fd3_format.c).  1.0.27 fixes
+ * it; variant 5 keeps the old order as the proof.
  *
  * Clock registers: stock kernel clock-gcc-8916.c; power domain: stock device
  * tree (0x0185901C) and gdsc.c; GPU registers: a3xx.xml (index x 4).

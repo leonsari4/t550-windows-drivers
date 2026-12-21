@@ -267,7 +267,7 @@ static const ULONG s_DrawCmd0[317] = {
     0x0100080F,  /*   VFD_FETCH0_INSTR_0 */
     0x00000000,  /*   <VBO> VFD_FETCH0_INSTR_1 */
     0x00002266,  /* PKT0 VFD_DECODE0_INSTR */
-    0x30C000DF,  /*   VFD_DECODE0_INSTR */
+    0x300000DF,  /*   VFD_DECODE0_INSTR */
     0x00012240,  /* PKT0 VFD_CONTROL_0 */
     0x08480004,  /*   VFD_CONTROL_0 */
     0xFCFC0001,  /*   VFD_CONTROL_0 */
@@ -613,7 +613,7 @@ static const ULONG s_DrawCmd1[317] = {
     0x0100080F,  /*   VFD_FETCH0_INSTR_0 */
     0x00000000,  /*   <VBO> VFD_FETCH0_INSTR_1 */
     0x00002266,  /* PKT0 VFD_DECODE0_INSTR */
-    0x30C000DF,  /*   VFD_DECODE0_INSTR */
+    0x300000DF,  /*   VFD_DECODE0_INSTR */
     0x00012240,  /* PKT0 VFD_CONTROL_0 */
     0x08480004,  /*   VFD_CONTROL_0 */
     0xFCFC0001,  /*   VFD_CONTROL_0 */
@@ -959,7 +959,7 @@ static const ULONG s_DrawCmd2[317] = {
     0x0100080F,  /*   VFD_FETCH0_INSTR_0 */
     0x00000000,  /*   <VBO> VFD_FETCH0_INSTR_1 */
     0x00002266,  /* PKT0 VFD_DECODE0_INSTR */
-    0x30C000DF,  /*   VFD_DECODE0_INSTR */
+    0x300000DF,  /*   VFD_DECODE0_INSTR */
     0x00012240,  /* PKT0 VFD_CONTROL_0 */
     0x08480004,  /*   VFD_CONTROL_0 */
     0xFCFC0001,  /*   VFD_CONTROL_0 */
@@ -1305,7 +1305,7 @@ static const ULONG s_DrawCmd3[317] = {
     0x0100080F,  /*   VFD_FETCH0_INSTR_0 */
     0x00000000,  /*   <VBO> VFD_FETCH0_INSTR_1 */
     0x00002266,  /* PKT0 VFD_DECODE0_INSTR */
-    0x30C040DF,  /*   VFD_DECODE0_INSTR */
+    0x300040DF,  /*   VFD_DECODE0_INSTR */
     0x00012240,  /* PKT0 VFD_CONTROL_0 */
     0x08480004,  /*   VFD_CONTROL_0 */
     0xFCFC0001,  /*   VFD_CONTROL_0 */
@@ -1567,19 +1567,19 @@ static const ULONG s_DrawCmd4[317] = {
     0xFCFC0100,  /*   HLSQ_CONTROL_0_REG */
     0x7C0003F0,  /*   HLSQ_CONTROL_0_REG */
     0xFCFCFCFC,  /*   HLSQ_CONTROL_0_REG */
-    0x02000000,  /*   HLSQ_CONTROL_0_REG */
+    0x01000000,  /*   HLSQ_CONTROL_0_REG */
     0x02080000,  /*   HLSQ_CONTROL_0_REG */
     0x000022C0,  /* PKT0 SP_SP_CTRL_REG */
     0x00100000,  /*   SP_SP_CTRL_REG */
     0x000022DF,  /* PKT0 SP_VS_LENGTH_REG */
-    0x00000002,  /*   SP_VS_LENGTH_REG */
+    0x00000001,  /*   SP_VS_LENGTH_REG */
     0x000222C4,  /* PKT0 SP_VS_CTRL_REG0 */
-    0x02200802,  /*   SP_VS_CTRL_REG0 */
+    0x01200402,  /*   SP_VS_CTRL_REG0 */
     0x04000000,  /*   SP_VS_CTRL_REG0 */
-    0x0000FC04,  /*   SP_VS_CTRL_REG0 */
+    0x0000FC00,  /*   SP_VS_CTRL_REG0 */
     0x000122D4,  /* PKT0 SP_VS_OBJ_OFFSET_REG */
     0x00000000,  /*   SP_VS_OBJ_OFFSET_REG */
-    0x00000000,  /*   <VSH> SP_VS_OBJ_START_REG */
+    0x00000000,  /*   <VS> SP_VS_OBJ_START_REG */
     0x000222D6,  /* PKT0 SP_VS_PVT_MEM_PARAM */
     0x00000000,  /*   SP_VS_PVT_MEM_PARAM */
     0x00000000,  /*   SP_VS_PVT_MEM_PARAM */
@@ -1620,8 +1620,8 @@ static const ULONG s_DrawCmd4[317] = {
     0x00000000,  /*   SP_FS_FLAT_SHAD_MODE_REG_0 */
     0x00000000,  /*   SP_FS_FLAT_SHAD_MODE_REG_0 */
     0xC0013000,  /* PKT3 CP_LOAD_STATE */
-    0x00A40000,  /*   CP_LOAD_STATE */
-    0x00000000,  /*   <VSH_LOAD> */
+    0x00640000,  /*   CP_LOAD_STATE */
+    0x00000000,  /*   <VS_LOAD> */
     0x00000E44,  /* PKT0 VFD_PERFCOUNTER0_SELECT */
     0x00000000,  /*   VFD_PERFCOUNTER0_SELECT */
     0xC0013000,  /* PKT3 CP_LOAD_STATE */
@@ -1651,7 +1651,7 @@ static const ULONG s_DrawCmd4[317] = {
     0x0100080F,  /*   VFD_FETCH0_INSTR_0 */
     0x00000000,  /*   <VBO> VFD_FETCH0_INSTR_1 */
     0x00002266,  /* PKT0 VFD_DECODE0_INSTR */
-    0x30C000DF,  /*   VFD_DECODE0_INSTR */
+    0x300000DF,  /*   VFD_DECODE0_INSTR */
     0x00012240,  /* PKT0 VFD_CONTROL_0 */
     0x08480004,  /*   VFD_CONTROL_0 */
     0xFCFC0001,  /*   VFD_CONTROL_0 */
@@ -1717,9 +1717,9 @@ static const ULONG s_DrawCmd4[317] = {
 };
 static const DRAW_PATCH s_DrawPatch4[6] = {
     {103, 0x1000, 1, 0},  /* TARGET */
-    {182, 0x380, 0, 0},  /* VSH */
+    {182, 0x0, 0, 0},  /* VS */
     {194, 0x100, 0, 0},  /* FS */
-    {224, 0x380, 0, 0},  /* VSH_LOAD */
+    {224, 0x0, 0, 0},  /* VS_LOAD */
     {229, 0x100, 0, 0},  /* FS_LOAD */
     {252, 0x200, 0, 0},  /* VBO */
 };
@@ -1913,19 +1913,19 @@ static const ULONG s_DrawCmd5[317] = {
     0xFCFC0100,  /*   HLSQ_CONTROL_0_REG */
     0x7C0003F0,  /*   HLSQ_CONTROL_0_REG */
     0xFCFCFCFC,  /*   HLSQ_CONTROL_0_REG */
-    0x02000000,  /*   HLSQ_CONTROL_0_REG */
+    0x01000000,  /*   HLSQ_CONTROL_0_REG */
     0x02080000,  /*   HLSQ_CONTROL_0_REG */
     0x000022C0,  /* PKT0 SP_SP_CTRL_REG */
     0x00100000,  /*   SP_SP_CTRL_REG */
     0x000022DF,  /* PKT0 SP_VS_LENGTH_REG */
-    0x00000002,  /*   SP_VS_LENGTH_REG */
+    0x00000001,  /*   SP_VS_LENGTH_REG */
     0x000222C4,  /* PKT0 SP_VS_CTRL_REG0 */
-    0x02200802,  /*   SP_VS_CTRL_REG0 */
+    0x01200402,  /*   SP_VS_CTRL_REG0 */
     0x04000000,  /*   SP_VS_CTRL_REG0 */
-    0x0000FC04,  /*   SP_VS_CTRL_REG0 */
+    0x0000FC00,  /*   SP_VS_CTRL_REG0 */
     0x000122D4,  /* PKT0 SP_VS_OBJ_OFFSET_REG */
     0x00000000,  /*   SP_VS_OBJ_OFFSET_REG */
-    0x00000000,  /*   <VS2> SP_VS_OBJ_START_REG */
+    0x00000000,  /*   <VS> SP_VS_OBJ_START_REG */
     0x000222D6,  /* PKT0 SP_VS_PVT_MEM_PARAM */
     0x00000000,  /*   SP_VS_PVT_MEM_PARAM */
     0x00000000,  /*   SP_VS_PVT_MEM_PARAM */
@@ -1966,8 +1966,8 @@ static const ULONG s_DrawCmd5[317] = {
     0x00000000,  /*   SP_FS_FLAT_SHAD_MODE_REG_0 */
     0x00000000,  /*   SP_FS_FLAT_SHAD_MODE_REG_0 */
     0xC0013000,  /* PKT3 CP_LOAD_STATE */
-    0x00A40000,  /*   CP_LOAD_STATE */
-    0x00000000,  /*   <VS2_LOAD> */
+    0x00640000,  /*   CP_LOAD_STATE */
+    0x00000000,  /*   <VS_LOAD> */
     0x00000E44,  /* PKT0 VFD_PERFCOUNTER0_SELECT */
     0x00000000,  /*   VFD_PERFCOUNTER0_SELECT */
     0xC0013000,  /* PKT3 CP_LOAD_STATE */
@@ -2063,9 +2063,9 @@ static const ULONG s_DrawCmd5[317] = {
 };
 static const DRAW_PATCH s_DrawPatch5[6] = {
     {103, 0x1000, 1, 0},  /* TARGET */
-    {182, 0x80, 0, 0},  /* VS2 */
+    {182, 0x0, 0, 0},  /* VS */
     {194, 0x100, 0, 0},  /* FS */
-    {224, 0x80, 0, 0},  /* VS2_LOAD */
+    {224, 0x0, 0, 0},  /* VS_LOAD */
     {229, 0x100, 0, 0},  /* FS_LOAD */
     {252, 0x200, 0, 0},  /* VBO */
 };
@@ -2091,12 +2091,12 @@ static const DRAW_CTR s_DrawCtr5[17] = {
 #define DRAW_CTRS 17
 #define DRAW_VARIANTS 6
 static const struct { const ULONG *Cmd; ULONG Len; const DRAW_PATCH *Patch; ULONG NPatch; const DRAW_CTR *Ctr; const CHAR *Name; } s_DrawVar[6] = {
-    {s_DrawCmd0, 317, s_DrawPatch0, 6, s_DrawCtr0, "as 1.0.25 (VS only ends)"},
-    {s_DrawCmd1, 317, s_DrawPatch1, 6, s_DrawCtr1, "VS writes a fixed position"},
+    {s_DrawCmd0, 317, s_DrawPatch0, 6, s_DrawCtr0, "VS only ends"},
+    {s_DrawCmd1, 317, s_DrawPatch1, 6, s_DrawCtr1, "VS writes a fixed position (no area: draws nothing)"},
     {s_DrawCmd2, 317, s_DrawPatch2, 6, s_DrawCtr2, "VS: x y from input, z w fixed"},
     {s_DrawCmd3, 317, s_DrawPatch3, 6, s_DrawCtr3, "input in r1, VS only ends"},
-    {s_DrawCmd4, 317, s_DrawPatch4, 6, s_DrawCtr4, "x y from input, clipping off"},
-    {s_DrawCmd5, 317, s_DrawPatch5, 6, s_DrawCtr5, "VS copies r0 to r1 (1.0.25 v4)"},
+    {s_DrawCmd4, 317, s_DrawPatch4, 6, s_DrawCtr4, "VS only ends, clipping off"},
+    {s_DrawCmd5, 317, s_DrawPatch5, 6, s_DrawCtr5, "old component order XYZW (as 1.0.26)"},
 };
 static const ULONG s_Draw_VS[16] = {
     0x00000000,

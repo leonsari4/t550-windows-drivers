@@ -34,7 +34,7 @@ def draw(prim, vis, count):
 V = r.val
 f = lambda x: struct.unpack('<I', struct.pack('<f', x))[0]
 PVT = lambda s: 'SP_%s_PVT_MEM_PARAM_REG' % s if 'SP_%s_PVT_MEM_PARAM_REG' % s in r.regs else 'SP_%s_PVT_MEM_PARAM' % s
-def build(clip_off, VSN, tse):
+def build(clip_off, VSN, tse, swap):
     global out, notes, patch, ADDR, CTR_REGS
     out, notes, patch, ADDR = [], [], {}, {}
     VS_LEN, VS_REGS, VS_POS, VS_IN = VSDEF[VSN][1:]     # instrlen, full registers used, position out, input in
@@ -152,7 +152,7 @@ def build(clip_off, VSN, tse):
     pkt0('VFD_FETCH0_INSTR_0', V('VFD_FETCH0_INSTR_0', FETCHSIZE=15, BUFSTRIDE=16, SWITCHNEXT=0, INDEXCODE=0, STEPRATE=1), 'VBO')
     pkt0('VFD_DECODE_INSTR0' if 'VFD_DECODE_INSTR0' in r.regs else [k for k in r.regs if k.startswith('VFD_DECODE')][0],
          V([k for k in r.regs if k.startswith('VFD_DECODE')][0], CONSTFILL=1, WRITEMASK=0xF, FORMAT='VFMT_32_32_32_32_FLOAT',
-           SWAP='XYZW', REGID=VS_IN, SHIFTCNT=16, LASTCOMPVALID=1))
+           SWAP=swap, REGID=VS_IN, SHIFTCNT=16, LASTCOMPVALID=1))
     pkt0('VFD_CONTROL_0', V('VFD_CONTROL_0', TOTALATTRTOVS=4, PACKETSIZE=2, STRMDECINSTRCNT=1, STRMFETCHINSTRCNT=1),
          V('VFD_CONTROL_1', MAXSTORAGE=1, REGID4VTX=U, REGID4INST=U))
     pkt0('VFD_VS_THREADING_THRESHOLD', V('VFD_VS_THREADING_THRESHOLD', REGID_THRESHOLD=15, REGID_VTXCNT=U))
@@ -253,17 +253,20 @@ def addr_shr(reg):
 # the variants of part 4d: the same square; two rasterizer counters each name its reasons for dropping a triangle
 I_ = ('GRAS_TSEPERF_INPUT_PRIM', 'raster in'); O_ = ('GRAS_TSEPERF_OUTPUT_VISIBLE_PRIM', 'raster visible')
 RJ = ('GRAS_TSEPERF_TRIVAL_REJ_PRIM', 'outside view'); ZA = ('GRAS_TSEPERF_ZERO_AREA_PRIM', 'zero area')
+# component order of the float4 corners: fd3_format.c VT(R32G32B32A32_FLOAT, ..., WZYX), used by fd3_emit_vertex_bufs
+# through fd3_pipe2swap.  1.0.22-1.0.26 had XYZW (from the dummy-vbo path): the VS got (w, z, y, x).
+SWAP_OK = 'WZYX'
 VARIANTS = [
-    ('as 1.0.25 (VS only ends)', False, 'VS', [RJ, ZA]),
-    ('VS writes a fixed position', False, 'VSC', [RJ, ZA]),
-    ('VS: x y from input, z w fixed', False, 'VSH', [RJ, ZA]),
-    ('input in r1, VS only ends', False, 'VSR', [RJ, ZA]),
-    ('x y from input, clipping off', True, 'VSH', [I_, O_]),
-    ('VS copies r0 to r1 (1.0.25 v4)', False, 'VS2', [RJ, ZA]),
+    ('VS only ends', False, 'VS', [RJ, ZA], SWAP_OK),
+    ('VS writes a fixed position (no area: draws nothing)', False, 'VSC', [RJ, ZA], SWAP_OK),
+    ('VS: x y from input, z w fixed', False, 'VSH', [RJ, ZA], SWAP_OK),
+    ('input in r1, VS only ends', False, 'VSR', [RJ, ZA], SWAP_OK),
+    ('VS only ends, clipping off', True, 'VS', [I_, O_], SWAP_OK),
+    ('old component order XYZW (as 1.0.26)', False, 'VS', [RJ, ZA], 'XYZW'),
 ]
 built = []
-for name, clip_off, vsn, tse in VARIANTS:
-    o_, n_, p_, a_, c_ = build(clip_off, vsn, tse)
+for name, clip_off, vsn, tse, swap in VARIANTS:
+    o_, n_, p_, a_, c_ = build(clip_off, vsn, tse, swap)
     pl = []
     for k, idx in p_.items():
         shr = addr_shr(a_[k])
