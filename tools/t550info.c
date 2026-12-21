@@ -104,6 +104,8 @@
 #define IDC_USBFS       116
 #define IDC_GPUOC       118     /* placeholder: GPU overclock comes later */
 #define IDC_SDTEST      125
+#define IDC_CPURESET    126
+#define IDC_GPURESET    127     /* placeholder like the GPU settings */
 #define IDC_GPUMODE     119     /* placeholder: GPU speed mode comes with the GPU driver */
 #define IDC_COPY        120
 #define IDC_SAVE        121
@@ -225,7 +227,7 @@ enum { C_CPU, C_BATT, C_USB, C_ROT, C_TOUCH, C_SYS, C_DRV, NCARD };
 static RECT g_CardRc[NCARD];
 
 static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BackKey,
-            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest;
+            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset;
 static char g_SdResult[256];         /* last SD card measurement, for the report */
 #define NLBL 11
 static HWND g_Lbl[NLBL];
@@ -2113,6 +2115,7 @@ static void CreateSettings(HWND P)
     g_OcUv = Track(P, IDC_OCUV, 0, OC_UV_STEPS, 2, TRUE);
     g_OcUvVal = Ctl(P, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, -1);
     g_OcWarn = Ctl(P, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1);
+    g_CpuReset = Ctl(P, L"BUTTON", L"Reset processor settings to defaults", BS_PUSHBUTTON | WS_TABSTOP, IDC_CPURESET);
     g_Bright = Track(P, IDC_BRIGHT, 8, 255, 16, FALSE);
     g_ScreenOff = Ctl(P, L"BUTTON", L"Screen off", BS_PUSHBUTTON | WS_TABSTOP, IDC_SCREENOFF);
     g_Cover = Ctl(P, L"BUTTON", L"Closing the cover turns the screen off", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_COVER);
@@ -2138,6 +2141,8 @@ static void CreateSettings(HWND P)
         g_GpuMode = Combo(P, IDC_GPUMODE, gpuMode, ARRAYSIZE(gpuMode));   /* placeholder: shown, greyed out */
         SendMessageW(g_GpuMode, CB_SETCURSEL, 0, 0);
         EnableWindow(g_GpuMode, FALSE);
+        g_GpuReset = Ctl(P, L"BUTTON", L"Reset graphics settings to defaults", BS_PUSHBUTTON | WS_TABSTOP, IDC_GPURESET);
+        EnableWindow(g_GpuReset, FALSE);
 
         g_GpuOc = Combo(P, IDC_GPUOC, gpuOc, ARRAYSIZE(gpuOc));     /* placeholder: shown, greyed out */
         SendMessageW(g_GpuOc, CB_SETCURSEL, 0, 0);
@@ -2198,7 +2203,7 @@ static void LayoutSettings(void)
     ctlX = cx + pad + lblW;
     ctlW = cardW - 2 * pad - lblW;
     y = m - g_Scroll[1];
-    dw = BeginDeferWindowPos(40);
+    dw = BeginDeferWindowPos(48);
 
     /* processor */
     g_Sec[0].left = cx;
@@ -2236,6 +2241,8 @@ static void LayoutSettings(void)
 
         dw = Place(dw, g_OcWarn, cx + pad, y, tw, th);
         y += th + S(4);
+        dw = Place(dw, g_CpuReset, cx + pad, y, min(tw, S(300)), ctlH);
+        y += rowH;
     }
     g_Sec[0].bottom = y + S(4);
     y = g_Sec[0].bottom + S(12);
@@ -2295,6 +2302,8 @@ static void LayoutSettings(void)
     y += rowH;
     dw = Place(dw, g_Lbl[9], cx + pad, y, lblW, ctlH);
     dw = Place(dw, g_GpuOc, ctlX, y, ctlW, S(120));
+    y += rowH;
+    dw = Place(dw, g_GpuReset, cx + pad, y, min(cardW - 2 * pad, S(300)), ctlH);
     y += rowH;
     g_Sec[5].bottom = y + S(4);
     y = g_Sec[5].bottom + S(12);
@@ -2641,6 +2650,29 @@ static BOOL SetCpu(ULONG Key, LONG Value)
     return ok;
 }
 
+/* speed mode automatic, no limit, fixed speed 800 MHz, overclock off, its sliders as after the installation */
+static void ResetCpu(void)
+{
+    static const T550_SET_VALUE d[] = {{T550_KEY_PLAT_OC_KHZ, 0}, {T550_KEY_PLAT_OC_UV, OC_UV_DEFAULT},
+                                       {T550_KEY_PLAT_MODE, T550_PLAT_MODE_AUTO}, {T550_KEY_PLAT_MAXKHZ, 0},
+                                       {T550_KEY_PLAT_FIXED_KHZ, 800000}};
+    DWORD first = (DWORD)g_OcSpeeds[0];
+    int   i;
+
+    for (i = 0; i < (int)ARRAYSIZE(d); i++) {
+        if (!SetValue(&GUID_T550_PLAT, d[i].Key, d[i].Value)) {
+            break;      /* the message was shown; the page shows what is set now */
+        }
+    }
+    if (i == (int)ARRAYSIZE(d)) {   /* the overclock speed slider while overclock is off */
+        (void)RegSetKeyValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\t550plat\\Parameters",
+                              L"OcLastKhz", REG_DWORD, &first, sizeof(first));
+    }
+    LoadSettings();
+    Sleep(100);
+    RefreshAll(FALSE);
+}
+
 static void OnCommand(int Id, int Code)
 {
     LRESULT i;
@@ -2746,6 +2778,9 @@ static void OnCommand(int Id, int Code)
             MessageBoxW(g_Wnd, L"The test has finished. Please save a report (Report > Save); the result is in the "
                         L"lines that start with \"GPU\".", L"T550 Drivers - GPU test", MB_ICONINFORMATION);
         }
+        break;
+    case IDC_CPURESET:
+        ResetCpu();
         break;
     case IDC_SDTEST:
         MeasureSd();
@@ -3142,6 +3177,9 @@ static int ClockDecide(BOOL IsSet, LONGLONG Chip, LONGLONG Now, LONGLONG SavedDi
 {
     LONGLONG d;
 
+    if (Chip >= 1577836800) {   /* 2020 or later: firmware v0.60+ keeps the date itself in the chip */
+        return CLOCK_NOTHING;
+    }
     if (!IsSet && SavedDiff > 0 && Chip >= SavedChip) {
         d = Chip + SavedDiff - Now;
         return (d > 2 || d < -2) ? CLOCK_SET : CLOCK_NOTHING;

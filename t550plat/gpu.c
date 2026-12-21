@@ -45,6 +45,8 @@
  * 1.0.26: fixed position reaches the rasterizer, x y from the input do not differ: the corners arrived as (w, z, y, x)
  * because the vertex decode had component order XYZW; freedreno uses WZYX for float4 (fd3_format.c).  1.0.27 fixes
  * it; variant 5 keeps the old order as the proof.
+ * 1.0.27: the red square; 1.0.29: also at 200, 266 and 400 MHz.  1.0.31, test 5: coordinates handed to the pixel
+ * shader and a 16 x 16 picture read from memory, each compared pixel by pixel.
  *
  * Clock registers: stock kernel clock-gcc-8916.c; power domain: stock device
  * tree (0x0185901C) and gdsc.c; GPU registers: a3xx.xml (index x 4).
@@ -52,6 +54,7 @@
 #include "plat.h"
 #include "gpu_draw.h"
 C_ASSERT(DRAW_VARIANTS <= 8 && DRAW_CTRS <= 20);
+#define DRAW_ALL            ((1u << DRAW_VARIANTS) - 1)
 
 #define GCC_OXILI_PHYS      0x01859000ULL
 #define   GFX3D_CMD         0x000       /* bit 0 update, bit 1 root on, bit 31 root off (status) */
@@ -272,25 +275,47 @@ static BOOLEAN GpuLoad(PPLAT P, PT550_MMIO Gpu, const ULONG *Pm4, const ULONG *P
 /* read back after the drawing: mode, picture format and address, frame size, scissor, vertex fetch, VS / FS start */
 static const USHORT s_DrawRegs[] = {0x20C0, 0x20C5, 0x20C6, 0x0CE0, 0x207A, 0x2247, 0x22D5, 0x22E3};
 
-/* checks the picture after variant V: changed words, their bounding box, one colour? */
-static VOID GpuDrawLook(GPU_TEST *G, volatile ULONG *Mem, ULONG V)
+/* largest difference of one colour channel between two pixels */
+static ULONG PixelDiff(ULONG A, ULONG B)
+{
+    ULONG i, a, b, d, m = 0;
+
+    for (i = 0; i < 32; i += 8) {
+        a = (A >> i) & 0xFF;
+        b = (B >> i) & 0xFF;
+        d = a > b ? a - b : b - a;
+        m = d > m ? d : m;
+    }
+    return m;
+}
+
+/* compares the picture with what variant Var must draw at x, y 8..23 (gpu_draw.h), result in slot V */
+static VOID GpuDrawLook(GPU_TEST *G, volatile ULONG *Mem, ULONG Var, ULONG V)
 {
     volatile ULONG *pic = Mem + DRAW_TARGET / 4;
-    ULONG           x, y, v;
+    ULONG           x, y, v, want, d;
 
     G->DrawMinX[V] = G->DrawMinY[V] = 0xFFFFFFFF;
     G->DrawMaxX[V] = G->DrawMaxY[V] = 0;
-    G->DrawPixels[V] = G->DrawOther[V] = G->DrawFirst[V] = 0;
+    G->DrawPixels[V] = G->DrawOther[V] = G->DrawFirst[V] = G->DrawDiff[V] = 0;
     for (y = 0; y < DRAW_H; y++) {
         for (x = 0; x < DRAW_W; x++) {
             v = pic[y * (DRAW_PITCH / 4) + x];
+            if (x >= 8 && x < 24 && y >= 8 && y < 24) {
+                want = s_DrawVar[Var].Want[(y - 8) * 16 + x - 8];
+                d = PixelDiff(v, want);
+                G->DrawDiff[V] = d > G->DrawDiff[V] ? d : G->DrawDiff[V];
+                if (d > s_DrawVar[Var].Tol && G->DrawOther[V]++ == 0) {
+                    G->DrawBadAt[V] = (y << 16) | x;        /* the first wrong pixel: where, what, expected */
+                    G->DrawBadGot[V] = v;
+                    G->DrawBadWant[V] = want;
+                }
+            }
             if (v == VAL_GUARD) {
                 continue;
             }
             if (G->DrawPixels[V]++ == 0) {
                 G->DrawFirst[V] = v;
-            } else if (v != G->DrawFirst[V]) {
-                G->DrawOther[V]++;
             }
             G->DrawMinX[V] = x < G->DrawMinX[V] ? x : G->DrawMinX[V];
             G->DrawMinY[V] = y < G->DrawMinY[V] ? y : G->DrawMinY[V];
@@ -298,10 +323,10 @@ static VOID GpuDrawLook(GPU_TEST *G, volatile ULONG *Mem, ULONG V)
             G->DrawMaxY[V] = y > G->DrawMaxY[V] ? y : G->DrawMaxY[V];
         }
     }
-    if (G->DrawPixels[V] == 16 * 16 && G->DrawOther[V] == 0 && G->DrawMaxX[V] - G->DrawMinX[V] == 15 &&
-        G->DrawMaxY[V] - G->DrawMinY[V] == 15) {
+    if (G->DrawPixels[V] == 16 * 16 && G->DrawMinX[V] == 8 && G->DrawMaxX[V] == 23 && G->DrawMinY[V] == 8 &&
+        G->DrawMaxY[V] == 23) {
         G->DrawSquare |= 1u << V;
-        if (G->DrawFirst[V] == VAL_RED) {
+        if (G->DrawOther[V] == 0) {
             G->DrawGood |= 1u << V;
         }
     }
@@ -386,7 +411,7 @@ static BOOLEAN GpuDrawRun(GPU_TEST *G, PT550_MMIO Gpu, volatile ULONG *Mem, ULON
     G->DrawFence = fence[0x20];
     G->DrawGood &= ~(1u << Slot);
     G->DrawSquare &= ~(1u << Slot);
-    GpuDrawLook(G, Mem, Slot);
+    GpuDrawLook(G, Mem, Var, Slot);
     *N = n;
     return ok && G->DrawFence == VAL_FENCE2;
 }
@@ -435,8 +460,8 @@ static ULONG GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULO
     if (G->DrawOk && G->DrawStray != 0) {
         G->DrawOk = FALSE;
         GpuFail(P, "the GPU wrote outside the picture", G->DrawStrayAt);
-    } else if (G->DrawOk && G->DrawGood == 0) {
-        GpuFail(P, G->DrawSquare ? "the square has the wrong colour" : "no variant drew the 16 x 16 square",
+    } else if (G->DrawOk && !(G->DrawGood & 1)) {
+        GpuFail(P, (G->DrawSquare & 1) ? "the square has the wrong colour" : "the 16 x 16 square was not drawn",
                 G->DrawSquare);
     }
     return n;
@@ -455,6 +480,7 @@ static const struct { ULONG Khz; ULONG Div; ULONG Corner; } s_Speed[GPU_SPEEDS] 
 #define SRC_GPLL0_AUX       3           /* gpll0_aux_source_val */
 #define SPEED_SLOT          7           /* Draw* slot used for the drawings at each speed */
 C_ASSERT(DRAW_VARIANTS <= SPEED_SLOT);
+#define DRAW_PICTURE        2           /* variant "picture" */
 
 /* GPU core clock in kHz, from RBBM_PERFCTR_RBBM_0 (countable 0, always on) against Windows' clock over ~1 ms */
 static ULONG GpuMeasureKhz(PT550_MMIO Gpu)
@@ -490,8 +516,9 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
     T550_MMIO  pll = {0};
     ULONG      n = N, i, cfg0, vote = 0, cx = 0, stray;
     BOOLEAN    voted = FALSE, cxUp = FALSE;
+    ULONG      var = (G->DrawGood & (1u << DRAW_PICTURE)) ? DRAW_PICTURE : 0;  /* the picture if it works, else the square */
 
-    if (N + GPU_SPEEDS * (s_DrawVar[0].Len + 4) > RING_DWORDS) {
+    if (N + GPU_SPEEDS * (s_DrawVar[var].Len + 4) > RING_DWORDS) {
         G->SpeedStop = "no room in the command ring";
         return;
     }
@@ -555,7 +582,8 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
             G->SpeedStop = "the measured speed is not the set one";
             break;
         }
-        if (!GpuDrawRun(G, Gpu, Mem, Pa, &n, 0, SPEED_SLOT)) {
+        G->SpeedVar = var;
+        if (!GpuDrawRun(G, Gpu, Mem, Pa, &n, var, SPEED_SLOT)) {
             GpuDebug(G, Gpu, n);
             G->SpeedStop = "the GPU did not finish the drawing at this speed";
             break;
@@ -563,7 +591,7 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
         G->SpeedUs[i] = G->DrawUs[SPEED_SLOT];
         G->SpeedPix[i] = G->DrawPixels[SPEED_SLOT];
         if (!(G->DrawGood & (1u << SPEED_SLOT))) {
-            G->SpeedStop = "the square was not right at this speed";
+            G->SpeedStop = "the drawing was not right at this speed";
             break;
         }
         G->SpeedGood |= 1u << i;
@@ -896,8 +924,8 @@ unmap:
     if (G->RunOk) {
         T550Log(&P->Log, "GPU test 2 passed: the GPU ran its commands in %u us", G->RunUs);
     }
-    if (G->DrawOk && G->DrawGood != 0) {
-        T550Log(&P->Log, "GPU test 3 passed: red square drawn in variant(s) %02x", G->DrawGood);
+    if (G->DrawTried) {
+        T550Log(&P->Log, "GPU test 3 / 5: right drawings %02x of %02x", G->DrawGood & DRAW_ALL, DRAW_ALL);
     }
     if (G->SpeedTried) {
         T550Log(&P->Log, "GPU test 4: speeds ok %x of %u%s%s", G->SpeedGood, GPU_SPEEDS, G->SpeedStop ? ", stopped: " : "",
@@ -955,8 +983,8 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
     if (G->DrawTried) {
         ULONG v, i;
 
-        if (G->DrawOk && G->DrawGood != 0) {
-            T550Text(T, "GPU test 3     : PASSED, the GPU draws (red square in variant(s) %02x)\r\n", G->DrawGood);
+        if (G->DrawOk && (G->DrawGood & 1)) {
+            T550Text(T, "GPU test 3     : PASSED, the GPU draws the red square\r\n");
         } else {
             T550Text(T, "GPU test 3     : failed: %s\r\n", G->Error != NULL ? G->Error : "not finished");
         }
@@ -964,15 +992,23 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
                  "memory at %08x\r\n", G->DrawVariants, DRAW_VARIANTS, G->DrawFence, G->DrawStray, G->DrawStrayAt,
                  G->DrawStrayVal, G->DrawPa);
         for (v = 0; v < G->DrawVariants; v++) {
-            T550Text(T, "GPU variant %u  : %s: %u us, %u pixels, colour %08x, %u other, x %d..%d y %d..%d\r\n", v,
-                     s_DrawVar[v].Name, G->DrawUs[v], G->DrawPixels[v], G->DrawFirst[v], G->DrawOther[v],
-                     (LONG)G->DrawMinX[v], (LONG)G->DrawMaxX[v], (LONG)G->DrawMinY[v], (LONG)G->DrawMaxY[v]);
+            T550Text(T, "GPU variant %u  : %s: %s, %u us, %u pixels, %u wrong, largest difference %u, first %08x, "
+                     "x %d..%d y %d..%d\r\n", v, s_DrawVar[v].Name, (G->DrawGood >> v) & 1 ? "RIGHT" : "NOT right",
+                     G->DrawUs[v], G->DrawPixels[v], G->DrawOther[v], G->DrawDiff[v], G->DrawFirst[v], (LONG)G->DrawMinX[v], (LONG)G->DrawMaxX[v], (LONG)G->DrawMinY[v], (LONG)G->DrawMaxY[v]);
+            if (G->DrawOther[v] != 0) {
+                T550Text(T, "GPU wrong %u    : first at x %u y %u: %08x, expected %08x\r\n", v, G->DrawBadAt[v] & 0xFFFF,
+                         G->DrawBadAt[v] >> 16, G->DrawBadGot[v], G->DrawBadWant[v]);
+            }
             T550Text(T, "GPU counters %u :", v);
             for (i = 0; i < DRAW_CTRS; i++) {
                 T550Text(T, "%s %s %u", i ? "," : "", s_DrawVar[v].Ctr[i].Name, G->DrawCtr[v][i]);
             }
             T550Text(T, "\r\n");
         }
+        T550Text(T, "GPU test 5     : %s (right: %02x of %02x)\r\n",
+                 !G->DrawOk ? "not finished" : (G->DrawGood & DRAW_ALL) == DRAW_ALL ?
+                 "PASSED, the GPU draws pictures from memory" : "failed: not every picture is right",
+                 G->DrawGood & DRAW_ALL, DRAW_ALL);
         T550Text(T, "GPU draw state : mode %08x format %08x picture %08x size %08x scissor %08x vertices %08x vs %08x "
                  "fs %08x\r\n", G->DrawRegs[0], G->DrawRegs[1], G->DrawRegs[2], G->DrawRegs[3], G->DrawRegs[4],
                  G->DrawRegs[5], G->DrawRegs[6], G->DrawRegs[7]);
@@ -989,9 +1025,9 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
         T550Text(T, "GPU speed      : start %u kHz measured, PLL status %08x, PLL vote %08x; back at %u kHz, "
                  "CX after %u uV\r\n", G->SpeedBaseKhz, G->SpeedPll, G->SpeedPllVote, G->SpeedEndKhz, G->SpeedCxEndUv);
         for (i = 0; i < G->SpeedN; i++) {
-            T550Text(T, "GPU at %3u MHz : setting %08x, measured %u kHz, CX %u uV, square %s (%u pixels), %u us\r\n",
+            T550Text(T, "GPU at %3u MHz : setting %08x, measured %u kHz, CX %u uV, %s %s (%u pixels), %u us\r\n",
                      s_Speed[i].Khz / 1000, G->SpeedCfg[i], G->SpeedKhz[i], G->SpeedCxUv[i],
-                     (G->SpeedGood >> i) & 1 ? "right" : "NOT right", G->SpeedPix[i], G->SpeedUs[i]);
+                     s_DrawVar[G->SpeedVar].Name, (G->SpeedGood >> i) & 1 ? "right" : "NOT right", G->SpeedPix[i], G->SpeedUs[i]);
         }
     }
     if (G->Error != NULL) {

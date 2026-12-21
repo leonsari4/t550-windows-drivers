@@ -34,10 +34,30 @@ def draw(prim, vis, count):
 V = r.val
 f = lambda x: struct.unpack('<I', struct.pack('<f', x))[0]
 PVT = lambda s: 'SP_%s_PVT_MEM_PARAM_REG' % s if 'SP_%s_PVT_MEM_PARAM_REG' % s in r.regs else 'SP_%s_PVT_MEM_PARAM' % s
-def build(clip_off, VSN, tse, swap):
+# texture words live in their own xml domains, not in the register list
+import xml.etree.ElementTree as _ET0
+_A3 = _ET0.parse(R + '/a3xx.xml').getroot()
+def tex(dom, word, **kw):
+    d = [x for x in _A3.iter(rnn.NS + 'domain') if x.get('name') == dom][0]
+    reg = [x for x in d.iter(rnn.NS + 'reg32') if x.get('name') == str(word)][0]
+    flds = {b.get('name'): b for b in reg.iter(rnn.NS + 'bitfield')}
+    loc = {e.get('name'): {v.get('name'): int(v.get('value'), 0) for v in e.iter(rnn.NS + 'value')} for e in _A3.iter(rnn.NS + 'enum')}
+    w = 0
+    for k, v in kw.items():
+        b = flds[k]
+        lo, hi = (int(b.get('pos')),) * 2 if b.get('pos') else (int(b.get('low')), int(b.get('high')))
+        if isinstance(v, str):
+            v = loc[b.get('type')][v] if b.get('type') in loc else r.enums[b.get('type')][v]
+        assert 0 <= v < 1 << (hi - lo + 1), (dom, word, k, v)
+        w |= v << lo
+    return w
+TW, TH, TPITCH = 16, 16, 128
+def build(VSN, FSN, tse):
     global out, notes, patch, ADDR, CTR_REGS
     out, notes, patch, ADDR = [], [], {}, {}
-    VS_LEN, VS_REGS, VS_POS, VS_IN = VSDEF[VSN][1:]     # instrlen, full registers used, position out, input in
+    VS_LEN, VS_REGS, VS_POS, VS_IN, VS_VAR = VSDEF[VSN][1:]   # instrlen, full registers used, position out, input in, varying
+    FS_LEN, NVAR, SAMP = FSDEF[FSN][1:]                 # instrlen (units of 4), varying components read, sampler filter or None
+    IJ = 0 if NVAR else U                               # r0.xy = i, j (SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL)
     # ---- fd3_emit_restore
     wfi()
     pkt3('CP_INVALIDATE_STATE', 0x7FFF)
@@ -95,20 +115,19 @@ def build(clip_off, VSN, tse, swap):
     pkt0('GRAS_SU_MODE_CONTROL', V('GRAS_SU_MODE_CONTROL', LINEHALFWIDTH=0.5, FRONT_CW=1))
     # GRAS_SU_POINT_MINMAX / SIZE: left as fd3_emit_restore set them (points are not drawn)
     pkt0('GRAS_SU_POLY_OFFSET_SCALE', 0, 0)
-    pkt0('GRAS_CL_CLIP_CNTL', V('GRAS_CL_CLIP_CNTL', CLIP_DISABLE=1) if clip_off else 0)
-    pkt0('PC_PRIM_VTX_CNTL', V('PC_PRIM_VTX_CNTL', STRIDE_IN_VPC=0, POLYMODE_FRONT_PTYPE='PC_DRAW_TRIANGLES',
+    pkt0('GRAS_CL_CLIP_CNTL', V('GRAS_CL_CLIP_CNTL', IJ_PERSP_CENTER=1) if NVAR else 0)
+    pkt0('PC_PRIM_VTX_CNTL', V('PC_PRIM_VTX_CNTL', STRIDE_IN_VPC=max(2, (NVAR + 3) // 4) if NVAR else 0, POLYMODE_FRONT_PTYPE='PC_DRAW_TRIANGLES',
                                 POLYMODE_BACK_PTYPE='PC_DRAW_TRIANGLES', PROVOKING_VTX_LAST=1))
     pkt0('GRAS_SC_WINDOW_SCISSOR_TL', V('GRAS_SC_WINDOW_SCISSOR_TL', X=0, Y=0), V('GRAS_SC_WINDOW_SCISSOR_BR', X=W - 1, Y=H - 1))
     wfi()
     pkt0('GRAS_CL_VPORT_XOFFSET', f(W / 2 - 0.5), f(W / 2), f(H / 2 - 0.5), f(H / 2), f(0.0), f(1.0))
     pkt0('RB_Z_CLAMP_MIN', 0, 0xFFFFFF)
     # ---- fd3_program_emit: VS = "end" (position arrives in r0 and leaves from r0), FS = four movs of constants into r0
-    FS_LEN = 2                                                                  # instrlen, units of 4 instructions
     pkt0('HLSQ_CONTROL_0_REG',
          V('HLSQ_CONTROL_0_REG', FSTHREADSIZE='FOUR_QUADS', FSSUPERTHREADENABLE=1, CONSTMODE=0, SPSHADERRESTART=1, SPCONSTFULLUPDATE=1),
          V('HLSQ_CONTROL_1_REG', VSTHREADSIZE='TWO_QUADS', VSSUPERTHREADENABLE=1, FRAGCOORDXYREGID=U, FRAGCOORDZWREGID=U),
          V('HLSQ_CONTROL_2_REG', PRIMALLOCTHRESHOLD=31, FACENESSREGID=U),
-         V('HLSQ_CONTROL_3_REG', IJPERSPCENTERREGID=U, IJNONPERSPCENTERREGID=U, IJPERSPCENTROIDREGID=U, IJNONPERSPCENTROIDREGID=U),
+         V('HLSQ_CONTROL_3_REG', IJPERSPCENTERREGID=IJ, IJNONPERSPCENTERREGID=U, IJPERSPCENTROIDREGID=U, IJNONPERSPCENTROIDREGID=U),
          V('HLSQ_VS_CONTROL_REG', CONSTLENGTH=0, CONSTSTARTOFFSET=0, INSTRLENGTH=VS_LEN),
          V('HLSQ_FS_CONTROL_REG', CONSTLENGTH=0, CONSTSTARTOFFSET=128, INSTRLENGTH=FS_LEN))
     pkt0('SP_SP_CTRL_REG', V('SP_SP_CTRL_REG', CONSTMODE=0, SLEEPMODE=1, L0MODE=0))
@@ -117,19 +136,22 @@ def build(clip_off, VSN, tse, swap):
          V('SP_VS_CTRL_REG0', THREADMODE='MULTI', INSTRBUFFERMODE='BUFFER', HALFREGFOOTPRINT=0, FULLREGFOOTPRINT=VS_REGS,
            THREADSIZE='TWO_QUADS', SUPERTHREADMODE=1, LENGTH=VS_LEN),
          V('SP_VS_CTRL_REG1', CONSTLENGTH=0, INITIALOUTSTANDING=4, CONSTMAXID=0),
-         V('SP_VS_PARAM_REG', POSREGID=VS_POS, PSIZEREGID=U, TOTALVSOUTVAR=0))
+         V('SP_VS_PARAM_REG', POSREGID=VS_POS, PSIZEREGID=U, TOTALVSOUTVAR=1 if NVAR else 0))      # fp->varying_in
+    if NVAR:                                            # ir3_link_shaders: one varying, compmask as ij reads it, inloc 0
+        pkt0('SP_VS_OUT0_REG', V('SP_VS_OUT0_REG', A_REGID=VS_VAR, A_COMPMASK=(1 << NVAR) - 1, B_REGID=0, B_COMPMASK=0))
+        pkt0('SP_VS_VPC_DST0_REG', V('SP_VS_VPC_DST0_REG', OUTLOC0=8, OUTLOC1=8, OUTLOC2=8, OUTLOC3=8))
     pkt0('SP_VS_OBJ_OFFSET_REG', V('SP_VS_OBJ_OFFSET_REG', CONSTOBJECTOFFSET=0, SHADEROBJOFFSET=0), VSN)
     pkt0(PVT('VS'), 0, 0, 0)
     pkt0('SP_FS_LENGTH_REG', V('SP_FS_LENGTH_REG', SHADERLENGTH=FS_LEN))
     pkt0('SP_FS_CTRL_REG0',
          V('SP_FS_CTRL_REG0', THREADMODE='MULTI', INSTRBUFFERMODE='BUFFER', HALFREGFOOTPRINT=0, FULLREGFOOTPRINT=1,
-           INOUTREGOVERLAP=1, THREADSIZE='FOUR_QUADS', SUPERTHREADMODE=1, LENGTH=FS_LEN),
-         V('SP_FS_CTRL_REG1', CONSTLENGTH=0, INITIALOUTSTANDING=0, CONSTMAXID=0, HALFPRECVAROFFSET=63))
-    pkt0('SP_FS_OBJ_OFFSET_REG', V('SP_FS_OBJ_OFFSET_REG', CONSTOBJECTOFFSET=128, SHADEROBJOFFSET=128 - FS_LEN), 'FS')
+           INOUTREGOVERLAP=1, THREADSIZE='FOUR_QUADS', SUPERTHREADMODE=1, PIXLODENABLE=1 if SAMP else 0, LENGTH=FS_LEN),
+         V('SP_FS_CTRL_REG1', CONSTLENGTH=0, INITIALOUTSTANDING=2 if NVAR else 0, CONSTMAXID=0, HALFPRECVAROFFSET=63))
+    pkt0('SP_FS_OBJ_OFFSET_REG', V('SP_FS_OBJ_OFFSET_REG', CONSTOBJECTOFFSET=128, SHADEROBJOFFSET=128 - FS_LEN), FSN)
     pkt0(PVT('FS'), 0, 0, 0)
     pkt0('SP_FS_OUTPUT_REG', V('SP_FS_OUTPUT_REG', DEPTH_REGID=U, MRT=0))
     pkt0('SP_FS_MRT0_REG', V('SP_FS_MRT0_REG', REGID=0), V('SP_FS_MRT0_REG', REGID=U), V('SP_FS_MRT0_REG', REGID=U), V('SP_FS_MRT0_REG', REGID=U))
-    pkt0('VPC_ATTR', V('VPC_ATTR', TOTALATTR=0, THRDASSIGN=1, LMSIZE=1), V('VPC_PACK', NUMFPNONPOSVAR=0, NUMNONPOSVSVAR=0))
+    pkt0('VPC_ATTR', V('VPC_ATTR', TOTALATTR=NVAR, THRDASSIGN=1, LMSIZE=1), V('VPC_PACK', NUMFPNONPOSVAR=NVAR, NUMNONPOSVSVAR=NVAR))
     pkt0('VPC_VARYING_INTERP0_MODE', 0, 0, 0, 0)
     pkt0('VPC_VARYING_PS_REPL0_MODE', 0, 0, 0, 0)
     pkt0('SP_FS_FLAT_SHAD_MODE_REG_0', 0, 0)
@@ -138,7 +160,7 @@ def build(clip_off, VSN, tse, swap):
              name + '_LOAD')
     load('SB_VERT_SHADER', VS_LEN, VSN)
     pkt0('VFD_PERFCOUNTER0_SELECT', 0)
-    load('SB_FRAG_SHADER', FS_LEN, 'FS')
+    load('SB_FRAG_SHADER', FS_LEN, FSN)
     pkt0('VFD_PERFCOUNTER0_SELECT', 0)
     ev('HLSQ_FLUSH')
     pkt0('RB_MRT0_CONTROL', V('RB_MRT0_CONTROL', ROP_CODE='ROP_COPY', COMPONENT_ENABLE=0xF))
@@ -148,11 +170,28 @@ def build(clip_off, VSN, tse, swap):
     for i in range(1, 4):
         pkt0('RB_MRT%d_CONTROL' % i, 0)
         pkt0('RB_MRT%d_BLEND_CONTROL' % i, 0)
+    # ---- emit_textures: sampler, texture, base addresses of its mip levels, all inline
+    if SAMP:
+        def direct(sb, ty, off, units, *vals):
+            pkt3('CP_LOAD_STATE', off | (E('adreno_state_src', 'SS_DIRECT') << 16) | (E('adreno_state_block', sb) << 19) | (units << 22),
+                 E('adreno_state_type', ty), *vals)
+        direct('SB_FRAG_TEX', 'ST_SHADER', FRAG_TEX_OFF, 1,
+               tex('A3XX_TEX_SAMP', 0, XY_MAG=SAMP, XY_MIN=SAMP, WRAP_S='A3XX_TEX_CLAMP_TO_EDGE', WRAP_T='A3XX_TEX_CLAMP_TO_EDGE',
+                   WRAP_R='A3XX_TEX_CLAMP_TO_EDGE', CUBEMAPSEAMLESSFILTOFF=1),
+               tex('A3XX_TEX_SAMP', 1, LOD_BIAS=0, MIN_LOD=0, MAX_LOD=8)        # 0.125 x 64: no mip levels (fd3_sampler_state_create)
+              )
+        direct('SB_FRAG_TEX', 'ST_CONSTANTS', FRAG_TEX_OFF, 1,
+               tex('A3XX_TEX_CONST', 0, TILE_MODE='LINEAR', SWIZ_X='A3XX_TEX_X', SWIZ_Y='A3XX_TEX_Y', SWIZ_Z='A3XX_TEX_Z',
+                   SWIZ_W='A3XX_TEX_W', MIPLVLS=0, FMT='TFMT_8_8_8_8_UNORM', TYPE='A3XX_TEX_2D'),
+               tex('A3XX_TEX_CONST', 1, WIDTH=TW, HEIGHT=TH, PITCHALIGN=3),     # 32 pixels x 4 = 128 bytes: log2 - 4
+               tex('A3XX_TEX_CONST', 2, INDX=0, PITCH=TPITCH), 0)
+        direct('SB_FRAG_MIPADDR', 'ST_CONSTANTS', BASETABLE_SZ * FRAG_TEX_OFF, BASETABLE_SZ, 'TEX', *([0] * (BASETABLE_SZ - 1)))
+        ADDR['TEX'] = 'INLINE'                                  # a plain address in the packet (OUT_RELOC, shift 0)
     # ---- fd3_emit_vertex_bufs: one float4 position per vertex, 16 bytes apart
-    pkt0('VFD_FETCH0_INSTR_0', V('VFD_FETCH0_INSTR_0', FETCHSIZE=15, BUFSTRIDE=16, SWITCHNEXT=0, INDEXCODE=0, STEPRATE=1), 'VBO')
+    pkt0('VFD_FETCH0_INSTR_0', V('VFD_FETCH0_INSTR_0', FETCHSIZE=15, BUFSTRIDE=16, SWITCHNEXT=0, INDEXCODE=0, STEPRATE=1), 'VBT' if VS_VAR is not None else 'VBO')
     pkt0('VFD_DECODE_INSTR0' if 'VFD_DECODE_INSTR0' in r.regs else [k for k in r.regs if k.startswith('VFD_DECODE')][0],
          V([k for k in r.regs if k.startswith('VFD_DECODE')][0], CONSTFILL=1, WRITEMASK=0xF, FORMAT='VFMT_32_32_32_32_FLOAT',
-           SWAP=swap, REGID=VS_IN, SHIFTCNT=16, LASTCOMPVALID=1))
+           SWAP='WZYX', REGID=VS_IN, SHIFTCNT=16, LASTCOMPVALID=1))
     pkt0('VFD_CONTROL_0', V('VFD_CONTROL_0', TOTALATTRTOVS=4, PACKETSIZE=2, STRMDECINSTRCNT=1, STRMFETCHINSTRCNT=1),
          V('VFD_CONTROL_1', MAXSTORAGE=1, REGID4VTX=U, REGID4INST=U))
     pkt0('VFD_VS_THREADING_THRESHOLD', V('VFD_VS_THREADING_THRESHOLD', REGID_THRESHOLD=15, REGID_VTXCNT=U))
@@ -207,39 +246,59 @@ def pad(code):                                  # 7 NOPs after the code, as 1.0.
     units = (n + 3) // 4
     assert units * 4 <= n + 7
     return code + NOP * 7, units
-# vertex shaders: name -> (code, highest full register used (r0 = 0, r1 = 1), position regid, input regid); regid = 4n + c
+def bary(dst, loc, ei=0):                       # bary.f (ei)?r(dst), loc, r0.x   (disasm.c: 47308802_00002000 has (nop1) = bit 43)
+    return [0x2000 | loc, 0x47300000 | (0x8000 if ei else 0) | dst]
+SAM = [0x00000001, 0xa0c01f00]                  # sam (f32)(xyzw)r0.x, REG, s#0, t#0 with REG = r0.x  (disasm.c: a0c01f04_0cc00005)
+SAM_ZW = [0x00000001 | (2 << 1), 0xa0c01f00]    # the same from r0.zw
+SYEND = [0, 0x13000000]                         # (sy)end: wait for the texture result
+# vertex shaders: name -> (code, highest full register used, position regid, input regid, varying regid); regid = 4n + c
 _vs = {
-    'VS':  (END, 0, 0, 0),                                                      # position = input, in r0
-    'VS2': (mov_reg(4, 0) + mov_reg(5, 1) + mov_reg(6, 2) + mov_reg(7, 3) + END, 1, 4, 0),          # r1 = r0
-    'VSC': (mov_imm(0, 0.25) + mov_imm(1, 0.25) + mov_imm(2, 0.0) + mov_imm(3, 1.0) + END, 0, 0, 0),  # fixed
-    'VSH': (mov_reg(4, 0) + mov_reg(5, 1) + mov_imm(6, 0.0) + mov_imm(7, 1.0) + END, 1, 4, 0),       # x y in, z w fixed
-    'VSR': (END, 1, 4, 4),                                                      # input delivered to r1, read from r1
+    'VS':  (END, 0, 0, 0, None),                                                # position = input, in r0
+    'VST': (mov_reg(4, 0) + mov_reg(5, 1) + mov_imm(6, 0.0) + mov_imm(7, 1.0) + END, 1, 4, 0, 2),   # x y in; u v = r0.zw
 }
-VSDEF = {}                                      # name -> (words, instrlen, FULLREGFOOTPRINT, POSREGID, decode REGID)
-for k, (code, top, pos, inp) in _vs.items():
+VSDEF = {}                                      # name -> (words, instrlen, FULLREGFOOTPRINT, POSREGID, decode REGID, varying)
+for k, (code, top, pos, inp, var) in _vs.items():
     words, units = pad(code)
     assert pos // 4 <= top and inp // 4 <= top
-    VSDEF[k] = (words, units, top + 1, pos, inp)
-fs, FS_UNITS = pad(mov_imm(0, 1.0) + mov_imm(1, 0.0) + mov_imm(2, 0.0) + mov_imm(3, 1.0) + END)
-assert FS_UNITS == 2 and VSDEF['VS'][0] == END + NOP * 7 and VSDEF['VS2'][0] == _vs['VS2'][0] + NOP * 7   # as 1.0.25
+    VSDEF[k] = (words, units, top + 1, pos, inp, var)
+# pixel shaders: name -> (words, instrlen, varying components, filter).  ALU to ALU 3, ALU to sam 6 instructions apart (ir3_delay.c)
+RED = mov_imm(0, 1.0) + mov_imm(1, 0.0) + mov_imm(2, 0.0) + mov_imm(3, 1.0) + END
+UV = bary(2, 0) + bary(3, 1, ei=1)
+KX, KY = 8, 4                                   # texel read by the fixed-coordinate shader
+_fs = {
+    'FS':  (RED, 0, None),
+    'FSV': (UV + NOP * 3 + mov_reg(0, 2) + mov_reg(1, 3) + mov_imm(2, 0.0) + mov_imm(3, 1.0) + END, 2, None),    # colour = u, v, 0, 1
+    'FST': (UV + NOP * 6 + SAM_ZW + SYEND, 2, 'A3XX_TEX_NEAREST'),
+    'FSK': (mov_imm(2, (KX + 0.5) / TW) + mov_imm(3, (KY + 0.5) / TH) + NOP * 6 + SAM_ZW + SYEND, 0, 'A3XX_TEX_NEAREST'),
+    'FSL': (UV + NOP * 6 + SAM_ZW + SYEND, 2, 'A3XX_TEX_LINEAR'),
+}
+FSDEF = {k: pad(c) + (n, s) for k, (c, n, s) in _fs.items()}
+assert FSDEF['FS'][1] == 2 and VSDEF['VS'][0] == END + NOP * 7
 quad = [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
 vbo = sum(([f(x), f(y), f(0.0), f(1.0)] for x, y in quad), [])
+vbt = sum(([f(x), f(y), f(x + 0.5), f(y + 0.5)] for x, y in quad), [])           # x y u v
+texel = lambda x, y: 0xFF000000 | (((x * 16 + y) ^ 0x5A) << 16) | ((y * 11 + 5) << 8) | (x * 13 + 7)
+pic = [texel(x, y) if x < TW else 0xDEADBEEF for y in range(TH) for x in range(TPITCH // 4)]     # beyond the width: must never show
+assert len({texel(x, y) for x in range(TW) for y in range(TH)}) == TW * TH
 st = r.enums['adreno_state_type']['ST_SHADER']
 # where things lie, from the start of the drawing area (bytes); every piece is copied in and checked afterwards
-OFF = {'VS': 0x000, 'VS2': 0x080, 'FS': 0x100, 'VBO': 0x200, 'VSC': 0x300, 'VSH': 0x380, 'VSR': 0x400, 'TARGET': 0x1000}
-PIECES = [(k, VSDEF[k][0]) for k in VSDEF] + [('FS', fs), ('VBO', vbo)]
-_sp = sorted((OFF[k], OFF[k] + len(w) * 4, k) for k, w in PIECES) + [(OFF['TARGET'], OFF['TARGET'], 'TARGET')]
+OFF = {'VS': 0x000, 'VST': 0x080, 'FS': 0x100, 'VBO': 0x200, 'VBT': 0x280, 'FSV': 0x300, 'FST': 0x400, 'FSK': 0x500, 'FSL': 0x600,
+       'TARGET': 0x1000, 'TEX': 0x2000}
+PIECES = [(k, VSDEF[k][0]) for k in VSDEF] + [(k, FSDEF[k][0]) for k in FSDEF] + [('VBO', vbo), ('VBT', vbt), ('TEX', pic)]
+_sp = sorted([(OFF[k], OFF[k] + len(w) * 4, k) for k, w in PIECES] + [(OFF['TARGET'], OFF['TARGET'] + H * PITCH, 'TARGET')])
 assert all(a[1] <= b[0] for a, b in zip(_sp, _sp[1:])), _sp
 # how each address goes into its register: right shift = shr - low of its address field (no field = the plain address).
 # Second, independent source: the shift freedreno's OUT_RELOC uses for the same register (fd3_gmem.c emit_mrt: -1,
 # fd3_program.c OBJ_START / CP_LOAD_STATE: 0, fd3_emit.c VFD_FETCH: 0).  Both must agree, or nothing is generated.
-MESA_SHIFT = {'TARGET': -1, 'FS': 0, 'FS_LOAD': 0, 'VBO': 0}
-for k in VSDEF:
+MESA_SHIFT = {'TARGET': -1, 'VBO': 0, 'VBT': 0, 'TEX': 0}
+for k in list(VSDEF) + list(FSDEF):
     MESA_SHIFT[k] = MESA_SHIFT[k + '_LOAD'] = 0       # SP_VS_OBJ_START / CP_LOAD_STATE: plain address, as VS
 import xml.etree.ElementTree as _ET
 def ET_all(tag):
     return list(_ET.parse(R + '/adreno_pm4.xml').getroot().iter(rnn.NS + tag))
 def addr_shr(reg):
+    if reg == 'INLINE':
+        return 0
     if reg == 'CP_LOAD_STATE_1':
         fld = [b for d in ET_all('domain') if d.get('name') == 'CP_LOAD_STATE' for x in d if x.get('name') == '1'
                for b in x if b.get('name') == 'EXT_SRC_ADDR'][0]
@@ -253,27 +312,27 @@ def addr_shr(reg):
 # the variants of part 4d: the same square; two rasterizer counters each name its reasons for dropping a triangle
 I_ = ('GRAS_TSEPERF_INPUT_PRIM', 'raster in'); O_ = ('GRAS_TSEPERF_OUTPUT_VISIBLE_PRIM', 'raster visible')
 RJ = ('GRAS_TSEPERF_TRIVAL_REJ_PRIM', 'outside view'); ZA = ('GRAS_TSEPERF_ZERO_AREA_PRIM', 'zero area')
-# component order of the float4 corners: fd3_format.c VT(R32G32B32A32_FLOAT, ..., WZYX), used by fd3_emit_vertex_bufs
-# through fd3_pipe2swap.  1.0.22-1.0.26 had XYZW (from the dummy-vbo path): the VS got (w, z, y, x).
-SWAP_OK = 'WZYX'
+# component order of the float4 corners: fd3_format.c VT(R32G32B32A32_FLOAT, ..., WZYX) through fd3_pipe2swap
+unorm = lambda v: int(v * 255 + 0.5)
+SQ = [(x, y) for y in range(16) for x in range(16)]
+# name, vertex shader, pixel shader, expected 16 x 16 picture, allowed difference per colour channel
 VARIANTS = [
-    ('VS only ends', False, 'VS', [RJ, ZA], SWAP_OK),
-    ('VS writes a fixed position (no area: draws nothing)', False, 'VSC', [RJ, ZA], SWAP_OK),
-    ('VS: x y from input, z w fixed', False, 'VSH', [RJ, ZA], SWAP_OK),
-    ('input in r1, VS only ends', False, 'VSR', [RJ, ZA], SWAP_OK),
-    ('VS only ends, clipping off', True, 'VS', [I_, O_], SWAP_OK),
-    ('old component order XYZW (as 1.0.26)', False, 'VS', [RJ, ZA], 'XYZW'),
+    ('red square', 'VS', 'FS', [0xFF0000FF for x, y in SQ], 0),
+    ('coordinates as colour', 'VST', 'FSV', [0xFF000000 | unorm((y + 0.5) / 16) << 8 | unorm((x + 0.5) / 16) for x, y in SQ], 1),
+    ('picture', 'VST', 'FST', [texel(x, y) for x, y in SQ], 0),
+    ('one spot of the picture', 'VS', 'FSK', [texel(KX, KY) for x, y in SQ], 0),
+    ('picture, smooth filter', 'VST', 'FSL', [texel(x, y) for x, y in SQ], 2),
 ]
 built = []
-for name, clip_off, vsn, tse, swap in VARIANTS:
-    o_, n_, p_, a_, c_ = build(clip_off, vsn, tse, swap)
+for name, vsn, fsn, want, tol in VARIANTS:
+    o_, n_, p_, a_, c_ = build(vsn, fsn, [I_, O_])
     pl = []
     for k, idx in p_.items():
         shr = addr_shr(a_[k])
         if shr != -MESA_SHIFT[k]:
             sys.exit('address encoding of %s (%s): xml says >> %d, freedreno says >> %d' % (k, a_[k], shr, -MESA_SHIFT[k]))
         pl.append((idx, OFF[k.replace('_LOAD', '')], shr, st if k.endswith('_LOAD') else 0, k))
-    built.append((name, list(o_), list(n_), pl, list(c_)))
+    built.append((name, list(o_), list(n_), pl, list(c_), want, tol))
 with open(sys.argv[2], 'w') as o:
     o.write('/* generated by gen.py from freedreno\'s a3xx.xml / adreno_pm4.xml; do not edit by hand */\n')
     o.write('#define DRAW_W %d\n#define DRAW_H %d\n#define DRAW_PITCH %d\n' % (W, H, PITCH))
@@ -286,8 +345,9 @@ with open(sys.argv[2], 'w') as o:
         for i, x in enumerate(a):
             o.write('    0x%08X,%s\n' % (x, ('  /* %s */' % cm[i]) if cm else ''))
         o.write('};\n')
-    for v, (name, o_, n_, pl, c_) in enumerate(built):
+    for v, (name, o_, n_, pl, c_, want, tol) in enumerate(built):
         tab('s_DrawCmd%d' % v, o_, n_)
+        tab('s_DrawWant%d' % v, want)
         o.write('static const DRAW_PATCH s_DrawPatch%d[%d] = {\n' % (v, len(pl)))
         for idx, off, shr, orv, k in pl:
             o.write('    {%d, 0x%X, %d, %d},  /* %s */\n' % (idx, off, shr, orv, k))
@@ -297,9 +357,9 @@ with open(sys.argv[2], 'w') as o:
         o.write('};\n')
     o.write('#define DRAW_CTRS %d\n#define DRAW_VARIANTS %d\n' % (len(built[0][4]), len(built)))
     assert all(len(b[4]) == len(built[0][4]) for b in built)
-    o.write('static const struct { const ULONG *Cmd; ULONG Len; const DRAW_PATCH *Patch; ULONG NPatch; const DRAW_CTR *Ctr; const CHAR *Name; } s_DrawVar[%d] = {\n' % len(built))
-    for v, (name, o_, n_, pl, c_) in enumerate(built):
-        o.write('    {s_DrawCmd%d, %d, s_DrawPatch%d, %d, s_DrawCtr%d, "%s"},\n' % (v, len(o_), v, len(pl), v, name))
+    o.write('static const struct { const ULONG *Cmd; ULONG Len; const DRAW_PATCH *Patch; ULONG NPatch; const DRAW_CTR *Ctr; const CHAR *Name; const ULONG *Want; ULONG Tol; } s_DrawVar[%d] = {\n' % len(built))
+    for v, (name, o_, n_, pl, c_, want, tol) in enumerate(built):
+        o.write('    {s_DrawCmd%d, %d, s_DrawPatch%d, %d, s_DrawCtr%d, "%s", s_DrawWant%d, %d},\n' % (v, len(o_), v, len(pl), v, name, v, tol))
     o.write('};\n')
     for k, w in PIECES:
         tab('s_Draw_%s' % k, w)

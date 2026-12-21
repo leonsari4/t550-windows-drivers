@@ -197,6 +197,8 @@ typedef struct _GPU_TEST {
     ULONG       DrawUs[8], DrawPixels[8], DrawFirst[8], DrawOther[8], DrawMinX[8], DrawMinY[8], DrawMaxX[8], DrawMaxY[8];
     ULONG       DrawCtr[8][20];
     ULONG       DrawFence, DrawStray, DrawStrayAt, DrawStrayVal, DrawPa, DrawRegs[8];
+    ULONG       DrawDiff[8], DrawBadAt[8], DrawBadGot[8], DrawBadWant[8];  /* against the expected picture */
+    ULONG       SpeedVar;                                       /* variant drawn at each speed */
     BOOLEAN     DrawIdle;                                       /* the last drawing's wait ended idle */
     /* part 5: speeds (gpu.c s_Speed) */
     BOOLEAN     SpeedTried;
