@@ -52,7 +52,7 @@ def tex(dom, word, **kw):
         w |= v << lo
     return w
 TW, TH, TPITCH = 16, 16, 128
-def build(VSN, FSN, tse):
+def build(VSN, FSN, tse, VB=None):
     global out, notes, patch, ADDR, CTR_REGS
     out, notes, patch, ADDR = [], [], {}, {}
     VS_LEN, VS_REGS, VS_POS, VS_IN, VS_VAR = VSDEF[VSN][1:]   # instrlen, full registers used, position out, input in, varying
@@ -188,7 +188,7 @@ def build(VSN, FSN, tse):
         direct('SB_FRAG_MIPADDR', 'ST_CONSTANTS', BASETABLE_SZ * FRAG_TEX_OFF, BASETABLE_SZ, 'TEX', *([0] * (BASETABLE_SZ - 1)))
         ADDR['TEX'] = 'INLINE'                                  # a plain address in the packet (OUT_RELOC, shift 0)
     # ---- fd3_emit_vertex_bufs: one float4 position per vertex, 16 bytes apart
-    pkt0('VFD_FETCH0_INSTR_0', V('VFD_FETCH0_INSTR_0', FETCHSIZE=15, BUFSTRIDE=16, SWITCHNEXT=0, INDEXCODE=0, STEPRATE=1), 'VBT' if VS_VAR is not None else 'VBO')
+    pkt0('VFD_FETCH0_INSTR_0', V('VFD_FETCH0_INSTR_0', FETCHSIZE=15, BUFSTRIDE=16, SWITCHNEXT=0, INDEXCODE=0, STEPRATE=1), VB or ('VBT' if VS_VAR is not None else 'VBO'))
     pkt0('VFD_DECODE_INSTR0' if 'VFD_DECODE_INSTR0' in r.regs else [k for k in r.regs if k.startswith('VFD_DECODE')][0],
          V([k for k in r.regs if k.startswith('VFD_DECODE')][0], CONSTFILL=1, WRITEMASK=0xF, FORMAT='VFMT_32_32_32_32_FLOAT',
            SWAP='WZYX', REGID=VS_IN, SHIFTCNT=16, LASTCOMPVALID=1))
@@ -270,6 +270,7 @@ _fs = {
     'FSV': (UV + NOP * 3 + mov_reg(0, 2) + mov_reg(1, 3) + mov_imm(2, 0.0) + mov_imm(3, 1.0) + END, 2, None),    # colour = u, v, 0, 1
     'FST': (UV + NOP * 6 + SAM_ZW + SYEND, 2, 'A3XX_TEX_NEAREST'),
     'FSK': (mov_imm(2, (KX + 0.5) / TW) + mov_imm(3, (KY + 0.5) / TH) + NOP * 6 + SAM_ZW + SYEND, 0, 'A3XX_TEX_NEAREST'),
+    'FSB': (mov_imm(0, 0.2) + mov_imm(1, 0.4) + mov_imm(2, 0.6) + mov_imm(3, 1.0) + END, 0, None),      # full-size fill
     'FSL': (UV + NOP * 6 + SAM_ZW + SYEND, 2, 'A3XX_TEX_LINEAR'),
 }
 FSDEF = {k: pad(c) + (n, s) for k, (c, n, s) in _fs.items()}
@@ -277,20 +278,21 @@ assert FSDEF['FS'][1] == 2 and VSDEF['VS'][0] == END + NOP * 7
 quad = [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
 vbo = sum(([f(x), f(y), f(0.0), f(1.0)] for x, y in quad), [])
 vbt = sum(([f(x), f(y), f(x + 0.5), f(y + 0.5)] for x, y in quad), [])           # x y u v
+vbb = sum(([f(2 * x), f(2 * y), f(x + 0.5), f(y + 0.5)] for x, y in quad), [])   # the whole target, u v 0..1
 texel = lambda x, y: 0xFF000000 | (((x * 16 + y) ^ 0x5A) << 16) | ((y * 11 + 5) << 8) | (x * 13 + 7)
 pic = [texel(x, y) if x < TW else 0xDEADBEEF for y in range(TH) for x in range(TPITCH // 4)]     # beyond the width: must never show
 assert len({texel(x, y) for x in range(TW) for y in range(TH)}) == TW * TH
 st = r.enums['adreno_state_type']['ST_SHADER']
 # where things lie, from the start of the drawing area (bytes); every piece is copied in and checked afterwards
-OFF = {'VS': 0x000, 'VST': 0x080, 'FS': 0x100, 'VBO': 0x200, 'VBT': 0x280, 'FSV': 0x300, 'FST': 0x400, 'FSK': 0x500, 'FSL': 0x600,
+OFF = {'VS': 0x000, 'VST': 0x080, 'FS': 0x100, 'VBO': 0x200, 'VBT': 0x280, 'FSV': 0x300, 'FST': 0x400, 'FSK': 0x500, 'FSL': 0x600, 'FSB': 0x700, 'VBB': 0x780,
        'TARGET': 0x1000, 'TEX': 0x2000}
-PIECES = [(k, VSDEF[k][0]) for k in VSDEF] + [(k, FSDEF[k][0]) for k in FSDEF] + [('VBO', vbo), ('VBT', vbt), ('TEX', pic)]
+PIECES = [(k, VSDEF[k][0]) for k in VSDEF] + [(k, FSDEF[k][0]) for k in FSDEF] + [('VBO', vbo), ('VBT', vbt), ('VBB', vbb), ('TEX', pic)]
 _sp = sorted([(OFF[k], OFF[k] + len(w) * 4, k) for k, w in PIECES] + [(OFF['TARGET'], OFF['TARGET'] + H * PITCH, 'TARGET')])
 assert all(a[1] <= b[0] for a, b in zip(_sp, _sp[1:])), _sp
 # how each address goes into its register: right shift = shr - low of its address field (no field = the plain address).
 # Second, independent source: the shift freedreno's OUT_RELOC uses for the same register (fd3_gmem.c emit_mrt: -1,
 # fd3_program.c OBJ_START / CP_LOAD_STATE: 0, fd3_emit.c VFD_FETCH: 0).  Both must agree, or nothing is generated.
-MESA_SHIFT = {'TARGET': -1, 'VBO': 0, 'VBT': 0, 'TEX': 0}
+MESA_SHIFT = {'TARGET': -1, 'VBB': 0, 'VBO': 0, 'VBT': 0, 'TEX': 0}
 for k in list(VSDEF) + list(FSDEF):
     MESA_SHIFT[k] = MESA_SHIFT[k + '_LOAD'] = 0       # SP_VS_OBJ_START / CP_LOAD_STATE: plain address, as VS
 import xml.etree.ElementTree as _ET
@@ -333,6 +335,20 @@ for name, vsn, fsn, want, tol in VARIANTS:
             sys.exit('address encoding of %s (%s): xml says >> %d, freedreno says >> %d' % (k, a_[k], shr, -MESA_SHIFT[k]))
         pl.append((idx, OFF[k.replace('_LOAD', '')], shr, st if k.endswith('_LOAD') else 0, k))
     built.append((name, list(o_), list(n_), pl, list(c_), want, tol))
+# full-size drawings: same command stream, 1024 x 768 target and texture in their own memory (driver: GpuBig)
+BW, BH, BPITCH = 1024, 768, 4096
+W, H, PITCH, TW, TH, TPITCH = BW, BH, BPITCH, BW, BH, BPITCH
+AT_DST, AT_SRC = 0xFFFF, 0xFFFE                 # DRAW_PATCH.Offset: the big target / the big source instead of the drawing area
+big = []
+for name, vsn, fsn in [('fill the screen', 'VST', 'FSB'), ('copy a screen', 'VST', 'FST')]:
+    o_, n_, p_, a_, c_ = build(vsn, fsn, [I_, O_], 'VBB')
+    pl = []
+    for k, idx in p_.items():
+        shr = addr_shr(a_[k])
+        assert shr == -MESA_SHIFT[k], k
+        pl.append((idx, {'TARGET': AT_DST, 'TEX': AT_SRC}.get(k, OFF.get(k.replace('_LOAD', ''))), shr, st if k.endswith('_LOAD') else 0, k))
+    big.append((name, list(o_), list(n_), pl))
+W, H, PITCH, TW, TH, TPITCH = 32, 32, 128, 16, 16, 128
 with open(sys.argv[2], 'w') as o:
     o.write('/* generated by gen.py from freedreno\'s a3xx.xml / adreno_pm4.xml; do not edit by hand */\n')
     o.write('#define DRAW_W %d\n#define DRAW_H %d\n#define DRAW_PITCH %d\n' % (W, H, PITCH))
@@ -366,5 +382,17 @@ with open(sys.argv[2], 'w') as o:
     o.write('static const struct { USHORT Offset; USHORT Words; const ULONG *Data; } s_DrawPiece[%d] = {\n' % len(PIECES))
     for k, w in PIECES:
         o.write('    {0x%X, %d, s_Draw_%s},\n' % (OFF[k], len(w), k))
+    o.write('};\n')
+with open(sys.argv[2], 'a') as o:
+    def tab(n, a, cm):
+        o.write('static const ULONG %s[%d] = {\n' % (n, len(a)) + ''.join('    0x%08X,  /* %s */\n' % z for z in zip(a, cm)) + '};\n')
+    o.write('#define BIG_W %d\n#define BIG_H %d\n#define DRAW_AT_DST 0x%X\n#define DRAW_AT_SRC 0x%X\n#define BIG_FILL_WORD 0x%08X\n' % (
+        BW, BH, AT_DST, AT_SRC, 0xFF000000 | unorm(0.6) << 16 | unorm(0.4) << 8 | unorm(0.2)))
+    for v, (name, o_, n_, pl) in enumerate(big):
+        tab('s_BigCmd%d' % v, o_, n_)
+        o.write('static const DRAW_PATCH s_BigPatch%d[%d] = {\n' % (v, len(pl)) + ''.join('    {%d, 0x%X, %d, %d},  /* %s */\n' % x for x in pl) + '};\n')
+    o.write('static const struct { const ULONG *Cmd; ULONG Len; const DRAW_PATCH *Patch; ULONG NPatch; const CHAR *Name; } s_BigVar[%d] = {\n' % len(big))
+    for v, (name, o_, n_, pl) in enumerate(big):
+        o.write('    {s_BigCmd%d, %d, s_BigPatch%d, %d, "%s"},\n' % (v, len(o_), v, len(pl), name))
     o.write('};\n')
 print([(b[0], len(b[1]), [p[4] for p in b[3]]) for b in built])

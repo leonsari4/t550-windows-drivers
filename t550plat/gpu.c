@@ -46,7 +46,8 @@
  * because the vertex decode had component order XYZW; freedreno uses WZYX for float4 (fd3_format.c).  1.0.27 fixes
  * it; variant 5 keeps the old order as the proof.
  * 1.0.27: the red square; 1.0.29: also at 200, 266 and 400 MHz.  1.0.31, test 5: coordinates handed to the pixel
- * shader and a 16 x 16 picture read from memory, each compared pixel by pixel.
+ * shader and a 16 x 16 picture read from memory, each compared pixel by pixel: all right on the tablet.  1.0.32,
+ * test 6: whole 1024 x 768 pictures filled and copied, timed at each speed.
  *
  * Clock registers: stock kernel clock-gcc-8916.c; power domain: stock device
  * tree (0x0185901C) and gdsc.c; GPU registers: a3xx.xml (index x 4).
@@ -55,6 +56,7 @@
 #include "gpu_draw.h"
 C_ASSERT(DRAW_VARIANTS <= 8 && DRAW_CTRS <= 20);
 #define DRAW_ALL            ((1u << DRAW_VARIANTS) - 1)
+#define BIG_ALL             ((1u << (GPU_SPEEDS * GPU_BIGS)) - 1)
 
 #define GCC_OXILI_PHYS      0x01859000ULL
 #define   GFX3D_CMD         0x000       /* bit 0 update, bit 1 root on, bit 31 root off (status) */
@@ -482,6 +484,80 @@ static const struct { ULONG Khz; ULONG Div; ULONG Corner; } s_Speed[GPU_SPEEDS] 
 C_ASSERT(DRAW_VARIANTS <= SPEED_SLOT);
 #define DRAW_PICTURE        2           /* variant "picture" */
 
+/*
+ * part 6b: a whole 1024 x 768 picture, filled and copied, at speed Sp.  Big: guard page, source, guard page, target,
+ * guard page.  Every pixel of the source is different (an odd factor is a bijection modulo 2^24).
+ */
+#define BIG_BYTES           (BIG_W * BIG_H * 4)
+#define BIG_SRC             0x1000
+#define BIG_DST             (BIG_SRC + BIG_BYTES + 0x1000)
+#define BIG_ALLOC           (BIG_DST + BIG_BYTES + 0x1000)
+#define BIG_PIXEL(i)        (0xFF000000 | (((i) * 0x9E3779 + 0x1234) & 0xFFFFFF))
+C_ASSERT(BIG_W * BIG_H < (1 << 24) && ARRAYSIZE(s_BigVar) == GPU_BIGS);
+
+static BOOLEAN GpuBig(GPU_TEST *G, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG *N, ULONG Sp)
+{
+    volatile ULONG *fence = Mem + FENCE_OFF / 4, *big = G->BigVa, *dst = big + BIG_DST / 4;
+    ULONG           b, i, k, n = *N, start, base, want, v;
+    ULONGLONG       t0;
+
+    for (b = 0; b < GPU_BIGS; b++) {
+        t0 = T550NowUs();
+        for (i = 0; i < BIG_BYTES / 4; i++) {
+            dst[i] = VAL_GUARD;
+        }
+        G->BigCpuUs = (ULONG)(T550NowUs() - t0);                /* the CPU doing a plain fill of the same size */
+        fence[0x20] = VAL_GUARD;
+        start = n;
+        for (i = 0; i < s_BigVar[b].Len; i++) {
+            Mem[n++] = s_BigVar[b].Cmd[i];
+        }
+        for (k = 0; k < s_BigVar[b].NPatch; k++) {
+            const DRAW_PATCH *pt = &s_BigVar[b].Patch[k];
+
+            base = pt->Offset == DRAW_AT_DST ? G->BigPa + BIG_DST : pt->Offset == DRAW_AT_SRC ? G->BigPa + BIG_SRC :
+                   Pa + DRAW_OFF + pt->Offset;
+            Mem[start + pt->Index] = (base >> pt->Shr) | pt->Or;
+        }
+        Mem[n++] = PKT3(0x46, 3);                               /* as in GpuDrawRun */
+        Mem[n++] = 4;
+        Mem[n++] = Pa + FENCE_OFF + 0x80;
+        Mem[n++] = VAL_FENCE2;
+        *N = n;
+        KeMemoryBarrier();
+        T550Wr(Gpu, REG(0x1C5), n);
+        G->BigRan[Sp] |= 1u << b;
+        if (!GpuIdle(G, Gpu, n, 4, 10, &G->BigUs[Sp][b])) {
+            return FALSE;
+        }
+        for (i = 0; i < 1000 && fence[0x20] != VAL_FENCE2; i++) {
+            T550DelayUs(10);
+        }
+        if (fence[0x20] != VAL_FENCE2) {
+            return FALSE;
+        }
+        for (i = 0; i < BIG_BYTES / 4; i++) {
+            want = b == 0 ? BIG_FILL_WORD : BIG_PIXEL(i);
+            v = dst[i];
+            if (v != want && G->BigBad[Sp][b]++ == 0 && G->BigBadWant == 0) {
+                G->BigBadAt = i;                                /* the first wrong pixel of the whole test */
+                G->BigBadGot = v;
+                G->BigBadWant = want;
+            }
+        }
+        for (i = 0; i < 0x1000 / 4; i++) {                      /* the three guard pages */
+            if (big[i] != VAL_GUARD || big[(BIG_DST - 0x1000) / 4 + i] != VAL_GUARD ||
+                big[(BIG_DST + BIG_BYTES) / 4 + i] != VAL_GUARD) {
+                G->BigStray++;
+            }
+        }
+        if (G->BigBad[Sp][b] == 0 && G->BigStray == 0) {
+            G->BigGood |= 1u << (Sp * GPU_BIGS + b);
+        }
+    }
+    return TRUE;
+}
+
 /* GPU core clock in kHz, from RBBM_PERFCTR_RBBM_0 (countable 0, always on) against Windows' clock over ~1 ms */
 static ULONG GpuMeasureKhz(PT550_MMIO Gpu)
 {
@@ -518,7 +594,7 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
     BOOLEAN    voted = FALSE, cxUp = FALSE;
     ULONG      var = (G->DrawGood & (1u << DRAW_PICTURE)) ? DRAW_PICTURE : 0;  /* the picture if it works, else the square */
 
-    if (N + GPU_SPEEDS * (s_DrawVar[var].Len + 4) > RING_DWORDS) {
+    if (N + GPU_SPEEDS * (s_DrawVar[var].Len + s_BigVar[0].Len + s_BigVar[1].Len + 12) > RING_DWORDS) {
         G->SpeedStop = "no room in the command ring";
         return;
     }
@@ -595,6 +671,11 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
             break;
         }
         G->SpeedGood |= 1u << i;
+        if (var == DRAW_PICTURE && G->BigVa != NULL && !GpuBig(G, Gpu, Mem, Pa, &n, i)) {
+            GpuDebug(G, Gpu, n);
+            G->SpeedStop = "the GPU did not finish a full-size picture";
+            break;
+        }
     }
     G->DrawGood &= ~(1u << SPEED_SLOT);
     G->DrawSquare &= ~(1u << SPEED_SLOT);
@@ -783,6 +864,20 @@ VOID GpuTest(PPLAT P, const ULONG *Pm4, const ULONG *Pfp)
             }
         }
     }
+    if (NT_SUCCESS(s) && G->Part2) {                            /* for test 6; without it the other tests still run */
+        PHYSICAL_ADDRESS lo, hi, edge;
+
+        lo.QuadPart = 0;
+        hi.QuadPart = 0xFFFFFFFF;
+        edge.QuadPart = 0;
+        G->BigVa = (volatile ULONG *)MmAllocateContiguousMemorySpecifyCache(BIG_ALLOC, lo, hi, edge, MmNonCached);
+        if (G->BigVa != NULL) {
+            G->BigPa = MmGetPhysicalAddress((PVOID)G->BigVa).LowPart;
+            for (i = 0; i < BIG_ALLOC / 4; i++) {
+                G->BigVa[i] = (i >= BIG_SRC / 4 && i < (BIG_SRC + BIG_BYTES) / 4) ? BIG_PIXEL(i - BIG_SRC / 4) : VAL_GUARD;
+            }
+        }
+    }
     if (!NT_SUCCESS(s)) {
         GpuFail(P, "could not map the registers or get memory", (ULONG)s);
         goto unmap;
@@ -879,6 +974,7 @@ VOID GpuTest(PPLAT P, const ULONG *Pm4, const ULONG *Pfp)
         G->RunOk = FALSE;
         GpuFail(P, "the GPU did not stop, it stays on until Windows restarts", G->DbgHalt);
         mem = NULL;             /* the GPU may still write there: never give it back */
+        G->BigVa = NULL;
         goto unmap;
     }
 
@@ -909,6 +1005,10 @@ undo:
         G->EndGdsc = T550Rd(&gcc, OXILI_GDSC);
     }
 unmap:
+    if (G->BigVa != NULL) {
+        MmFreeContiguousMemorySpecifyCache((PVOID)G->BigVa, BIG_ALLOC, MmNonCached);
+        G->BigVa = NULL;
+    }
     if (mem != NULL) {
         MmFreeContiguousMemorySpecifyCache((PVOID)mem, MEM_BYTES, MmNonCached);
     }
@@ -1012,6 +1112,30 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
         T550Text(T, "GPU draw state : mode %08x format %08x picture %08x size %08x scissor %08x vertices %08x vs %08x "
                  "fs %08x\r\n", G->DrawRegs[0], G->DrawRegs[1], G->DrawRegs[2], G->DrawRegs[3], G->DrawRegs[4],
                  G->DrawRegs[5], G->DrawRegs[6], G->DrawRegs[7]);
+    }
+    if (G->SpeedTried && G->BigPa == 0) {
+        T550Text(T, "GPU test 6     : not run: Windows had no 6 MB of memory in one piece (restart and test again)\r\n");
+    } else if (G->SpeedTried) {
+        ULONG sp, b, us;
+
+        T550Text(T, "GPU test 6     : %s (right: %02x of %02x), stray writes %u, memory at %08x\r\n",
+                 G->BigGood == BIG_ALL ? "PASSED, the GPU fills and copies whole screens" :
+                 G->BigRan[0] == 0 ? "not run" : "failed", G->BigGood, BIG_ALL, G->BigStray, G->BigPa);
+        for (sp = 0; sp < GPU_SPEEDS; sp++) {
+            for (b = 0; b < GPU_BIGS; b++) {
+                if ((G->BigRan[sp] >> b) & 1) {
+                    us = G->BigUs[sp][b] ? G->BigUs[sp][b] : 1;
+                    T550Text(T, "GPU screen     : %u MHz, %s: %u us (%u per second, %u MB/s), %u wrong pixels\r\n",
+                             s_Speed[sp].Khz / 1000, s_BigVar[b].Name, us, 1000000 / us,
+                             (ULONG)(((ULONGLONG)BIG_BYTES * (b + 1)) / us), G->BigBad[sp][b]);
+                }
+            }
+        }
+        if (G->BigBadWant != 0) {
+            T550Text(T, "GPU screen bad : first at x %u y %u: %08x, expected %08x\r\n", G->BigBadAt % BIG_W,
+                     G->BigBadAt / BIG_W, G->BigBadGot, G->BigBadWant);
+        }
+        T550Text(T, "CPU screen fill: %u us, for comparison\r\n", G->BigCpuUs);
     }
     if (G->SpeedTried) {
         ULONG i;

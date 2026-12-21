@@ -173,6 +173,7 @@ typedef struct _USB_TRY {
 /* device context                                                     */
 /* ------------------------------------------------------------------ */
 /* result of the GPU test (gpu.c) */
+#define GPU_BIGS 2                  /* full-size drawings: fill, copy */
 #define GPU_SPEEDS 3                /* GPU speeds tried by the test (gpu.c s_Speed) */
 typedef struct _GPU_TEST {
     ULONG       Runs, Step;
@@ -198,6 +199,9 @@ typedef struct _GPU_TEST {
     ULONG       DrawCtr[8][20];
     ULONG       DrawFence, DrawStray, DrawStrayAt, DrawStrayVal, DrawPa, DrawRegs[8];
     ULONG       DrawDiff[8], DrawBadAt[8], DrawBadGot[8], DrawBadWant[8];  /* against the expected picture */
+    volatile ULONG *BigVa;                                      /* part 6b, only while the test runs */
+    ULONG       BigPa, BigCpuUs, BigGood, BigStray, BigBadAt, BigBadGot, BigBadWant, BigRan[GPU_SPEEDS];
+    ULONG       BigUs[GPU_SPEEDS][GPU_BIGS], BigBad[GPU_SPEEDS][GPU_BIGS];
     ULONG       SpeedVar;                                       /* variant drawn at each speed */
     BOOLEAN     DrawIdle;                                       /* the last drawing's wait ended idle */
     /* part 5: speeds (gpu.c s_Speed) */
