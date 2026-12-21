@@ -369,6 +369,7 @@ static NTSTATUS PlatD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     if (action == PowerActionNone) {
         /* driver stopped or updated: release everything */
         T550SpmiClose(&P->Pon);
+        T550SpmiClose(&P->Rtc);
         UsbRelease(P);
     }
     KeReleaseGuardedMutex(&P->Lock);
@@ -412,6 +413,7 @@ static VOID PlatIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                              "Windows shuts down)\r\n", PonTypeName(rt));
                 }
             }
+            MiscStatus(P, &t);
             UsbStatus(P, &t);
             GpuStatus(P, &t);
             KeReleaseGuardedMutex(&P->Lock);

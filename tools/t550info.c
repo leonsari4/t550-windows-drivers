@@ -103,6 +103,7 @@
 #define IDC_OCUV        115
 #define IDC_USBFS       116
 #define IDC_GPUOC       118     /* placeholder: GPU overclock comes later */
+#define IDC_SDTEST      125
 #define IDC_GPUMODE     119     /* placeholder: GPU speed mode comes with the GPU driver */
 #define IDC_COPY        120
 #define IDC_SAVE        121
@@ -148,7 +149,8 @@ static char g_Rep[NDRV][T550_STATUS_MAX];
 
 typedef struct {
     /* processor (t550plat) */
-    ULONG   Mhz, MaxMhz, Load, ApcMv;
+    ULONG   Mhz, MaxMhz, Load, ApcMv, LimMhz;
+    wchar_t Lim[96];                    /* what limits the speed right now */
     LONG    CpuTemp;
     BOOL    CpuTempOk, RpmOpen;
     wchar_t Mode[64];
@@ -223,7 +225,8 @@ enum { C_CPU, C_BATT, C_USB, C_ROT, C_TOUCH, C_SYS, C_DRV, NCARD };
 static RECT g_CardRc[NCARD];
 
 static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BackKey,
-            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode;
+            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest;
+static char g_SdResult[256];         /* last SD card measurement, for the report */
 #define NLBL 11
 static HWND g_Lbl[NLBL];
 static BOOL g_OcCrashOff;   /* registry: overclock was switched off after a bad shut down */
@@ -665,6 +668,10 @@ static void ParseAll(void)
         }
         if ((v = Val(r, "Max allowed")) != NULL) {
             (void)sscanf(v, "%lu", &g_V.MaxMhz);
+        }
+        if ((v = Val(r, "Limited to")) != NULL && sscanf(v, "%lu", &g_V.LimMhz) == 1 &&
+            (t = LineFind(v, "(")) != NULL) {
+            UpTo(t, ")\r\n", g_V.Lim, ARRAYSIZE(g_V.Lim));
         }
         if ((v = Val(r, "Load")) != NULL) {
             (void)sscanf(v, "%lu", &g_V.Load);
@@ -1173,6 +1180,9 @@ static void ApWindows(void)
            (ps.BatteryFlag != 255 && (ps.BatteryFlag & 8)) ? ", charging" : "", ps.BatteryLifePercent);
     }
     ApBatteryAccess();
+    if (g_SdResult[0] != 0) {
+        Ap("SD card speed  : %s\r\n", g_SdResult);
+    }
 
     getAr = (GETAR)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetAutoRotationState");
     if (getAr != NULL && getAr(&state)) {
@@ -2095,6 +2105,7 @@ static void CreateSettings(HWND P)
     g_Mode = Combo(P, IDC_MODE, g_ModeNames, ARRAYSIZE(g_ModeNames));
     g_Fixed = Combo(P, IDC_FIXED, g_FixedNames, ARRAYSIZE(g_FixedNames));
     g_MaxKhz = Combo(P, IDC_MAXKHZ, g_MaxNames, ARRAYSIZE(g_MaxNames));
+    g_SpeedNow = Ctl(P, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1);
     g_OcOn = Ctl(P, L"BUTTON", L"Overclock: allow speeds above 1190 MHz (at your own risk)",
                  BS_AUTOCHECKBOX | WS_TABSTOP, IDC_OCON);
     g_OcKhz = Track(P, IDC_OCKHZ, 0, (int)ARRAYSIZE(g_OcSpeeds) - 1, 1, TRUE);
@@ -2117,6 +2128,7 @@ static void CreateSettings(HWND P)
     g_Mount = Combo(P, IDC_MOUNT, g_MountNames, ARRAYSIZE(g_MountNames));
     g_Readme = Ctl(P, L"BUTTON", L"Open the README", BS_PUSHBUTTON | WS_TABSTOP, IDC_README);
     g_GpuTest = Ctl(P, L"BUTTON", L"Test the GPU", BS_PUSHBUTTON | WS_TABSTOP, IDC_GPUTEST);
+    g_SdTest = Ctl(P, L"BUTTON", L"Measure the SD card", BS_PUSHBUTTON | WS_TABSTOP, IDC_SDTEST);
     {
         static const wchar_t *gpuOc[] = {L"Not available yet (comes in a later version)"};
         static const wchar_t *gpuMode[] = {L"Automatic: follows the load and the Windows power mode",
@@ -2202,6 +2214,8 @@ static void LayoutSettings(void)
     dw = Place(dw, g_Lbl[1], cx + pad, y, lblW, ctlH);
     dw = Place(dw, g_MaxKhz, ctlX, y, ctlW, S(320));
     y += rowH;
+    dw = Place(dw, g_SpeedNow, cx + pad, y, cardW - 2 * pad, S(44));    /* two lines */
+    y += S(50);
     dw = Place(dw, g_OcOn, cx + pad, y, cardW - 2 * pad, S(30));
     y += S(40);
     {
@@ -2292,6 +2306,8 @@ static void LayoutSettings(void)
     y += S(92);
     dw = Place(dw, g_Readme, cx + pad, y, S(150), ctlH);
     dw = Place(dw, g_GpuTest, cx + pad + S(162), y, S(150), ctlH);
+    y += rowH;
+    dw = Place(dw, g_SdTest, cx + pad, y, S(200), ctlH);
     y += rowH;
     g_Sec[4].bottom = y + S(4);
     y = g_Sec[4].bottom + m;
@@ -2467,6 +2483,29 @@ static void LayoutReport(void)
 /* ------------------------------------------------------------------ */
 /* refresh, commands, scrolling                                       */
 /* ------------------------------------------------------------------ */
+/* settings page: what the CPU does right now with these settings, and what holds it back */
+static void SpeedNowText(void)
+{
+    static wchar_t last[256];
+    wchar_t        t[256];
+
+    if (g_SpeedNow == NULL) {
+        return;
+    }
+    if (!g_Drv[D_PLAT].Running) {
+        wcscpy_s(t, ARRAYSIZE(t), L"The CPU speed driver is not running: these settings have no effect.");
+    } else if (g_V.LimMhz == 0) {
+        swprintf(t, ARRAYSIZE(t), L"Changes apply at once. Now: %lu MHz.", g_V.Mhz);
+    } else {
+        swprintf(t, ARRAYSIZE(t), L"Changes apply at once. Now: %lu MHz. Highest speed right now: %lu MHz (%s).",
+                 g_V.Mhz, g_V.LimMhz, g_V.Lim);
+    }
+    if (wcscmp(t, last) != 0) {
+        wcscpy_s(last, ARRAYSIZE(last), t);
+        SetWindowTextW(g_SpeedNow, t);
+    }
+}
+
 static void RefreshAll(BOOL Full)
 {
     if (IsIconic(g_Wnd) && !Full) {
@@ -2481,6 +2520,7 @@ static void RefreshAll(BOOL Full)
         PushHistory();
     }
     GetLocalTime(&g_Updated);
+    SpeedNowText();
     if (g_Tab == 0) {
         InvalidateRect(g_Page[0], NULL, FALSE);
     }
@@ -2512,6 +2552,95 @@ static void SelectTab(int T)
     InvalidateHeader();
 }
 
+/* reads (never writes) the drive Windows runs from, past Windows' cache: 64 MB in a row, then 200 x 4 KB all over */
+static void MeasureSd(void)
+{
+    enum { CHUNK = 1024 * 1024, SEQ = 64, RND = 200 };
+    STORAGE_PROPERTY_QUERY    q;
+    STORAGE_DEVICE_DESCRIPTOR d;
+    GET_LENGTH_INFORMATION    len;
+    LARGE_INTEGER             f, a, b, pos;
+    wchar_t                   vol[] = L"\\\\.\\C:", win[MAX_PATH], msg[400];
+    HANDLE                    h;
+    BYTE                     *buf;
+    DWORD                     got = 0, i, err = 0;
+    ULONGLONG                 rnd = 88172645463325252ULL;
+    double                    seq = 0, iops = 0;
+    HCURSOR                   old = SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_WAIT));
+
+    if (GetWindowsDirectoryW(win, ARRAYSIZE(win)) != 0) {
+        vol[4] = win[0];
+    }
+    memset(&d, 0, sizeof(d));
+    memset(&len, 0, sizeof(len));
+    memset(&q, 0, sizeof(q));
+    q.PropertyId = StorageDeviceProperty;
+    q.QueryType = PropertyStandardQuery;
+    QueryPerformanceFrequency(&f);
+    buf = (BYTE *)VirtualAlloc(NULL, CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    h = CreateFileW(vol, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING,
+                    NULL);
+    if (buf == NULL || h == INVALID_HANDLE_VALUE ||
+        !DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &len, sizeof(len), &got, NULL) ||
+        len.Length.QuadPart < 1024LL * CHUNK) {
+        err = GetLastError() ? GetLastError() : 1;
+    } else {
+        (void)DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), &d, sizeof(d), &got, NULL);
+        pos.QuadPart = 512LL * CHUNK;
+        if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN)) {
+            err = GetLastError();
+        }
+        QueryPerformanceCounter(&a);
+        for (i = 0; i < SEQ && err == 0; i++) {
+            if (!ReadFile(h, buf, CHUNK, &got, NULL) || got != CHUNK) {
+                err = GetLastError() ? GetLastError() : 1;
+            }
+        }
+        QueryPerformanceCounter(&b);
+        seq = (double)SEQ * CHUNK / 1e6 * (double)f.QuadPart / (double)max(b.QuadPart - a.QuadPart, 1);
+        QueryPerformanceCounter(&a);
+        for (i = 0; i < RND && err == 0; i++) {
+            rnd ^= rnd << 13;
+            rnd ^= rnd >> 7;
+            rnd ^= rnd << 17;
+            pos.QuadPart = (LONGLONG)(rnd % (ULONGLONG)(len.Length.QuadPart / 4096 - 1)) * 4096;
+            if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN) || !ReadFile(h, buf, 4096, &got, NULL) || got != 4096) {
+                err = GetLastError() ? GetLastError() : 1;
+            }
+        }
+        QueryPerformanceCounter(&b);
+        iops = (double)RND * (double)f.QuadPart / (double)max(b.QuadPart - a.QuadPart, 1);
+    }
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+    }
+    if (buf != NULL) {
+        VirtualFree(buf, 0, MEM_RELEASE);
+    }
+    SetCursor(old);
+    if (err != 0) {
+        _snprintf(g_SdResult, sizeof(g_SdResult) - 1, "drive %c: could not be read (error %lu)", (char)vol[4], err);
+    } else {
+        _snprintf(g_SdResult, sizeof(g_SdResult) - 1, "drive %c: (bus %d; 12 = SD, 13 = MMC): %.1f MB/s in a row, "
+                  "%.0f small reads per second", (char)vol[4], (int)d.BusType, seq, iops);
+    }
+    swprintf(msg, ARRAYSIZE(msg), L"%hs\n\nNothing was written. The result is in the report (Report > Save).", g_SdResult);
+    MessageBoxW(g_Wnd, msg, L"T550 Drivers - SD card", err ? MB_ICONWARNING : MB_ICONINFORMATION);
+}
+
+/* a CPU setting: the driver takes it at once (30 ms); then show the result, or the old setting if it was refused */
+static BOOL SetCpu(ULONG Key, LONG Value)
+{
+    BOOL ok = SetValue(&GUID_T550_PLAT, Key, Value);
+
+    if (!ok) {
+        LoadSettings();
+    }
+    Sleep(100);
+    RefreshAll(FALSE);
+    return ok;
+}
+
 static void OnCommand(int Id, int Code)
 {
     LRESULT i;
@@ -2522,14 +2651,19 @@ static void OnCommand(int Id, int Code)
     switch (Id) {
     case IDC_MODE:
         if (Code == CBN_SELCHANGE) {
-            (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_MODE, (LONG)SendMessageW(g_Mode, CB_GETCURSEL, 0, 0));
+            (void)SetCpu(T550_KEY_PLAT_MODE, (LONG)SendMessageW(g_Mode, CB_GETCURSEL, 0, 0));
         }
         break;
     case IDC_FIXED:
         if (Code == CBN_SELCHANGE) {
             i = SendMessageW(g_Fixed, CB_GETCURSEL, 0, 0);
             if (i >= 0 && i < (LRESULT)ARRAYSIZE(g_FixedValues)) {
-                (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_FIXED_KHZ, g_FixedValues[i]);
+                /* choosing a fixed speed means using it: up to 1.0.29 the mode had to be changed as well */
+                if (SetCpu(T550_KEY_PLAT_FIXED_KHZ, g_FixedValues[i]) &&
+                    SendMessageW(g_Mode, CB_GETCURSEL, 0, 0) != T550_PLAT_MODE_FIXED &&
+                    SetCpu(T550_KEY_PLAT_MODE, T550_PLAT_MODE_FIXED)) {
+                    SendMessageW(g_Mode, CB_SETCURSEL, T550_PLAT_MODE_FIXED, 0);
+                }
             }
         }
         break;
@@ -2549,13 +2683,13 @@ static void OnCommand(int Id, int Code)
                      khz / 1000, (khz % 1000) / 100, uv / 1000, (uv % 1000) / 100);
             if (MessageBoxW(g_Wnd, q, L"Overclock", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES ||
                 !SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_OC_UV, uv) ||
-                !SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_OC_KHZ, khz)) {
+                !SetCpu(T550_KEY_PLAT_OC_KHZ, khz)) {
                 SendMessageW(g_OcOn, BM_SETCHECK, BST_UNCHECKED, 0);
             } else {
                 g_OcCrashOff = FALSE;
             }
         } else {
-            (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_OC_KHZ, 0);
+            (void)SetCpu(T550_KEY_PLAT_OC_KHZ, 0);
         }
         OcText();
         break;
@@ -2567,7 +2701,7 @@ static void OnCommand(int Id, int Code)
         if (Code == CBN_SELCHANGE) {
             i = SendMessageW(g_MaxKhz, CB_GETCURSEL, 0, 0);
             if (i >= 0 && i < (LRESULT)ARRAYSIZE(g_MaxValues)) {
-                (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_MAXKHZ, g_MaxValues[i]);
+                (void)SetCpu(T550_KEY_PLAT_MAXKHZ, g_MaxValues[i]);
             }
         }
         break;
@@ -2612,6 +2746,9 @@ static void OnCommand(int Id, int Code)
             MessageBoxW(g_Wnd, L"The test has finished. Please save a report (Report > Save); the result is in the "
                         L"lines that start with \"GPU\".", L"T550 Drivers - GPU test", MB_ICONINFORMATION);
         }
+        break;
+    case IDC_SDTEST:
+        MeasureSd();
         break;
     case IDC_README:
         OpenReadme();
@@ -2782,10 +2919,10 @@ static LRESULT CALLBACK PageProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
             } else if ((HWND)Lp == g_OcKhz || (HWND)Lp == g_OcUv) {
                 OcLabels();         /* live value while dragging */
                 if (done && (HWND)Lp == g_OcUv) {
-                    (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_OC_UV, OcUvAt(SendMessageW(g_OcUv, TBM_GETPOS, 0, 0)));
+                    (void)SetCpu(T550_KEY_PLAT_OC_UV, OcUvAt(SendMessageW(g_OcUv, TBM_GETPOS, 0, 0)));
                 } else if (done && SendMessageW(g_OcOn, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-                    (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_OC_KHZ,
-                                   OcKhzAt(SendMessageW(g_OcKhz, TBM_GETPOS, 0, 0)));
+                    (void)SetCpu(T550_KEY_PLAT_OC_KHZ,
+                                 OcKhzAt(SendMessageW(g_OcKhz, TBM_GETPOS, 0, 0)));
                 }
             }
         }
@@ -2925,7 +3062,7 @@ typedef HRESULT (WINAPI *PFN_EPM_UNREGISTER)(VOID *Handle);
 
 static SERVICE_STATUS_HANDLE g_SvcHandle;
 static SERVICE_STATUS        g_SvcStatus;
-static HANDLE                g_SvcStop;
+static HANDLE                g_SvcStop, g_SvcWake;    /* wake: set the clock now */
 static volatile LONG         g_SvcMode = -1;
 
 static void SvcSend(LONG Mode)
@@ -2952,20 +3089,129 @@ static VOID WINAPI SvcModeChanged(int Mode, VOID *Context)
     }
 }
 
+/*
+ * The firmware has no real clock, so Windows starts with the time of the last shut down.  The power chip counts
+ * seconds also while the tablet is off (t550plat, "Clock chip" line): this service keeps the difference to Windows'
+ * time (UTC) and sets the time from it at the start and after sleep or hibernation.
+ */
+#define CLOCK_KEY L"SOFTWARE\\T550"
+static volatile LONG g_SvcClockSet;     /* 1 = Windows' time is good: keep the difference; 0 = set it first */
+static volatile LONG g_SvcSuspended;    /* between going to sleep and the wake-up message */
+
+static BOOL SvcReadChip(ULONGLONG *Seconds)
+{
+    static char   buf[T550_STATUS_MAX + 1];
+    HANDLE        h = OpenDriver(&GUID_T550_PLAT);
+    DWORD         got = 0;
+    unsigned long s = 0;
+    const char   *p;
+
+    if (h == INVALID_HANDLE_VALUE) {
+        return FALSE;
+    }
+    buf[0] = 0;
+    (void)DeviceIoControl(h, IOCTL_T550_GET_STATUS, NULL, 0, buf, T550_STATUS_MAX, &got, NULL);
+    CloseHandle(h);
+    buf[min(got, (DWORD)T550_STATUS_MAX)] = 0;
+    p = strstr(buf, "\nClock chip     : ");
+    if (p == NULL || sscanf(p + 18, "%lu s", &s) != 1) {
+        return FALSE;
+    }
+    *Seconds = s;
+    return TRUE;
+}
+
+static LONGLONG ClockReg(const wchar_t *Name)
+{
+    LONGLONG v = 0;
+    DWORD    size = sizeof(v);
+
+    return RegGetValueW(HKEY_LOCAL_MACHINE, CLOCK_KEY, Name, RRF_RT_REG_QWORD, NULL, &v, &size) == ERROR_SUCCESS ? v : 0;
+}
+
+static void ClockRegSet(const wchar_t *Name, LONGLONG V)
+{
+    (void)RegSetKeyValueW(HKEY_LOCAL_MACHINE, CLOCK_KEY, Name, REG_QWORD, &V, sizeof(V));
+}
+
+#define CLOCK_NOTHING 0
+#define CLOCK_SET     1     /* set Windows' time to chip + SavedDiff */
+#define CLOCK_KEEP    2     /* store the present difference */
+/* what to do; all in seconds, Now = Windows' time since 1601 */
+static int ClockDecide(BOOL IsSet, LONGLONG Chip, LONGLONG Now, LONGLONG SavedDiff, LONGLONG SavedChip)
+{
+    LONGLONG d;
+
+    if (!IsSet && SavedDiff > 0 && Chip >= SavedChip) {
+        d = Chip + SavedDiff - Now;
+        return (d > 2 || d < -2) ? CLOCK_SET : CLOCK_NOTHING;
+    }
+    /* first run, or the chip lost its count (battery was empty): start again from Windows' time */
+    d = Now - Chip - SavedDiff;
+    return (SavedDiff <= 0 || Chip < SavedChip || d >= 2 || d <= -2 || Chip - SavedChip >= 600) ? CLOCK_KEEP : CLOCK_NOTHING;
+}
+
+static void SvcClock(void)
+{
+    ULONGLONG      chip;
+    LONGLONG       diff;
+    FILETIME       ft;
+    ULARGE_INTEGER u;
+    SYSTEMTIME     st;
+    LONG           isSet = InterlockedCompareExchange(&g_SvcClockSet, 0, 0);
+
+    if (InterlockedCompareExchange(&g_SvcSuspended, 0, 0) || !SvcReadChip(&chip)) {
+        return;                 /* tried again within 30 s */
+    }
+    GetSystemTimeAsFileTime(&ft);
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    diff = ClockReg(L"ClockDiff");
+    switch (ClockDecide(isSet != 0, (LONGLONG)chip, (LONGLONG)(u.QuadPart / 10000000), diff, ClockReg(L"ClockChip"))) {
+    case CLOCK_SET:
+        u.QuadPart = (ULONGLONG)((LONGLONG)chip + diff) * 10000000;
+        ft.dwLowDateTime = u.LowPart;
+        ft.dwHighDateTime = u.HighPart;
+        if (!FileTimeToSystemTime(&ft, &st) || !SetSystemTime(&st)) {
+            return;
+        }
+        break;
+    case CLOCK_KEEP:
+        ClockRegSet(L"ClockDiff", (LONGLONG)(u.QuadPart / 10000000) - (LONGLONG)chip);
+        ClockRegSet(L"ClockChip", (LONGLONG)chip);
+        break;
+    default:
+        break;
+    }
+    if (!InterlockedCompareExchange(&g_SvcSuspended, 0, 0)) {
+        InterlockedExchange(&g_SvcClockSet, 1);
+    }
+}
+
 static void SvcSetState(DWORD State)
 {
     g_SvcStatus.dwCurrentState = State;
-    g_SvcStatus.dwControlsAccepted = (State == SERVICE_RUNNING) ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0;
+    g_SvcStatus.dwControlsAccepted = (State == SERVICE_RUNNING) ? 
+        (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT) : 0;
     g_SvcStatus.dwWaitHint = (State == SERVICE_RUNNING || State == SERVICE_STOPPED) ? 0 : 5000;
     (void)SetServiceStatus(g_SvcHandle, &g_SvcStatus);
 }
 
 static DWORD WINAPI SvcCtrl(DWORD Ctrl, DWORD Type, LPVOID Data, LPVOID Ctx)
 {
-    (void)Type;
     (void)Data;
     (void)Ctx;
     switch (Ctrl) {
+    case SERVICE_CONTROL_POWEREVENT:
+        if (Type == PBT_APMSUSPEND) {
+            InterlockedExchange(&g_SvcSuspended, 1);
+            InterlockedExchange(&g_SvcClockSet, 0);
+        } else if (Type == PBT_APMRESUMEAUTOMATIC) {
+            InterlockedExchange(&g_SvcClockSet, 0);
+            InterlockedExchange(&g_SvcSuspended, 0);
+            SetEvent(g_SvcWake);
+        }
+        return NO_ERROR;
     case SERVICE_CONTROL_STOP:
     case SERVICE_CONTROL_SHUTDOWN:
         SvcSetState(SERVICE_STOP_PENDING);
@@ -2995,7 +3241,8 @@ static VOID WINAPI SvcMain(DWORD Argc, LPWSTR *Argv)
     g_SvcStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     SvcSetState(SERVICE_START_PENDING);
     g_SvcStop = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (g_SvcStop == NULL) {
+    g_SvcWake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (g_SvcStop == NULL || g_SvcWake == NULL) {
         g_SvcStatus.dwWin32ExitCode = GetLastError();
         SvcSetState(SERVICE_STOPPED);
         return;
@@ -3006,6 +3253,7 @@ static VOID WINAPI SvcMain(DWORD Argc, LPWSTR *Argv)
         unreg = (PFN_EPM_UNREGISTER)(void *)GetProcAddress(pp, "PowerUnregisterFromEffectivePowerModeNotifications");
     }
     SvcSetState(SERVICE_RUNNING);
+    SvcClock();
     /* version 2 knows game mode and mixed reality (1903+); the callback runs once at once with the current mode */
     if (reg != NULL && FAILED(reg(2, SvcModeChanged, NULL, &handle))) {
         handle = NULL;
@@ -3014,8 +3262,19 @@ static VOID WINAPI SvcMain(DWORD Argc, LPWSTR *Argv)
         }
     }
     /* the driver forgets the mode when it restarts (update, resume): send it again every 30 s */
-    while (WaitForSingleObject(g_SvcStop, 30000) == WAIT_TIMEOUT) {
-        LONG m = InterlockedCompareExchange(&g_SvcMode, 0, 0);
+    for (;;) {
+        HANDLE ev[2];
+        LONG   m;
+
+        ev[0] = g_SvcStop;
+        ev[1] = g_SvcWake;
+        /* 3 s until the driver has answered and the clock is right, then 30 s */
+        if (WaitForMultipleObjects(2, ev, FALSE, InterlockedCompareExchange(&g_SvcClockSet, 0, 0) ? 30000 : 3000) ==
+            WAIT_OBJECT_0) {
+            break;
+        }
+        SvcClock();
+        m = InterlockedCompareExchange(&g_SvcMode, 0, 0);
 
         if (m >= 0) {
             SvcSend(m);
@@ -3024,6 +3283,7 @@ static VOID WINAPI SvcMain(DWORD Argc, LPWSTR *Argv)
     if (handle != NULL && unreg != NULL) {
         (void)unreg(handle);
     }
+    SvcClock();     /* keep a time changed in the last seconds */
     SvcSend(-1);    /* "unknown": the driver falls back to the power plan and battery saver */
     CloseHandle(g_SvcStop);
     SvcSetState(SERVICE_STOPPED);

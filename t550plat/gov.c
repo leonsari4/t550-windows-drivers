@@ -228,8 +228,18 @@ static VOID ThermalUpdate(PPLAT P)
     }
 }
 
+/* lowers the limit and remembers what did it, for the "Limited to" line (shown live by the app) */
+static VOID Cap(ULONG *MaxIdx, const CHAR **Why, ULONG Idx, const CHAR *Reason)
+{
+    if (Idx < *MaxIdx) {
+        *MaxIdx = Idx;
+        *Why = Reason;
+    }
+}
+
 static VOID GovTick(PVOID Context)
 {
+    const CHAR        *why;
     PPLAT              P = (PPLAT)Context;
     const GOV_PROFILE *pr;
     ULONGLONG          now;
@@ -259,24 +269,29 @@ static VOID GovTick(PVOID Context)
     userMax = (ULONG)InterlockedCompareExchange(&P->UserMaxKhz, 0, 0);
     top = GovTopIdx(P);
     maxIdx = top;
+    why = !P->VoltOk ? "voltage control is off since this start: restart the tablet" :
+          (top < IDX_STOCK_TOP) ? "the chip's higher speeds did not start: restart the tablet" :
+          InterlockedCompareExchange(&P->OcOn, 0, 0) ? "overclock is on" : "stock maximum, overclock is off";
     if (!P->PllOk || (P->Rpm.Ready == FALSE)) {
-        maxIdx = min(maxIdx, (ULONG)IDX_800);
+        Cap(&maxIdx, &why, IDX_800, "the chip's higher speeds did not start: restart the tablet");
     }
-    maxIdx = min(maxIdx, P->ThermalCapIdx);
-    if (P->OcHot || now < P->OcFromUs) {
-        maxIdx = min(maxIdx, (ULONG)IDX_STOCK_TOP);
+    Cap(&maxIdx, &why, P->ThermalCapIdx, "CPU too warm");
+    if (P->OcHot) {
+        Cap(&maxIdx, &why, IDX_STOCK_TOP, "overclock is paused: CPU too warm");
+    } else if (now < P->OcFromUs) {
+        Cap(&maxIdx, &why, IDX_STOCK_TOP, "overclock starts 30 seconds after Windows");
     }
     if (P->Hot105) {
-        maxIdx = min(maxIdx, (ULONG)IDX_400);
+        Cap(&maxIdx, &why, IDX_400, "CPU much too hot");
     }
     if (userMax != 0) {
-        maxIdx = min(maxIdx, KhzToIdxFloor(userMax));
+        Cap(&maxIdx, &why, KhzToIdxFloor(userMax), "your speed limit");
     }
     if (P->CfgMaxKhz != 0) {
-        maxIdx = min(maxIdx, KhzToIdxFloor(P->CfgMaxKhz));
+        Cap(&maxIdx, &why, KhzToIdxFloor(P->CfgMaxKhz), "MaxKhz in the registry");
     }
     if (now < P->UpFailUntilUs && P->UpFailIdx > 0) {
-        maxIdx = min(maxIdx, P->UpFailIdx - 1);
+        Cap(&maxIdx, &why, P->UpFailIdx - 1, "a higher speed was just refused, trying again");
     }
 
     /* profile: battery saver mode, or the Windows power settings in the automatic mode */
@@ -285,7 +300,8 @@ static VOID GovTick(PVOID Context)
     pr = &s_Prof[prof];
     P->Profile = prof;
     if (mode == T550_PLAT_MODE_AUTO || mode == T550_PLAT_MODE_SAVER) {
-        maxIdx = min(maxIdx, pr->CapIdx);
+        Cap(&maxIdx, &why, pr->CapIdx, (mode == T550_PLAT_MODE_SAVER) ? "speed mode: battery saver" :
+            "Windows power mode");
     }
     minIdx = max(KhzToIdxCeil(P->CfgMinKhz), (mode == T550_PLAT_MODE_AUTO) ? pr->FloorIdx : 0);
     minIdx = max(minIdx, P->ThermalFloorIdx);
@@ -293,7 +309,8 @@ static VOID GovTick(PVOID Context)
         /* power plan "maximum / minimum processor state", as a share of the highest speed */
         pct = InterlockedCompareExchange(&P->ProcMaxPct, 0, 0);
         if (pct >= 0 && pct < 100) {
-            maxIdx = min(maxIdx, KhzToIdxFloor((ULONG)((ULONGLONG)g_Freq[top].Khz * (ULONG)pct / 100)));
+            Cap(&maxIdx, &why, KhzToIdxFloor((ULONG)((ULONGLONG)g_Freq[top].Khz * (ULONG)pct / 100)),
+                "Windows power plan");
         }
         pct = InterlockedCompareExchange(&P->ProcMinPct, 0, 0);
         if (pct > 0) {
@@ -303,6 +320,8 @@ static VOID GovTick(PVOID Context)
     if (minIdx > maxIdx) {
         minIdx = maxIdx;
     }
+    P->LimIdx = maxIdx;
+    P->LimWhy = why;
     hispeed = (pr->HispeedIdx >= IDX_TOP) ? maxIdx : min(pr->HispeedIdx, maxIdx);
     P->HispeedIdx = hispeed;
 
@@ -530,6 +549,9 @@ VOID GovStatus(PPLAT P, T550_TEXT *T)
     } else {
         T550Text(T, "Mode           : %s, user cap %u MHz\r\n", mode < 4 ? modes[mode] : "?",
                  (ULONG)InterlockedCompareExchange(&P->UserMaxKhz, 0, 0) / 1000);
+    }
+    if (P->LimWhy != NULL) {
+        T550Text(T, "Limited to     : %u MHz (%s)\r\n", g_Freq[P->LimIdx % NFREQ].Khz / 1000, P->LimWhy);
     }
     if (mode == T550_PLAT_MODE_MAX || mode == T550_PLAT_MODE_FIXED) {
         T550Text(T, "Profile        : - (not used in this mode)\r\n");

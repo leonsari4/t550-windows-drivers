@@ -239,6 +239,7 @@ typedef struct _PLAT {
     BOOLEAN          PllOk;         /* PLL supplies OK (L7 on, CX vote) */
     BOOLEAN          SensorRailOk;  /* L17 (accelerometer supply) voted on */
     BOOLEAN          PonShutdown;   /* PS_HOLD set to "shut down" for a power-off */
+    T550_SPMI_PERIPH Rtc;           /* PM8916 RTC 0x06000 (misc.c, read only) */
     T550_SPMI_PERIPH Pon;           /* PM8916 PON 0x00800 (PS_HOLD reset type) */
     T550_MMIO        Usb;           /* 0x078D9000: USB controller (port watch, PHY settings) */
     T550_MMIO        UsbClk;        /* 0x01841000: GCC USB clocks, status reads only */
@@ -314,6 +315,8 @@ typedef struct _PLAT {
     volatile LONG    OcOn;          /* overclock armed for this session */
     BOOLEAN          OcCrashOff;    /* switched off at start: last session did not end cleanly */
     BOOLEAN          OcHot;
+    ULONG            LimIdx;        /* highest speed right now ... */
+    const CHAR      *LimWhy;        /* ... and what sets it (gov.c) */
     ULONGLONG        OcFromUs;
     ULONG            OcUses;
 
@@ -416,6 +419,8 @@ VOID     UsbWatchStart(_Inout_ PPLAT P);
 VOID     UsbWatchStop(_Inout_ PPLAT P);
 VOID     UsbRelease(_Inout_ PPLAT P);
 VOID     UsbStatus(_Inout_ PPLAT P, _Inout_ T550_TEXT *T);
+BOOLEAN  RtcRead(_Inout_ PPLAT P, _Out_ ULONG *Seconds);
+VOID     MiscStatus(_Inout_ PPLAT P, _Inout_ T550_TEXT *T);
 
 /* driver.c: a REG_DWORD in the driver's Parameters key (PASSIVE_LEVEL) */
 VOID     PlatRegSet(_In_ PCWSTR Name, ULONG Value);
