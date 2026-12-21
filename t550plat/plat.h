@@ -79,6 +79,13 @@ typedef struct _RPM {
 /* RPM resource types and keys (little-endian ASCII) */
 #define RPM_TYPE_SMPA   0x61706D73  /* "smpa" */
 #define RPM_TYPE_LDOA   0x616F646C  /* "ldoa" */
+/* clocks: Linux include/linux/soc/qcom/smd-rpm.h, icc-rpm-clocks.c */
+#define RPM_TYPE_MISC_CLK 0x306B6C63 /* "clk0" */
+#define RPM_TYPE_BUS_CLK 0x316B6C63 /* "clk1": 0 = PCNoC, 1 = SNoC */
+#define RPM_TYPE_MEM_CLK 0x326B6C63 /* "clk2": 0 = BIMC (memory) */
+#define RPM_KEY_KHZ     0x007A484B  /* "KHz" */
+#define RPM_KEY_ENABLE  0x62616E45  /* "Enab" */
+#define RPM_SCALING_ID  2
 #define RPM_KEY_SWEN    0x6E657773  /* "swen" */
 #define RPM_KEY_UV      0x00007675  /* "uv"   */
 #define RPM_KEY_CORN    0x6E726F63  /* "corn" */
@@ -173,6 +180,7 @@ typedef struct _USB_TRY {
 /* device context                                                     */
 /* ------------------------------------------------------------------ */
 /* result of the GPU test (gpu.c) */
+#define GPU_BIG_RUNS 5              /* full-size runs: at each speed, then 400 MHz with memory stage A and B */
 #define GPU_BIGS 2                  /* full-size drawings: fill, copy */
 #define GPU_SPEEDS 3                /* GPU speeds tried by the test (gpu.c s_Speed) */
 typedef struct _GPU_TEST {
@@ -199,8 +207,11 @@ typedef struct _GPU_TEST {
     ULONG       DrawCtr[8][20];
     ULONG       DrawFence, DrawStray, DrawStrayAt, DrawStrayVal, DrawPa, DrawRegs[8];
     ULONG       DrawDiff[8], DrawBadAt[8], DrawBadGot[8], DrawBadWant[8];  /* against the expected picture */
-    ULONG       BigPa[2], BigCpuUs, BigGood, BigStray, BigBadAt, BigBadGot, BigBadWant, BigRan[GPU_SPEEDS];
-    ULONG       BigUs[GPU_SPEEDS][GPU_BIGS], BigBad[GPU_SPEEDS][GPU_BIGS];
+    ULONG       BigPa[2], BigCpuUs[GPU_BIG_RUNS], BigGood, BigStray, BigBadAt, BigBadGot, BigBadWant, BigRan[GPU_BIG_RUNS];
+    ULONG       BigUs[GPU_BIG_RUNS][GPU_BIGS], BigBad[GPU_BIG_RUNS][GPU_BIGS];
+    BOOLEAN     MemTried;                                       /* part 6c: memory clock */
+    ULONG       MemVotes, MemFails;
+    const CHAR *MemStop;
     ULONG       SpeedVar;                                       /* variant drawn at each speed */
     BOOLEAN     DrawIdle;                                       /* the last drawing's wait ended idle */
     /* part 5: speeds (gpu.c s_Speed) */
@@ -386,6 +397,7 @@ VOID     GpuStatus(_Inout_ PPLAT P, T550_TEXT *T);
 /* rpm.c */
 NTSTATUS RpmOpen(_Inout_ PPLAT P);
 VOID     RpmClose(_Inout_ PPLAT P);
+NTSTATUS RpmVoteSet(_Inout_ PPLAT P, ULONG Set, ULONG Type, ULONG Id, _In_reads_(Count) const RPM_KVP *Kvp, ULONG Count);
 NTSTATUS RpmVote(_Inout_ PPLAT P, ULONG Type, ULONG Id, _In_reads_(Count) const RPM_KVP *Kvp, ULONG Count);
 
 /* dvfs.c */

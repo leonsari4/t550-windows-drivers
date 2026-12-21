@@ -493,6 +493,12 @@ static int ParseAck(PPLAT P, const UCHAR *B, ULONG Len, ULONG MsgId)
 
 NTSTATUS RpmVote(PPLAT P, ULONG Type, ULONG Id, const RPM_KVP *Kvp, ULONG Count)
 {
+    return RpmVoteSet(P, 0, Type, Id, Kvp, Count);
+}
+
+/* Set: 0 = while the processor is awake, 1 = while it sleeps (qcom_smd_rpm: ACTIVE_STATE, SLEEP_STATE) */
+NTSTATUS RpmVoteSet(PPLAT P, ULONG Set, ULONG Type, ULONG Id, const RPM_KVP *Kvp, ULONG Count)
+{
     PRPM      R = &P->Rpm;
     ULONG     w[5 + 2 + 5 + 3 * 4];
     ULONG     nw = 0, i, dataLen, msgLen, msgId;
@@ -522,7 +528,7 @@ NTSTATUS RpmVote(PPLAT P, ULONG Type, ULONG Id, const RPM_KVP *Kvp, ULONG Count)
     w[nw++] = 20 + dataLen;
     /* request: msg id, set (0 = active), resource type, resource id, data length */
     w[nw++] = msgId;
-    w[nw++] = 0;
+    w[nw++] = Set;
     w[nw++] = Type;
     w[nw++] = Id;
     w[nw++] = dataLen;

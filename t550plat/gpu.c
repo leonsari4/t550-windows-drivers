@@ -47,7 +47,8 @@
  * it; variant 5 keeps the old order as the proof.
  * 1.0.27: the red square; 1.0.29: also at 200, 266 and 400 MHz.  1.0.31, test 5: coordinates handed to the pixel
  * shader and a 16 x 16 picture read from memory, each compared pixel by pixel: all right on the tablet.  1.0.32,
- * test 6: whole 1024 x 768 pictures filled and copied, timed at each speed.
+ * test 6: whole 1024 x 768 pictures filled and copied, timed at each speed.  1.0.33: all right, but no faster at
+ * 400 MHz than at 200: 1.0.34, test 7, asks for a faster memory clock.
  *
  * Clock registers: stock kernel clock-gcc-8916.c; power domain: stock device
  * tree (0x0185901C) and gdsc.c; GPU registers: a3xx.xml (index x 4).
@@ -100,14 +101,14 @@ C_ASSERT(DRAW_VARIANTS <= 8 && DRAW_CTRS <= 20);
 #define PKT3(op, n)         (0xC0000000u | (((ULONG)(n) - 1) << 16) | ((ULONG)(op) << 8))
 
 enum { GPU_NEVER, GPU_MAP, GPU_POWER, GPU_CLOCKS, GPU_READ, GPU_WRITE, GPU_UNDO, GPU_FINISHED,
-       GPU_UCODE, GPU_SMMU, GPU_INIT, GPU_RUN, GPU_HALT, GPU_DRAW, GPU_SPEED, GPU_STEPS };   /* order of the numbers: registry, keep */
+       GPU_UCODE, GPU_SMMU, GPU_INIT, GPU_RUN, GPU_HALT, GPU_DRAW, GPU_SPEED, GPU_MEMORY, GPU_STEPS };   /* order of the numbers: registry, keep */
 static const CHAR *const s_Step[] = {"not run yet", "mapping the registers", "switching the power on",
                                      "switching the clocks on", "reading the chip ID", "writing a test value",
                                      "switching everything off again", "finished",
                                      "loading the microcode", "switching the memory unit's clocks on",
                                      "starting the command processor", "running commands",
                                      "stopping the GPU's memory access", "drawing the first picture",
-                                     "changing the GPU speed"};
+                                     "changing the GPU speed", "changing the memory speed"};
 
 static BOOLEAN WaitBit(PT550_MMIO M, ULONG Off, ULONG Mask, ULONG Want, ULONG Us)
 {
@@ -536,7 +537,7 @@ static BOOLEAN GpuBig(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, UL
         for (i = 0; i < BIG_BYTES / 4; i++) {
             dst[i] = VAL_GUARD;
         }
-        G->BigCpuUs = (ULONG)(T550NowUs() - t0);                /* the CPU doing a plain fill of the same size */
+        G->BigCpuUs[Sp] = (ULONG)(T550NowUs() - t0);                /* the CPU doing a plain fill of the same size */
         fence[0x20] = VAL_GUARD;
         start = n;
         for (i = 0; i < s_BigVar[b].Len; i++) {
@@ -590,6 +591,72 @@ static BOOLEAN GpuBig(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, UL
     return TRUE;
 }
 
+/*
+ * part 6c: 1.0.33 took the same time for a screen at 200 and 400 MHz, about 300 MB/s: the memory is the limit, and
+ * nobody asks the RPM for a memory clock.  Stock device tree: 4264000 KB/s for the GPU at 400 MHz; the bus is 8 bytes
+ * wide (msm8916.c mas_gfx, icc-rpm.c qcom_icc_calc_rate) = 533000 kHz.
+ * Stage A: only that request.  Stage B, if A changed nothing: what Linux does at every start (clk-smd-rpm.c), in its
+ * order: the highest rate for all three buses in both sets FIRST, then "scaling enabled" in the sleep and the active
+ * set.  Enabling it without the other requests could slow the display and the SD card down.
+ * The requests stay until Windows restarts: without them the buses could fall below what the display needs.
+ */
+#define MEM_KHZ             533000
+#define KHZ_MAX             0x7FFFFFFF  /* INT_MAX, as clk_smd_rpm_handoff */
+
+static BOOLEAN MemVote(PPLAT P, ULONG Set, ULONG Type, ULONG Id, ULONG Key, ULONG Value)
+{
+    RPM_KVP  kv;
+    NTSTATUS s;
+
+    kv.Key = Key;
+    kv.Value = Value;
+    KeAcquireGuardedMutex(&P->Lock);
+    s = RpmVoteSet(P, Set, Type, Id, &kv, 1);
+    KeReleaseGuardedMutex(&P->Lock);
+    P->Gpu.MemVotes++;
+    if (!NT_SUCCESS(s)) {
+        P->Gpu.MemFails++;
+        T550Log(&P->Log, "memory speed: request %08x/%u set %u refused (0x%08x)", Type, Id, Set, s);
+    }
+    return NT_SUCCESS(s);
+}
+
+/* TRUE = the GPU is still fine */
+static BOOLEAN GpuMemory(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG *N)
+{
+    static const struct { ULONG Type, Id; } bus[3] = {{RPM_TYPE_MEM_CLK, 0}, {RPM_TYPE_BUS_CLK, 0}, {RPM_TYPE_BUS_CLK, 1}};
+    GPU_TEST *G = &P->Gpu;
+    ULONG     i, before = G->BigUs[GPU_SPEEDS - 1][0];
+
+    Step(P, GPU_MEMORY);
+    G->MemTried = TRUE;
+    if (!MemVote(P, 0, RPM_TYPE_MEM_CLK, 0, RPM_KEY_KHZ, MEM_KHZ)) {
+        G->MemStop = "the power controller refused the memory speed";
+        return TRUE;
+    }
+    T550SleepMs(20);
+    if (!GpuBig(P, Gpu, Mem, Pa, N, GPU_SPEEDS)) {
+        return FALSE;
+    }
+    if (G->BigUs[GPU_SPEEDS][0] < before - before / 5) {
+        return TRUE;                                            /* faster: stage B is not needed */
+    }
+    for (i = 0; i < 3; i++) {
+        if (!MemVote(P, 0, bus[i].Type, bus[i].Id, RPM_KEY_KHZ, KHZ_MAX) ||
+            !MemVote(P, 1, bus[i].Type, bus[i].Id, RPM_KEY_KHZ, KHZ_MAX)) {
+            G->MemStop = "the power controller refused a bus speed, scaling was not switched on";
+            return TRUE;
+        }
+    }
+    if (!MemVote(P, 1, RPM_TYPE_MISC_CLK, RPM_SCALING_ID, RPM_KEY_ENABLE, 1) ||
+        !MemVote(P, 0, RPM_TYPE_MISC_CLK, RPM_SCALING_ID, RPM_KEY_ENABLE, 1)) {
+        G->MemStop = "the power controller refused to switch scaling on";
+        return TRUE;
+    }
+    T550SleepMs(20);
+    return GpuBig(P, Gpu, Mem, Pa, N, GPU_SPEEDS + 1);
+}
+
 /* GPU core clock in kHz, from RBBM_PERFCTR_RBBM_0 (countable 0, always on) against Windows' clock over ~1 ms */
 static ULONG GpuMeasureKhz(PT550_MMIO Gpu)
 {
@@ -626,7 +693,7 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
     BOOLEAN    voted = FALSE, cxUp = FALSE;
     ULONG      var = (G->DrawGood & (1u << DRAW_PICTURE)) ? DRAW_PICTURE : 0;  /* the picture if it works, else the square */
 
-    if (N + GPU_SPEEDS * (s_DrawVar[var].Len + s_BigVar[0].Len + s_BigVar[1].Len + 12) > RING_DWORDS) {
+    if (N + GPU_SPEEDS * (s_DrawVar[var].Len + 4) + GPU_BIG_RUNS * (s_BigVar[0].Len + s_BigVar[1].Len + 8) > RING_DWORDS) {
         G->SpeedStop = "no room in the command ring";
         return;
     }
@@ -706,6 +773,11 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
         if (var == DRAW_PICTURE && G->BigPa[1] != 0 && !GpuBig(P, Gpu, Mem, Pa, &n, i)) {
             GpuDebug(G, Gpu, n);
             G->SpeedStop = "the GPU did not finish a full-size picture";
+            break;
+        }
+        if (i == GPU_SPEEDS - 1 && (G->BigGood & BIG_ALL) == BIG_ALL && !GpuMemory(P, Gpu, Mem, Pa, &n)) {
+            GpuDebug(G, Gpu, n);
+            G->SpeedStop = "the GPU did not finish a full-size picture after the memory speed changed";
             break;
         }
     }
@@ -1058,6 +1130,19 @@ unmap:
     }
 }
 
+/* did a full-size fill get at least 20 % faster with the memory requests? */
+static BOOLEAN MemFaster(GPU_TEST *G)
+{
+    ULONG b = G->BigUs[GPU_SPEEDS - 1][0], i;
+
+    for (i = GPU_SPEEDS; i < GPU_BIG_RUNS; i++) {
+        if ((G->BigRan[i] & 1) && G->BigUs[i][0] < b - b / 5) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 VOID GpuStatus(PPLAT P, T550_TEXT *T)
 {
     GPU_TEST *G = &P->Gpu;
@@ -1144,14 +1229,24 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
         ULONG sp, b, us;
 
         T550Text(T, "GPU test 6     : %s (right: %02x of %02x), stray writes %u, memory at %08x %08x\r\n",
-                 G->BigGood == BIG_ALL ? "PASSED, the GPU fills and copies whole screens" :
-                 G->BigRan[0] == 0 ? "not run" : "failed", G->BigGood, BIG_ALL, G->BigStray, G->BigPa[0], G->BigPa[1]);
-        for (sp = 0; sp < GPU_SPEEDS; sp++) {
+                 (G->BigGood & BIG_ALL) == BIG_ALL ? "PASSED, the GPU fills and copies whole screens" :
+                 G->BigRan[0] == 0 ? "not run" : "failed", G->BigGood & BIG_ALL, BIG_ALL, G->BigStray, G->BigPa[0], G->BigPa[1]);
+        if (G->MemTried) {
+            T550Text(T, "GPU test 7     : memory speed: %s (%u requests, %u refused, right: %02x)\r\n",
+                     G->MemStop != NULL ? G->MemStop : MemFaster(G) ? "FASTER" : "no change", G->MemVotes, G->MemFails,
+                     G->BigGood >> (GPU_SPEEDS * GPU_BIGS));
+        }
+        for (sp = 0; sp < GPU_BIG_RUNS; sp++) {
+            if (G->BigRan[sp] != 0) {
+                T550Text(T, "CPU screen fill: %u us %s\r\n", G->BigCpuUs[sp], sp < GPU_SPEEDS ? "" :
+                         sp == GPU_SPEEDS ? "with memory stage A" : "with memory stage B");
+            }
             for (b = 0; b < GPU_BIGS; b++) {
                 if ((G->BigRan[sp] >> b) & 1) {
                     us = G->BigUs[sp][b] ? G->BigUs[sp][b] : 1;
-                    T550Text(T, "GPU screen     : %u MHz, %s: %u us (%u per second, %u MB/s), %u wrong pixels\r\n",
-                             s_Speed[sp].Khz / 1000, s_BigVar[b].Name, us, 1000000 / us,
+                    T550Text(T, "GPU screen     : %u MHz%s, %s: %u us (%u per second, %u MB/s), %u wrong pixels\r\n",
+                             s_Speed[min(sp, GPU_SPEEDS - 1)].Khz / 1000, sp < GPU_SPEEDS ? "" : sp == GPU_SPEEDS ?
+                             " memory A" : " memory B", s_BigVar[b].Name, us, 1000000 / us,
                              (ULONG)(((ULONGLONG)BIG_BYTES * (b + 1)) / us), G->BigBad[sp][b]);
                 }
             }
@@ -1160,7 +1255,6 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
             T550Text(T, "GPU screen bad : first at x %u y %u: %08x, expected %08x\r\n", G->BigBadAt % BIG_W,
                      G->BigBadAt / BIG_W, G->BigBadGot, G->BigBadWant);
         }
-        T550Text(T, "CPU screen fill: %u us, for comparison\r\n", G->BigCpuUs);
     }
     if (G->SpeedTried) {
         ULONG i;
