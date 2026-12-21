@@ -199,8 +199,7 @@ typedef struct _GPU_TEST {
     ULONG       DrawCtr[8][20];
     ULONG       DrawFence, DrawStray, DrawStrayAt, DrawStrayVal, DrawPa, DrawRegs[8];
     ULONG       DrawDiff[8], DrawBadAt[8], DrawBadGot[8], DrawBadWant[8];  /* against the expected picture */
-    volatile ULONG *BigVa;                                      /* part 6b, only while the test runs */
-    ULONG       BigPa, BigCpuUs, BigGood, BigStray, BigBadAt, BigBadGot, BigBadWant, BigRan[GPU_SPEEDS];
+    ULONG       BigPa[2], BigCpuUs, BigGood, BigStray, BigBadAt, BigBadGot, BigBadWant, BigRan[GPU_SPEEDS];
     ULONG       BigUs[GPU_SPEEDS][GPU_BIGS], BigBad[GPU_SPEEDS][GPU_BIGS];
     ULONG       SpeedVar;                                       /* variant drawn at each speed */
     BOOLEAN     DrawIdle;                                       /* the last drawing's wait ended idle */
@@ -245,6 +244,7 @@ typedef struct _PLAT {
     BOOLEAN          PllOk;         /* PLL supplies OK (L7 on, CX vote) */
     BOOLEAN          SensorRailOk;  /* L17 (accelerometer supply) voted on */
     BOOLEAN          PonShutdown;   /* PS_HOLD set to "shut down" for a power-off */
+    struct { volatile ULONG *Va; ULONG Pa; } GpuBig[2];     /* full-size pictures of the GPU test (GpuReserve) */
     T550_SPMI_PERIPH Rtc;           /* PM8916 RTC 0x06000 (misc.c, read only) */
     T550_SPMI_PERIPH Pon;           /* PM8916 PON 0x00800 (PS_HOLD reset type) */
     T550_MMIO        Usb;           /* 0x078D9000: USB controller (port watch, PHY settings) */
@@ -425,6 +425,8 @@ VOID     UsbWatchStart(_Inout_ PPLAT P);
 VOID     UsbWatchStop(_Inout_ PPLAT P);
 VOID     UsbRelease(_Inout_ PPLAT P);
 VOID     UsbStatus(_Inout_ PPLAT P, _Inout_ T550_TEXT *T);
+VOID     GpuReserve(_Inout_ PPLAT P);
+VOID     GpuRelease(_Inout_ PPLAT P);
 BOOLEAN  RtcRead(_Inout_ PPLAT P, _Out_ ULONG *Seconds);
 VOID     MiscStatus(_Inout_ PPLAT P, _Inout_ T550_TEXT *T);
 

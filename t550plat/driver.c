@@ -132,6 +132,7 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     P->Device = dev;
     KeInitializeGuardedMutex(&P->Lock);
     T550LogInit(&P->Log);
+    GpuReserve(P);
     P->WinMode = WINMODE_UNKNOWN;
     P->SaverOn = -1;
     P->PlanKind = -1;
@@ -207,6 +208,7 @@ static VOID PlatCleanup(WDFOBJECT Object)
     PPLAT P = PlatGet((WDFDEVICE)Object);
 
     PowerSettingsUnregister(P);
+    GpuRelease(P);
     if (P->ShutdownRegistered) {
         IoUnregisterShutdownNotification(WdfDeviceWdmGetDeviceObject((WDFDEVICE)Object));
         P->ShutdownRegistered = FALSE;

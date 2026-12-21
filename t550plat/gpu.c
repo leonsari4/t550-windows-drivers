@@ -485,19 +485,49 @@ C_ASSERT(DRAW_VARIANTS <= SPEED_SLOT);
 #define DRAW_PICTURE        2           /* variant "picture" */
 
 /*
- * part 6b: a whole 1024 x 768 picture, filled and copied, at speed Sp.  Big: guard page, source, guard page, target,
- * guard page.  Every pixel of the source is different (an odd factor is a bijection modulo 2^24).
+ * part 6b: a whole 1024 x 768 picture, filled and copied, at speed Sp.  P->GpuBig[0] = source, [1] = target, each
+ * with a guard page before and after it.  Every pixel of the source is different (an odd factor is a bijection modulo 2^24).
  */
 #define BIG_BYTES           (BIG_W * BIG_H * 4)
-#define BIG_SRC             0x1000
-#define BIG_DST             (BIG_SRC + BIG_BYTES + 0x1000)
-#define BIG_ALLOC           (BIG_DST + BIG_BYTES + 0x1000)
+#define BIG_START           0x1000
+#define BIG_ONE             (BIG_START + BIG_BYTES + 0x1000)
 #define BIG_PIXEL(i)        (0xFF000000 | (((i) * 0x9E3779 + 0x1234) & 0xFFFFFF))
 C_ASSERT(BIG_W * BIG_H < (1 << 24) && ARRAYSIZE(s_BigVar) == GPU_BIGS);
 
-static BOOLEAN GpuBig(GPU_TEST *G, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG *N, ULONG Sp)
+/* two pieces of 3 MB; reserved at the start of Windows, later there is rarely that much in one piece (1.0.32) */
+VOID GpuReserve(PPLAT P)
 {
-    volatile ULONG *fence = Mem + FENCE_OFF / 4, *big = G->BigVa, *dst = big + BIG_DST / 4;
+    PHYSICAL_ADDRESS lo, hi, edge;
+    ULONG            i;
+
+    lo.QuadPart = 0;
+    hi.QuadPart = 0xFFFFFFFF;
+    edge.QuadPart = 0;
+    for (i = 0; i < 2; i++) {
+        if (P->GpuBig[i].Va == NULL) {
+            P->GpuBig[i].Va = (volatile ULONG *)MmAllocateContiguousMemorySpecifyCache(BIG_ONE, lo, hi, edge, MmNonCached);
+            P->GpuBig[i].Pa = P->GpuBig[i].Va != NULL ? MmGetPhysicalAddress((PVOID)P->GpuBig[i].Va).LowPart : 0;
+        }
+    }
+}
+
+/* driver unload; a GPU that could not be stopped may still use the memory, then it is never given back */
+VOID GpuRelease(PPLAT P)
+{
+    ULONG i;
+
+    for (i = 0; i < 2 && !P->Gpu.LeftOn; i++) {
+        if (P->GpuBig[i].Va != NULL) {
+            MmFreeContiguousMemorySpecifyCache((PVOID)P->GpuBig[i].Va, BIG_ONE, MmNonCached);
+            P->GpuBig[i].Va = NULL;
+        }
+    }
+}
+
+static BOOLEAN GpuBig(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG *N, ULONG Sp)
+{
+    GPU_TEST       *G = &P->Gpu;
+    volatile ULONG *fence = Mem + FENCE_OFF / 4, *dst = P->GpuBig[1].Va + BIG_START / 4;
     ULONG           b, i, k, n = *N, start, base, want, v;
     ULONGLONG       t0;
 
@@ -515,7 +545,8 @@ static BOOLEAN GpuBig(GPU_TEST *G, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa
         for (k = 0; k < s_BigVar[b].NPatch; k++) {
             const DRAW_PATCH *pt = &s_BigVar[b].Patch[k];
 
-            base = pt->Offset == DRAW_AT_DST ? G->BigPa + BIG_DST : pt->Offset == DRAW_AT_SRC ? G->BigPa + BIG_SRC :
+            base = pt->Offset == DRAW_AT_DST ? P->GpuBig[1].Pa + BIG_START :
+                   pt->Offset == DRAW_AT_SRC ? P->GpuBig[0].Pa + BIG_START :
                    Pa + DRAW_OFF + pt->Offset;
             Mem[start + pt->Index] = (base >> pt->Shr) | pt->Or;
         }
@@ -545,10 +576,11 @@ static BOOLEAN GpuBig(GPU_TEST *G, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa
                 G->BigBadWant = want;
             }
         }
-        for (i = 0; i < 0x1000 / 4; i++) {                      /* the three guard pages */
-            if (big[i] != VAL_GUARD || big[(BIG_DST - 0x1000) / 4 + i] != VAL_GUARD ||
-                big[(BIG_DST + BIG_BYTES) / 4 + i] != VAL_GUARD) {
-                G->BigStray++;
+        for (k = 0; k < 2; k++) {                               /* the four guard pages */
+            for (i = 0; i < 0x1000 / 4; i++) {
+                if (P->GpuBig[k].Va[i] != VAL_GUARD || P->GpuBig[k].Va[(BIG_START + BIG_BYTES) / 4 + i] != VAL_GUARD) {
+                    G->BigStray++;
+                }
             }
         }
         if (G->BigBad[Sp][b] == 0 && G->BigStray == 0) {
@@ -671,7 +703,7 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
             break;
         }
         G->SpeedGood |= 1u << i;
-        if (var == DRAW_PICTURE && G->BigVa != NULL && !GpuBig(G, Gpu, Mem, Pa, &n, i)) {
+        if (var == DRAW_PICTURE && G->BigPa[1] != 0 && !GpuBig(P, Gpu, Mem, Pa, &n, i)) {
             GpuDebug(G, Gpu, n);
             G->SpeedStop = "the GPU did not finish a full-size picture";
             break;
@@ -865,17 +897,15 @@ VOID GpuTest(PPLAT P, const ULONG *Pm4, const ULONG *Pfp)
         }
     }
     if (NT_SUCCESS(s) && G->Part2) {                            /* for test 6; without it the other tests still run */
-        PHYSICAL_ADDRESS lo, hi, edge;
-
-        lo.QuadPart = 0;
-        hi.QuadPart = 0xFFFFFFFF;
-        edge.QuadPart = 0;
-        G->BigVa = (volatile ULONG *)MmAllocateContiguousMemorySpecifyCache(BIG_ALLOC, lo, hi, edge, MmNonCached);
-        if (G->BigVa != NULL) {
-            G->BigPa = MmGetPhysicalAddress((PVOID)G->BigVa).LowPart;
-            for (i = 0; i < BIG_ALLOC / 4; i++) {
-                G->BigVa[i] = (i >= BIG_SRC / 4 && i < (BIG_SRC + BIG_BYTES) / 4) ? BIG_PIXEL(i - BIG_SRC / 4) : VAL_GUARD;
+        GpuReserve(P);
+        if (P->GpuBig[0].Va != NULL && P->GpuBig[1].Va != NULL) {
+            for (i = 0; i < BIG_ONE / 4; i++) {
+                P->GpuBig[0].Va[i] = (i >= BIG_START / 4 && i < (BIG_START + BIG_BYTES) / 4) ?
+                                     BIG_PIXEL(i - BIG_START / 4) : VAL_GUARD;
+                P->GpuBig[1].Va[i] = VAL_GUARD;
             }
+            G->BigPa[0] = P->GpuBig[0].Pa;
+            G->BigPa[1] = P->GpuBig[1].Pa;
         }
     }
     if (!NT_SUCCESS(s)) {
@@ -974,7 +1004,6 @@ VOID GpuTest(PPLAT P, const ULONG *Pm4, const ULONG *Pfp)
         G->RunOk = FALSE;
         GpuFail(P, "the GPU did not stop, it stays on until Windows restarts", G->DbgHalt);
         mem = NULL;             /* the GPU may still write there: never give it back */
-        G->BigVa = NULL;
         goto unmap;
     }
 
@@ -1005,10 +1034,6 @@ undo:
         G->EndGdsc = T550Rd(&gcc, OXILI_GDSC);
     }
 unmap:
-    if (G->BigVa != NULL) {
-        MmFreeContiguousMemorySpecifyCache((PVOID)G->BigVa, BIG_ALLOC, MmNonCached);
-        G->BigVa = NULL;
-    }
     if (mem != NULL) {
         MmFreeContiguousMemorySpecifyCache((PVOID)mem, MEM_BYTES, MmNonCached);
     }
@@ -1113,14 +1138,14 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
                  "fs %08x\r\n", G->DrawRegs[0], G->DrawRegs[1], G->DrawRegs[2], G->DrawRegs[3], G->DrawRegs[4],
                  G->DrawRegs[5], G->DrawRegs[6], G->DrawRegs[7]);
     }
-    if (G->SpeedTried && G->BigPa == 0) {
-        T550Text(T, "GPU test 6     : not run: Windows had no 6 MB of memory in one piece (restart and test again)\r\n");
+    if (G->SpeedTried && G->BigPa[1] == 0) {
+        T550Text(T, "GPU test 6     : not run: Windows had no 2 x 3 MB of memory in one piece each (restart and test again)\r\n");
     } else if (G->SpeedTried) {
         ULONG sp, b, us;
 
-        T550Text(T, "GPU test 6     : %s (right: %02x of %02x), stray writes %u, memory at %08x\r\n",
+        T550Text(T, "GPU test 6     : %s (right: %02x of %02x), stray writes %u, memory at %08x %08x\r\n",
                  G->BigGood == BIG_ALL ? "PASSED, the GPU fills and copies whole screens" :
-                 G->BigRan[0] == 0 ? "not run" : "failed", G->BigGood, BIG_ALL, G->BigStray, G->BigPa);
+                 G->BigRan[0] == 0 ? "not run" : "failed", G->BigGood, BIG_ALL, G->BigStray, G->BigPa[0], G->BigPa[1]);
         for (sp = 0; sp < GPU_SPEEDS; sp++) {
             for (b = 0; b < GPU_BIGS; b++) {
                 if ((G->BigRan[sp] >> b) & 1) {

@@ -79,7 +79,7 @@ VOID MiscStatus(PPLAT P, T550_TEXT *T)
     ULONG            sec, cfg, m, n, apps, ahb, khz, hc, clk, ctl2, div, uv = 0;
 
     if (RtcRead(P, &sec)) {
-        T550Text(T, "Clock chip     : %u s\r\n", sec);
+        T550Text(T, "Clock chip     : %u s, owner EE%u (0 = this processor, it may be set)\r\n", sec, P->Rtc.Owner);
     } else {
         T550Text(T, "Clock chip     : not running or not readable\r\n");
     }
