@@ -34,10 +34,10 @@ def draw(prim, vis, count):
 V = r.val
 f = lambda x: struct.unpack('<I', struct.pack('<f', x))[0]
 PVT = lambda s: 'SP_%s_PVT_MEM_PARAM_REG' % s if 'SP_%s_PVT_MEM_PARAM_REG' % s in r.regs else 'SP_%s_PVT_MEM_PARAM' % s
-def build(clip_off, vs2, tse):
+def build(clip_off, VSN, tse):
     global out, notes, patch, ADDR, CTR_REGS
     out, notes, patch, ADDR = [], [], {}, {}
-    VSN = 'VS2' if vs2 else 'VS'
+    VS_LEN, VS_REGS, VS_POS, VS_IN = VSDEF[VSN][1:]     # instrlen, full registers used, position out, input in
     # ---- fd3_emit_restore
     wfi()
     pkt3('CP_INVALIDATE_STATE', 0x7FFF)
@@ -103,7 +103,7 @@ def build(clip_off, vs2, tse):
     pkt0('GRAS_CL_VPORT_XOFFSET', f(W / 2 - 0.5), f(W / 2), f(H / 2 - 0.5), f(H / 2), f(0.0), f(1.0))
     pkt0('RB_Z_CLAMP_MIN', 0, 0xFFFFFF)
     # ---- fd3_program_emit: VS = "end" (position arrives in r0 and leaves from r0), FS = four movs of constants into r0
-    VS_LEN, FS_LEN = (2 if vs2 else 1), 2                                       # instrlen, units of 4 instructions
+    FS_LEN = 2                                                                  # instrlen, units of 4 instructions
     pkt0('HLSQ_CONTROL_0_REG',
          V('HLSQ_CONTROL_0_REG', FSTHREADSIZE='FOUR_QUADS', FSSUPERTHREADENABLE=1, CONSTMODE=0, SPSHADERRESTART=1, SPCONSTFULLUPDATE=1),
          V('HLSQ_CONTROL_1_REG', VSTHREADSIZE='TWO_QUADS', VSSUPERTHREADENABLE=1, FRAGCOORDXYREGID=U, FRAGCOORDZWREGID=U),
@@ -114,10 +114,10 @@ def build(clip_off, vs2, tse):
     pkt0('SP_SP_CTRL_REG', V('SP_SP_CTRL_REG', CONSTMODE=0, SLEEPMODE=1, L0MODE=0))
     pkt0('SP_VS_LENGTH_REG', V('SP_VS_LENGTH_REG', SHADERLENGTH=VS_LEN))
     pkt0('SP_VS_CTRL_REG0',
-         V('SP_VS_CTRL_REG0', THREADMODE='MULTI', INSTRBUFFERMODE='BUFFER', HALFREGFOOTPRINT=0, FULLREGFOOTPRINT=(2 if vs2 else 1),
+         V('SP_VS_CTRL_REG0', THREADMODE='MULTI', INSTRBUFFERMODE='BUFFER', HALFREGFOOTPRINT=0, FULLREGFOOTPRINT=VS_REGS,
            THREADSIZE='TWO_QUADS', SUPERTHREADMODE=1, LENGTH=VS_LEN),
          V('SP_VS_CTRL_REG1', CONSTLENGTH=0, INITIALOUTSTANDING=4, CONSTMAXID=0),
-         V('SP_VS_PARAM_REG', POSREGID=(4 if vs2 else 0), PSIZEREGID=U, TOTALVSOUTVAR=0))
+         V('SP_VS_PARAM_REG', POSREGID=VS_POS, PSIZEREGID=U, TOTALVSOUTVAR=0))
     pkt0('SP_VS_OBJ_OFFSET_REG', V('SP_VS_OBJ_OFFSET_REG', CONSTOBJECTOFFSET=0, SHADEROBJOFFSET=0), VSN)
     pkt0(PVT('VS'), 0, 0, 0)
     pkt0('SP_FS_LENGTH_REG', V('SP_FS_LENGTH_REG', SHADERLENGTH=FS_LEN))
@@ -152,7 +152,7 @@ def build(clip_off, vs2, tse):
     pkt0('VFD_FETCH0_INSTR_0', V('VFD_FETCH0_INSTR_0', FETCHSIZE=15, BUFSTRIDE=16, SWITCHNEXT=0, INDEXCODE=0, STEPRATE=1), 'VBO')
     pkt0('VFD_DECODE_INSTR0' if 'VFD_DECODE_INSTR0' in r.regs else [k for k in r.regs if k.startswith('VFD_DECODE')][0],
          V([k for k in r.regs if k.startswith('VFD_DECODE')][0], CONSTFILL=1, WRITEMASK=0xF, FORMAT='VFMT_32_32_32_32_FLOAT',
-           SWAP='XYZW', REGID=0, SHIFTCNT=16, LASTCOMPVALID=1))
+           SWAP='XYZW', REGID=VS_IN, SHIFTCNT=16, LASTCOMPVALID=1))
     pkt0('VFD_CONTROL_0', V('VFD_CONTROL_0', TOTALATTRTOVS=4, PACKETSIZE=2, STRMDECINSTRCNT=1, STRMFETCHINSTRCNT=1),
          V('VFD_CONTROL_1', MAXSTORAGE=1, REGID4VTX=U, REGID4INST=U))
     pkt0('VFD_VS_THREADING_THRESHOLD', V('VFD_VS_THREADING_THRESHOLD', REGID_THRESHOLD=15, REGID_VTXCNT=U))
@@ -202,20 +202,40 @@ def mov_imm(dst, val):
 def mov_reg(dst, src):
     return [src, 0x20044000 | dst]              # mov.f32f32 r(dst), r(src): same fields, bits 53-54 = 00 (gpr source)
 END, NOP = [0, 0x03000000], [0, 0]
-vs = END + NOP * 7                                          # 1 instruction: instrlen 1, padded like ir3
-vs2 = mov_reg(4, 0) + mov_reg(5, 1) + mov_reg(6, 2) + mov_reg(7, 3) + END + NOP * 7     # r1 = r0; 5: instrlen 2
-fs = mov_imm(0, 1.0) + mov_imm(1, 0.0) + mov_imm(2, 0.0) + mov_imm(3, 1.0) + END + NOP * 7
+def pad(code):                                  # 7 NOPs after the code, as 1.0.22-1.0.25 (ir3 needs >= 4 and whole units)
+    n = len(code) // 2
+    units = (n + 3) // 4
+    assert units * 4 <= n + 7
+    return code + NOP * 7, units
+# vertex shaders: name -> (code, highest full register used (r0 = 0, r1 = 1), position regid, input regid); regid = 4n + c
+_vs = {
+    'VS':  (END, 0, 0, 0),                                                      # position = input, in r0
+    'VS2': (mov_reg(4, 0) + mov_reg(5, 1) + mov_reg(6, 2) + mov_reg(7, 3) + END, 1, 4, 0),          # r1 = r0
+    'VSC': (mov_imm(0, 0.25) + mov_imm(1, 0.25) + mov_imm(2, 0.0) + mov_imm(3, 1.0) + END, 0, 0, 0),  # fixed
+    'VSH': (mov_reg(4, 0) + mov_reg(5, 1) + mov_imm(6, 0.0) + mov_imm(7, 1.0) + END, 1, 4, 0),       # x y in, z w fixed
+    'VSR': (END, 1, 4, 4),                                                      # input delivered to r1, read from r1
+}
+VSDEF = {}                                      # name -> (words, instrlen, FULLREGFOOTPRINT, POSREGID, decode REGID)
+for k, (code, top, pos, inp) in _vs.items():
+    words, units = pad(code)
+    assert pos // 4 <= top and inp // 4 <= top
+    VSDEF[k] = (words, units, top + 1, pos, inp)
+fs, FS_UNITS = pad(mov_imm(0, 1.0) + mov_imm(1, 0.0) + mov_imm(2, 0.0) + mov_imm(3, 1.0) + END)
+assert FS_UNITS == 2 and VSDEF['VS'][0] == END + NOP * 7 and VSDEF['VS2'][0] == _vs['VS2'][0] + NOP * 7   # as 1.0.25
 quad = [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
 vbo = sum(([f(x), f(y), f(0.0), f(1.0)] for x, y in quad), [])
 st = r.enums['adreno_state_type']['ST_SHADER']
-# where things lie, from the start of the drawing area (bytes)
-OFF = {'VS': 0x000, 'VS2': 0x080, 'FS': 0x100, 'VBO': 0x200, 'TARGET': 0x1000}
-assert OFF['VS'] + len(vs) * 4 <= OFF['VS2'] and OFF['VS2'] + len(vs2) * 4 <= OFF['FS']
-assert OFF['FS'] + len(fs) * 4 <= OFF['VBO'] and OFF['VBO'] + len(vbo) * 4 <= OFF['TARGET']
+# where things lie, from the start of the drawing area (bytes); every piece is copied in and checked afterwards
+OFF = {'VS': 0x000, 'VS2': 0x080, 'FS': 0x100, 'VBO': 0x200, 'VSC': 0x300, 'VSH': 0x380, 'VSR': 0x400, 'TARGET': 0x1000}
+PIECES = [(k, VSDEF[k][0]) for k in VSDEF] + [('FS', fs), ('VBO', vbo)]
+_sp = sorted((OFF[k], OFF[k] + len(w) * 4, k) for k, w in PIECES) + [(OFF['TARGET'], OFF['TARGET'], 'TARGET')]
+assert all(a[1] <= b[0] for a, b in zip(_sp, _sp[1:])), _sp
 # how each address goes into its register: right shift = shr - low of its address field (no field = the plain address).
 # Second, independent source: the shift freedreno's OUT_RELOC uses for the same register (fd3_gmem.c emit_mrt: -1,
 # fd3_program.c OBJ_START / CP_LOAD_STATE: 0, fd3_emit.c VFD_FETCH: 0).  Both must agree, or nothing is generated.
-MESA_SHIFT = {'TARGET': -1, 'VS': 0, 'VS2': 0, 'FS': 0, 'VS_LOAD': 0, 'VS2_LOAD': 0, 'FS_LOAD': 0, 'VBO': 0}
+MESA_SHIFT = {'TARGET': -1, 'FS': 0, 'FS_LOAD': 0, 'VBO': 0}
+for k in VSDEF:
+    MESA_SHIFT[k] = MESA_SHIFT[k + '_LOAD'] = 0       # SP_VS_OBJ_START / CP_LOAD_STATE: plain address, as VS
 import xml.etree.ElementTree as _ET
 def ET_all(tag):
     return list(_ET.parse(R + '/adreno_pm4.xml').getroot().iter(rnn.NS + tag))
@@ -232,17 +252,18 @@ def addr_shr(reg):
     return int(fld.get('shr', '0')) - int(fld.get('low'))
 # the variants of part 4d: the same square; two rasterizer counters each name its reasons for dropping a triangle
 I_ = ('GRAS_TSEPERF_INPUT_PRIM', 'raster in'); O_ = ('GRAS_TSEPERF_OUTPUT_VISIBLE_PRIM', 'raster visible')
+RJ = ('GRAS_TSEPERF_TRIVAL_REJ_PRIM', 'outside view'); ZA = ('GRAS_TSEPERF_ZERO_AREA_PRIM', 'zero area')
 VARIANTS = [
-    ('as 1.0.24', False, False, [('GRAS_TSEPERF_TRIVAL_REJ_PRIM', 'outside view'), ('GRAS_TSEPERF_ZERO_AREA_PRIM', 'zero area')]),
-    ('as 1.0.24', False, False, [('GRAS_TSEPERF_CLIPPED_PRIM', 'clipped'), ('GRAS_TSEPERF_ZERO_PIXEL_PRIM', 'zero pixel')]),
-    ('as 1.0.24', False, False, [('GRAS_TSEPERF_FACENESS_CULLED_PRIM', 'culled'), ('GRAS_TSEPERF_POST_CLIP_PRIM', 'after clip')]),
-    ('clipping off', True, False, [I_, O_]),
-    ('VS copies position', False, True, [I_, O_]),
-    ('both', True, True, [I_, O_]),
+    ('as 1.0.25 (VS only ends)', False, 'VS', [RJ, ZA]),
+    ('VS writes a fixed position', False, 'VSC', [RJ, ZA]),
+    ('VS: x y from input, z w fixed', False, 'VSH', [RJ, ZA]),
+    ('input in r1, VS only ends', False, 'VSR', [RJ, ZA]),
+    ('x y from input, clipping off', True, 'VSH', [I_, O_]),
+    ('VS copies r0 to r1 (1.0.25 v4)', False, 'VS2', [RJ, ZA]),
 ]
 built = []
-for name, clip_off, use_vs2, tse in VARIANTS:
-    o_, n_, p_, a_, c_ = build(clip_off, use_vs2, tse)
+for name, clip_off, vsn, tse in VARIANTS:
+    o_, n_, p_, a_, c_ = build(clip_off, vsn, tse)
     pl = []
     for k, idx in p_.items():
         shr = addr_shr(a_[k])
@@ -277,5 +298,10 @@ with open(sys.argv[2], 'w') as o:
     for v, (name, o_, n_, pl, c_) in enumerate(built):
         o.write('    {s_DrawCmd%d, %d, s_DrawPatch%d, %d, s_DrawCtr%d, "%s"},\n' % (v, len(o_), v, len(pl), v, name))
     o.write('};\n')
-    tab('s_DrawVs', vs); tab('s_DrawVs2', vs2); tab('s_DrawFs', fs); tab('s_DrawVbo', vbo)
+    for k, w in PIECES:
+        tab('s_Draw_%s' % k, w)
+    o.write('static const struct { USHORT Offset; USHORT Words; const ULONG *Data; } s_DrawPiece[%d] = {\n' % len(PIECES))
+    for k, w in PIECES:
+        o.write('    {0x%X, %d, s_Draw_%s},\n' % (OFF[k], len(w), k))
+    o.write('};\n')
 print([(b[0], len(b[1]), [p[4] for p in b[3]]) for b in built])

@@ -39,6 +39,9 @@
  * draw (vertices, shader runs, triangles in and out of the rasterizer, quads at the output) to find the stage.
  * 1.0.24: 6 vertices fetched (96 bytes), VS ran 6, 2 triangles reach the rasterizer, 0 leave it.  1.0.25 runs
  * six variants (gpu_draw.h): three name the rasterizer's reasons, three try clipping off / a VS copying r0 to r1.
+ * 1.0.25: in every variant both triangles are "outside view" and "zero area", also with clipping off: all corners
+ * reach the rasterizer as the same point.  1.0.26 asks which link breaks: a VS writing a fixed position, a VS
+ * taking x y from the input with z w fixed, the input delivered to r1.
  *
  * Clock registers: stock kernel clock-gcc-8916.c; power domain: stock device
  * tree (0x0185901C) and gdsc.c; GPU registers: a3xx.xml (index x 4).
@@ -76,11 +79,7 @@ C_ASSERT(DRAW_VARIANTS <= 8 && DRAW_CTRS <= 20);
 #define FENCE_OFF           RING_BYTES
 #define FENCE_BYTES         0x8000      /* fence words and guard, after the ring */
 #define DRAW_OFF            (FENCE_OFF + FENCE_BYTES)
-#define DRAW_VS             (DRAW_OFF + DRAW_VS_OFF)        /* offsets: gpu_draw.h */
-#define DRAW_VS2            (DRAW_OFF + DRAW_VS2_OFF)
-#define DRAW_FS             (DRAW_OFF + DRAW_FS_OFF)
-#define DRAW_VBO            (DRAW_OFF + DRAW_VBO_OFF)
-#define DRAW_TARGET         (DRAW_OFF + DRAW_TARGET_OFF)
+#define DRAW_TARGET         (DRAW_OFF + DRAW_TARGET_OFF)    /* the picture; shaders and corners: s_DrawPiece */
 #define DRAW_BYTES          0x10000     /* shaders, vertices, picture and guard */
 #define MEM_BYTES           (RING_BYTES + FENCE_BYTES + DRAW_BYTES)  /* 128 KiB, also the alignment */
 #define VAL_FENCE2          0x7E57D4A3
@@ -308,21 +307,18 @@ static VOID GpuDrawLook(GPU_TEST *G, volatile ULONG *Mem, ULONG V)
 static VOID GpuDrawStray(GPU_TEST *G, volatile ULONG *Mem)
 {
     volatile ULONG *fence = Mem + FENCE_OFF / 4;
-    ULONG           i, want;
+    ULONG           i, k, at, want;
 
     for (i = DRAW_OFF / 4; i < MEM_BYTES / 4; i++) {
         want = VAL_GUARD;
         if (i >= DRAW_TARGET / 4 && i < (DRAW_TARGET + DRAW_H * DRAW_PITCH) / 4) {
             continue;
         }
-        if (i >= DRAW_VS / 4 && i < DRAW_VS / 4 + ARRAYSIZE(s_DrawVs)) {
-            want = s_DrawVs[i - DRAW_VS / 4];
-        } else if (i >= DRAW_VS2 / 4 && i < DRAW_VS2 / 4 + ARRAYSIZE(s_DrawVs2)) {
-            want = s_DrawVs2[i - DRAW_VS2 / 4];
-        } else if (i >= DRAW_FS / 4 && i < DRAW_FS / 4 + ARRAYSIZE(s_DrawFs)) {
-            want = s_DrawFs[i - DRAW_FS / 4];
-        } else if (i >= DRAW_VBO / 4 && i < DRAW_VBO / 4 + ARRAYSIZE(s_DrawVbo)) {
-            want = s_DrawVbo[i - DRAW_VBO / 4];
+        for (k = 0; k < ARRAYSIZE(s_DrawPiece); k++) {          /* shaders and corners: what was copied in */
+            at = (DRAW_OFF + s_DrawPiece[k].Offset) / 4;
+            if (i >= at && i < at + s_DrawPiece[k].Words) {
+                want = s_DrawPiece[k].Data[i - at];
+            }
         }
         if (Mem[i] != want && G->DrawStray++ == 0) {
             G->DrawStrayAt = i * 4;
@@ -340,7 +336,7 @@ static VOID GpuDrawStray(GPU_TEST *G, volatile ULONG *Mem)
 /*
  * part 4: draws the red square in DRAW_VARIANTS variants (gpu_draw.h), one batch each, into a picture cleared
  * before each; N = ring words used so far.  1.0.24's counters: 2 triangles reach the rasterizer, 0 come out.
- * Variants 0-2 name the rasterizer's reasons, 3-5 try clipping off and a VS that copies the position.
+ * The variants and what each one isolates: VARIANTS in tools/gpu/gen.py.
  */
 static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG N)
 {
@@ -357,17 +353,10 @@ static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULON
     }
     Step(P, GPU_DRAW);
     G->DrawTried = TRUE;
-    for (i = 0; i < ARRAYSIZE(s_DrawVs); i++) {
-        Mem[DRAW_VS / 4 + i] = s_DrawVs[i];
-    }
-    for (i = 0; i < ARRAYSIZE(s_DrawVs2); i++) {
-        Mem[DRAW_VS2 / 4 + i] = s_DrawVs2[i];
-    }
-    for (i = 0; i < ARRAYSIZE(s_DrawFs); i++) {
-        Mem[DRAW_FS / 4 + i] = s_DrawFs[i];
-    }
-    for (i = 0; i < ARRAYSIZE(s_DrawVbo); i++) {
-        Mem[DRAW_VBO / 4 + i] = s_DrawVbo[i];
+    for (k = 0; k < ARRAYSIZE(s_DrawPiece); k++) {              /* the shaders and the corners (gpu_draw.h) */
+        for (i = 0; i < s_DrawPiece[k].Words; i++) {
+            Mem[(DRAW_OFF + s_DrawPiece[k].Offset) / 4 + i] = s_DrawPiece[k].Data[i];
+        }
     }
     G->DrawPa = Pa;
     G->DrawOk = TRUE;
