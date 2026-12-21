@@ -406,6 +406,21 @@ NTSTATUS DvfsVoteMx(PPLAT P, ULONG Corner)
     return s;
 }
 
+/* CX corner (S1); the GPU test raises it for 400 MHz and puts it back to CxFloor */
+NTSTATUS DvfsVoteCx(PPLAT P, ULONG Corner)
+{
+    NTSTATUS s;
+
+    if (Corner == P->CxVote) {
+        return STATUS_SUCCESS;
+    }
+    s = VoteCorner(P, RPM_TYPE_SMPA, 1, Corner);
+    if (NT_SUCCESS(s)) {
+        P->CxVote = Corner;
+    }
+    return s;
+}
+
 /*
  * Find the lowest corner vote (starting at NORMAL) that keeps the rail at
  * or above the level it had at boot.  Votes only ever add to the RPM's

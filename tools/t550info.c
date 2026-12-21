@@ -102,6 +102,8 @@
 #define IDC_OCKHZ       114
 #define IDC_OCUV        115
 #define IDC_USBFS       116
+#define IDC_GPUOC       118     /* placeholder: GPU overclock comes later */
+#define IDC_GPUMODE     119     /* placeholder: GPU speed mode comes with the GPU driver */
 #define IDC_COPY        120
 #define IDC_SAVE        121
 #define IDC_AUTO        122
@@ -221,17 +223,17 @@ enum { C_CPU, C_BATT, C_USB, C_ROT, C_TOUCH, C_SYS, C_DRV, NCARD };
 static RECT g_CardRc[NCARD];
 
 static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BackKey,
-            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs;
-#define NLBL 9
+            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode;
+#define NLBL 11
 static HWND g_Lbl[NLBL];
 static BOOL g_OcCrashOff;   /* registry: overclock was switched off after a bad shut down */
-#define NSEC 5
+#define NSEC 6     /* 0-4 as laid out; 5 = graphics, placed between rotation and help */
 static RECT g_Sec[NSEC];
 static HWND g_Copy, g_Save, g_Auto, g_Edit;
 static WNDPROC g_ComboProc, g_TrackProc;
 
 static const wchar_t *g_SecTitle[NSEC] = {L"Processor", L"Screen and buttons", L"Battery and USB", L"Rotation",
-                                          L"Help"};
+                                          L"Help", L"Graphics (GPU)"};
 static const wchar_t *g_SecSub[NSEC] = {
     L"How fast the CPU may run. 1190 MHz is the stock maximum (Samsung's \"1.2 GHz\"); overclock allows up to "
     L"1401.6 MHz.",
@@ -239,7 +241,9 @@ static const wchar_t *g_SecSub[NSEC] = {
     L"Charging speed, the 5 V supply for USB devices on an OTG adapter, and the USB speed.",
     L"Use this if the screen turns the wrong way.",
     L"If something goes wrong: hold Volume Up while Windows starts (from the Windows logo on) and no T550 "
-    L"driver loads for that start."};
+    L"driver loads for that start.",
+    L"Not available yet: these come with the GPU driver. The GPU will follow the load like on Android, within "
+    L"Samsung's speeds (up to 400 MHz)."};
 
 static const wchar_t *g_ModeNames[] = {L"Automatic: follows the load and the Windows power mode",
                                        L"Battery saver: at most 800 MHz", L"Always the highest allowed speed",
@@ -2082,7 +2086,7 @@ static void CreateSettings(HWND P)
 {
     static const wchar_t *labels[NLBL] = {L"Speed mode", L"Speed limit", L"Brightness", L"Back touch key",
                                           L"Charging", L"Rotation fix", L"Fixed speed", L"Overclock speed",
-                                          L"Overclock voltage"};
+                                          L"Overclock voltage", L"GPU overclock", L"GPU speed mode"};
     int i;
 
     for (i = 0; i < NLBL; i++) {
@@ -2113,6 +2117,20 @@ static void CreateSettings(HWND P)
     g_Mount = Combo(P, IDC_MOUNT, g_MountNames, ARRAYSIZE(g_MountNames));
     g_Readme = Ctl(P, L"BUTTON", L"Open the README", BS_PUSHBUTTON | WS_TABSTOP, IDC_README);
     g_GpuTest = Ctl(P, L"BUTTON", L"Test the GPU", BS_PUSHBUTTON | WS_TABSTOP, IDC_GPUTEST);
+    {
+        static const wchar_t *gpuOc[] = {L"Not available yet (comes in a later version)"};
+        static const wchar_t *gpuMode[] = {L"Automatic: follows the load and the Windows power mode",
+                                           L"Battery saver: at most 200 MHz", L"Best performance: always 400 MHz",
+                                           L"Fixed speed"};
+
+        g_GpuMode = Combo(P, IDC_GPUMODE, gpuMode, ARRAYSIZE(gpuMode));   /* placeholder: shown, greyed out */
+        SendMessageW(g_GpuMode, CB_SETCURSEL, 0, 0);
+        EnableWindow(g_GpuMode, FALSE);
+
+        g_GpuOc = Combo(P, IDC_GPUOC, gpuOc, ARRAYSIZE(gpuOc));     /* placeholder: shown, greyed out */
+        SendMessageW(g_GpuOc, CB_SETCURSEL, 0, 0);
+        EnableWindow(g_GpuOc, FALSE);
+    }
 }
 
 static HDWP Place(HDWP Dw, HWND H, int X, int Y, int W, int Ht)
@@ -2168,7 +2186,7 @@ static void LayoutSettings(void)
     ctlX = cx + pad + lblW;
     ctlW = cardW - 2 * pad - lblW;
     y = m - g_Scroll[1];
-    dw = BeginDeferWindowPos(32);
+    dw = BeginDeferWindowPos(40);
 
     /* processor */
     g_Sec[0].left = cx;
@@ -2253,6 +2271,20 @@ static void LayoutSettings(void)
     g_Sec[3].bottom = y + S(4);
     y = g_Sec[3].bottom + S(12);
 
+    /* graphics: GPU speed mode and overclock, placeholders until the GPU driver */
+    g_Sec[5].left = cx;
+    g_Sec[5].right = cx + cardW;
+    g_Sec[5].top = y;
+    y += S(92);                                                 /* two-line subtitle, as help */
+    dw = Place(dw, g_Lbl[10], cx + pad, y, lblW, ctlH);
+    dw = Place(dw, g_GpuMode, ctlX, y, ctlW, S(200));
+    y += rowH;
+    dw = Place(dw, g_Lbl[9], cx + pad, y, lblW, ctlH);
+    dw = Place(dw, g_GpuOc, ctlX, y, ctlW, S(120));
+    y += rowH;
+    g_Sec[5].bottom = y + S(4);
+    y = g_Sec[5].bottom + S(12);
+
     /* help */
     g_Sec[4].left = cx;
     g_Sec[4].right = cx + cardW;
@@ -2284,7 +2316,7 @@ static void PaintSettings(HDC Dc, int W, int H)
         RoundBox(Dc, &r, S(14), COL_CARD, COL_BORDER);
         Txt(Dc, g_FSec, COL_TEXT, r.left + S(18), r.top + S(12), r.right - r.left - S(36), S(26), g_SecTitle[i],
             DT_LEFT | DT_VCENTER);
-        SetRect(&t, r.left + S(18), r.top + S(38), r.right - S(18), r.top + S(38) + (i == 4 ? S(48) : S(22)));
+        SetRect(&t, r.left + S(18), r.top + S(38), r.right - S(18), r.top + S(38) + ((i == 4 || i == 5) ? S(48) : S(22)));
         SelectObject(Dc, g_FSmall);
         SetTextColor(Dc, COL_TEXT2);
         SetBkMode(Dc, TRANSPARENT);

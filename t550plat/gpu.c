@@ -95,13 +95,14 @@ C_ASSERT(DRAW_VARIANTS <= 8 && DRAW_CTRS <= 20);
 #define PKT3(op, n)         (0xC0000000u | (((ULONG)(n) - 1) << 16) | ((ULONG)(op) << 8))
 
 enum { GPU_NEVER, GPU_MAP, GPU_POWER, GPU_CLOCKS, GPU_READ, GPU_WRITE, GPU_UNDO, GPU_FINISHED,
-       GPU_UCODE, GPU_SMMU, GPU_INIT, GPU_RUN, GPU_HALT, GPU_DRAW, GPU_STEPS };   /* order of the numbers: registry, keep */
+       GPU_UCODE, GPU_SMMU, GPU_INIT, GPU_RUN, GPU_HALT, GPU_DRAW, GPU_SPEED, GPU_STEPS };   /* order of the numbers: registry, keep */
 static const CHAR *const s_Step[] = {"not run yet", "mapping the registers", "switching the power on",
                                      "switching the clocks on", "reading the chip ID", "writing a test value",
                                      "switching everything off again", "finished",
                                      "loading the microcode", "switching the memory unit's clocks on",
                                      "starting the command processor", "running commands",
-                                     "stopping the GPU's memory access", "drawing the first picture"};
+                                     "stopping the GPU's memory access", "drawing the first picture",
+                                     "changing the GPU speed"};
 
 static BOOLEAN WaitBit(PT550_MMIO M, ULONG Off, ULONG Mask, ULONG Want, ULONG Us)
 {
@@ -341,7 +342,57 @@ static VOID GpuDrawStray(GPU_TEST *G, volatile ULONG *Mem)
  * before each; N = ring words used so far.  1.0.24's counters: 2 triangles reach the rasterizer, 0 come out.
  * The variants and what each one isolates: VARIANTS in tools/gpu/gen.py.
  */
-static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG N)
+/*
+ * one drawing: variant Var of gpu_draw.h into a cleared picture, results in slot Slot of the Draw* arrays.
+ * *N = ring words used; TRUE = the GPU finished and its end mark arrived.
+ */
+static BOOLEAN GpuDrawRun(GPU_TEST *G, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG *N, ULONG Var, ULONG Slot)
+{
+    volatile ULONG *fence = Mem + FENCE_OFF / 4;
+    const ULONG    *cmd = s_DrawVar[Var].Cmd;
+    ULONG           n = *N, start = n, i, k;
+    BOOLEAN         ok;
+
+    for (i = 0; i < DRAW_H * DRAW_PITCH / 4; i++) {             /* a clean picture for each drawing */
+        Mem[DRAW_TARGET / 4 + i] = VAL_GUARD;
+    }
+    fence[0x20] = VAL_GUARD;
+    for (i = 0; i < s_DrawVar[Var].Len; i++) {
+        Mem[n++] = cmd[i];
+    }
+    /* each address in the format of its register (1.0.22 wrote the picture address unshifted) */
+    for (k = 0; k < s_DrawVar[Var].NPatch; k++) {
+        const DRAW_PATCH *pt = &s_DrawVar[Var].Patch[k];
+
+        Mem[start + pt->Index] = ((Pa + DRAW_OFF + pt->Offset) >> pt->Shr) | pt->Or;
+    }
+    Mem[n++] = PKT3(0x46, 3);                                   /* CP_EVENT_WRITE: CACHE_FLUSH_TS, no interrupt */
+    Mem[n++] = 4;
+    Mem[n++] = Pa + FENCE_OFF + 0x80;
+    Mem[n++] = VAL_FENCE2;
+    KeMemoryBarrier();
+    for (i = 0; i < DRAW_CTRS; i++) {                           /* counters before; the selects are in the list */
+        G->DrawCtr[Slot][i] = T550Rd(Gpu, REG(s_DrawVar[Var].Ctr[i].Reg));
+    }
+    T550Wr(Gpu, REG(0x1C5), n);
+    ok = GpuIdle(G, Gpu, n, 4, 10, &G->DrawUs[Slot]);
+    G->DrawIdle = ok;
+    for (i = 0; i < DRAW_CTRS; i++) {
+        G->DrawCtr[Slot][i] = T550Rd(Gpu, REG(s_DrawVar[Var].Ctr[i].Reg)) - G->DrawCtr[Slot][i];
+    }
+    for (i = 0; i < 1000 && fence[0x20] != VAL_FENCE2; i++) {
+        T550DelayUs(10);
+    }
+    G->DrawFence = fence[0x20];
+    G->DrawGood &= ~(1u << Slot);
+    G->DrawSquare &= ~(1u << Slot);
+    GpuDrawLook(G, Mem, Slot);
+    *N = n;
+    return ok && G->DrawFence == VAL_FENCE2;
+}
+
+/* part 4: the red square in DRAW_VARIANTS variants (gpu_draw.h); N = ring words used so far, returns the new count */
+static ULONG GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG N)
 {
     GPU_TEST        *G = &P->Gpu;
     volatile ULONG  *fence = Mem + FENCE_OFF / 4;
@@ -352,7 +403,7 @@ static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULON
     }
     if (N + need > RING_DWORDS) {
         GpuFail(P, "no room in the command ring for the drawing", N);
-        return;
+        return n;
     }
     Step(P, GPU_DRAW);
     G->DrawTried = TRUE;
@@ -364,47 +415,15 @@ static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULON
     G->DrawPa = Pa;
     G->DrawOk = TRUE;
     for (var = 0; var < DRAW_VARIANTS && G->DrawOk; var++) {
-        const ULONG *cmd = s_DrawVar[var].Cmd;
-        ULONG        start = n;
-
-        for (i = 0; i < DRAW_H * DRAW_PITCH / 4; i++) {         /* a clean picture for each variant */
-            Mem[DRAW_TARGET / 4 + i] = VAL_GUARD;
-        }
-        fence[0x20] = VAL_GUARD;
-        for (i = 0; i < s_DrawVar[var].Len; i++) {
-            Mem[n++] = cmd[i];
-        }
-        /* each address in the format of its register (1.0.22 wrote the picture address unshifted) */
-        for (k = 0; k < s_DrawVar[var].NPatch; k++) {
-            const DRAW_PATCH *pt = &s_DrawVar[var].Patch[k];
-
-            Mem[start + pt->Index] = ((Pa + DRAW_OFF + pt->Offset) >> pt->Shr) | pt->Or;
-        }
-        Mem[n++] = PKT3(0x46, 3);                               /* CP_EVENT_WRITE: CACHE_FLUSH_TS, no interrupt */
-        Mem[n++] = 4;
-        Mem[n++] = Pa + FENCE_OFF + 0x80;
-        Mem[n++] = VAL_FENCE2;
-        KeMemoryBarrier();
-        for (i = 0; i < DRAW_CTRS; i++) {                       /* counters before; the selects are in the list */
-            G->DrawCtr[var][i] = T550Rd(Gpu, REG(s_DrawVar[var].Ctr[i].Reg));
-        }
-        T550Wr(Gpu, REG(0x1C5), n);
-        G->DrawOk = GpuIdle(G, Gpu, n, 4, 10, &G->DrawUs[var]);
-        for (i = 0; i < DRAW_CTRS; i++) {
-            G->DrawCtr[var][i] = T550Rd(Gpu, REG(s_DrawVar[var].Ctr[i].Reg)) - G->DrawCtr[var][i];
-        }
-        for (i = 0; i < 1000 && fence[0x20] != VAL_FENCE2; i++) {
-            T550DelayUs(10);
-        }
-        G->DrawFence = fence[0x20];
+        G->DrawOk = GpuDrawRun(G, Gpu, Mem, Pa, &n, var, var);
         G->DrawVariants = var + 1;
-        GpuDrawLook(G, Mem, var);
         if (!G->DrawOk) {
             GpuDebug(G, Gpu, n);
-            GpuFail(P, "the GPU did not finish the drawing", G->DbgStatus);
-        } else if (G->DrawFence != VAL_FENCE2) {
-            G->DrawOk = FALSE;
-            GpuFail(P, "the drawing's end mark did not arrive", G->DrawFence);
+            if (G->DrawIdle) {                                  /* finished, but no end mark */
+                GpuFail(P, "the drawing's end mark did not arrive", G->DrawFence);
+            } else {
+                GpuFail(P, "the GPU did not finish the drawing", G->DbgStatus);
+            }
         }
     }
     GpuDebug(G, Gpu, n);
@@ -420,9 +439,158 @@ static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULON
         GpuFail(P, G->DrawSquare ? "the square has the wrong colour" : "no variant drew the 16 x 16 square",
                 G->DrawSquare);
     }
+    return n;
 }
 
-static VOID GpuCommands(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa)
+/*
+ * part 5: the GPU at Samsung's speeds (stock gfx3d table, clock-gcc-8916.c), each measured and drawn at.
+ * Only speeds from GPLL0 AUX (800 MHz, already running): no PLL is set up here.  CX as the stock table says:
+ * up to 200 MHz LOW, 266.67 NOMINAL (held anyway), 400 HIGH = corner SUPER_TURBO (vdd_corner[] there), requested before the clock goes up.
+ */
+static const struct { ULONG Khz; ULONG Div; ULONG Corner; } s_Speed[GPU_SPEEDS] = {
+    {200000, 4, RPM_CORNER_SVS_SOC}, {266670, 3, RPM_CORNER_NORMAL}, {400000, 2, RPM_CORNER_SUPER_TURBO}};
+#define GCC_GPLL0_PHYS      0x01821000ULL
+#define   GPLL0_STATUS      0x01C       /* bit 17: active */
+#define APCS_GPLL_ENA_VOTE  0x000       /* in the page at GCC_SMMU_PHYS (0x01845000); bit 0: GPLL0 */
+#define SRC_GPLL0_AUX       3           /* gpll0_aux_source_val */
+#define SPEED_SLOT          7           /* Draw* slot used for the drawings at each speed */
+C_ASSERT(DRAW_VARIANTS <= SPEED_SLOT);
+
+/* GPU core clock in kHz, from RBBM_PERFCTR_RBBM_0 (countable 0, always on) against Windows' clock over ~1 ms */
+static ULONG GpuMeasureKhz(PT550_MMIO Gpu)
+{
+    KIRQL     old;
+    ULONGLONG t0, t1;
+    ULONG     c0, c1;
+
+    T550Wr(Gpu, REG(0x86), 0);                                  /* RBBM_PERFCOUNTER0_SELECT: RBBM_ALAWYS_ON */
+    T550DelayUs(5);
+    KeRaiseIrql(DISPATCH_LEVEL, &old);                          /* no thread switch between counter and clock */
+    c0 = T550Rd(Gpu, REG(0x92));
+    t0 = T550NowUs();
+    do {
+        t1 = T550NowUs();
+    } while (t1 - t0 < 1000);
+    c1 = T550Rd(Gpu, REG(0x92));
+    KeLowerIrql(old);
+    return (ULONG)((ULONGLONG)(c1 - c0) * 1000 / (t1 - t0));   /* 32-bit counter: 1 ms at 400 MHz fits */
+}
+
+/* switches the core clock: Cfg into GFX3D_CFG, then update; TRUE = taken */
+static BOOLEAN GpuSetClock(PT550_MMIO Gcc, ULONG Cfg)
+{
+    T550Wr(Gcc, GFX3D_CFG, Cfg);
+    T550Wr(Gcc, GFX3D_CMD, T550Rd(Gcc, GFX3D_CMD) | 1);
+    return WaitBit(Gcc, GFX3D_CMD, 1, 0, 500) && (T550Rd(Gcc, GFX3D_CFG) & CFG_FIELDS) == (Cfg & CFG_FIELDS);
+}
+
+static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG N)
+{
+    GPU_TEST  *G = &P->Gpu;
+    T550_MMIO  pll = {0};
+    ULONG      n = N, i, cfg0, vote = 0, cx = 0, stray;
+    BOOLEAN    voted = FALSE, cxUp = FALSE;
+
+    if (N + GPU_SPEEDS * (s_DrawVar[0].Len + 4) > RING_DWORDS) {
+        G->SpeedStop = "no room in the command ring";
+        return;
+    }
+    Step(P, GPU_SPEED);
+    G->SpeedTried = TRUE;
+    cfg0 = T550Rd(Gcc, GFX3D_CFG);
+    G->SpeedBaseKhz = GpuMeasureKhz(Gpu);
+    if (!NT_SUCCESS(T550MmioMap(&pll, GCC_GPLL0_PHYS, 0x1000))) {
+        G->SpeedStop = "PLL registers not mapped";
+        return;
+    }
+    G->SpeedPll = T550Rd(&pll, GPLL0_STATUS);
+    T550MmioUnmap(&pll);
+    if (!(G->SpeedPll & (1u << 17))) {
+        G->SpeedStop = "the 800 MHz PLL is not running";
+        return;
+    }
+    vote = T550Rd(Smmu, APCS_GPLL_ENA_VOTE);
+    G->SpeedPllVote = vote;
+    if (!(vote & 1)) {
+        T550Wr(Smmu, APCS_GPLL_ENA_VOTE, vote | 1);             /* our vote, as the stock gpll0_aux clock */
+        voted = TRUE;
+    }
+    stray = G->DrawStray;
+    for (i = 0; i < GPU_SPEEDS; i++) {
+        ULONG want = (cfg0 & ~CFG_FIELDS) | (SRC_GPLL0_AUX << 8) | (2 * s_Speed[i].Div - 1);
+        ULONG k = s_Speed[i].Khz;
+
+        if (s_Speed[i].Corner > P->CxVote) {
+            NTSTATUS s;
+
+            KeAcquireGuardedMutex(&P->Lock);
+            s = (P->Rpm.Ready && P->CxFloor != 0) ? DvfsVoteCx(P, s_Speed[i].Corner) : STATUS_NOT_SUPPORTED;
+            KeStallExecutionProcessor(200);
+            cx = PmicSmpsUv(&P->S1, NULL);
+            KeReleaseGuardedMutex(&P->Lock);
+            cxUp = TRUE;
+            G->SpeedCxUv[i] = cx;
+            if (!NT_SUCCESS(s) || cx <= G->SpeedCxUv[0] || cx == 0) {
+                G->SpeedStop = "the CX voltage did not go up for this speed";
+                break;
+            }
+        } else {
+            KeAcquireGuardedMutex(&P->Lock);
+            G->SpeedCxUv[i] = PmicSmpsUv(&P->S1, NULL);
+            KeReleaseGuardedMutex(&P->Lock);
+        }
+        G->SpeedN = i + 1;
+        if (!GpuSetClock(Gcc, want)) {
+            G->SpeedCfg[i] = T550Rd(Gcc, GFX3D_CFG);
+            G->SpeedStop = "the clock did not take the setting";
+            break;
+        }
+        G->SpeedCfg[i] = T550Rd(Gcc, GFX3D_CFG);
+        G->SpeedKhz[i] = GpuMeasureKhz(Gpu);
+        if (G->SpeedKhz[i] < k - k / 20 || G->SpeedKhz[i] > k + k / 20) {
+            G->SpeedStop = "the measured speed is not the set one";
+            break;
+        }
+        if (!GpuDrawRun(G, Gpu, Mem, Pa, &n, 0, SPEED_SLOT)) {
+            GpuDebug(G, Gpu, n);
+            G->SpeedStop = "the GPU did not finish the drawing at this speed";
+            break;
+        }
+        G->SpeedUs[i] = G->DrawUs[SPEED_SLOT];
+        G->SpeedPix[i] = G->DrawPixels[SPEED_SLOT];
+        if (!(G->DrawGood & (1u << SPEED_SLOT))) {
+            G->SpeedStop = "the square was not right at this speed";
+            break;
+        }
+        G->SpeedGood |= 1u << i;
+    }
+    G->DrawGood &= ~(1u << SPEED_SLOT);
+    G->DrawSquare &= ~(1u << SPEED_SLOT);
+    /* back to the crystal, then the votes as they were */
+    if (!GpuSetClock(Gcc, cfg0 & ~CFG_FIELDS)) {
+        G->SpeedStop = "the clock did not go back to 19.2 MHz";
+        cxUp = FALSE;                                           /* may still run fast: leave the voltage up */
+    }
+    G->SpeedEndKhz = GpuMeasureKhz(Gpu);
+    if (cxUp) {
+        KeAcquireGuardedMutex(&P->Lock);
+        (VOID)DvfsVoteCx(P, P->CxFloor);
+        KeStallExecutionProcessor(200);
+        G->SpeedCxEndUv = PmicSmpsUv(&P->S1, NULL);
+        KeReleaseGuardedMutex(&P->Lock);
+    }
+    if (voted) {
+        T550Wr(Smmu, APCS_GPLL_ENA_VOTE, vote);
+    }
+    (Mem + FENCE_OFF / 4)[0x20] = VAL_GUARD;
+    GpuDrawStray(G, Mem);
+    if (G->DrawStray != stray && G->SpeedStop == NULL) {
+        G->SpeedStop = "the GPU wrote outside the picture";
+        G->SpeedGood = 0;
+    }
+}
+
+static VOID GpuCommands(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa)
 {
     static const ULONG me[] = {0x3F7, 0, 0, 0, 0x80, 0x100, 0x180, 0x6600, 0x150, 0x14E, 0x154, 1, 0, 0, 0, 0, 0};
     GPU_TEST          *G = &P->Gpu;
@@ -509,7 +677,10 @@ static VOID GpuCommands(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa)
     T550Wr(Gpu, REG(0x1C5), n);
     G->Run3Ok = GpuIdle(G, Gpu, n, 3, 200, &G->Run3Us) && T550Rd(Gpu, CP_SCRATCH0 + 8) == VAL_SCRATCH;
     if (G->Run3Ok) {
-        GpuDraw(P, Gpu, Mem, Pa, n);
+        n = GpuDraw(P, Gpu, Mem, Pa, n);
+        if (G->DrawOk && (G->DrawGood & 1)) {
+            GpuSpeed(P, Gcc, Smmu, Gpu, Mem, Pa, n);
+        }
     }
 }
 
@@ -669,7 +840,7 @@ VOID GpuTest(PPLAT P, const ULONG *Pm4, const ULONG *Pfp)
         }
     }
     Step(P, GPU_INIT);
-    GpuCommands(P, &gpu, mem, pa);
+    GpuCommands(P, &gcc, &smmu, &gpu, mem, pa);
     if (!GpuHalt(P, &gpu)) {
         G->LeftOn = TRUE;
         G->RunOk = FALSE;
@@ -722,6 +893,10 @@ unmap:
     }
     if (G->DrawOk && G->DrawGood != 0) {
         T550Log(&P->Log, "GPU test 3 passed: red square drawn in variant(s) %02x", G->DrawGood);
+    }
+    if (G->SpeedTried) {
+        T550Log(&P->Log, "GPU test 4: speeds ok %x of %u%s%s", G->SpeedGood, GPU_SPEEDS, G->SpeedStop ? ", stopped: " : "",
+                G->SpeedStop ? G->SpeedStop : "");
     }
 }
 
@@ -796,6 +971,23 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
         T550Text(T, "GPU draw state : mode %08x format %08x picture %08x size %08x scissor %08x vertices %08x vs %08x "
                  "fs %08x\r\n", G->DrawRegs[0], G->DrawRegs[1], G->DrawRegs[2], G->DrawRegs[3], G->DrawRegs[4],
                  G->DrawRegs[5], G->DrawRegs[6], G->DrawRegs[7]);
+    }
+    if (G->SpeedTried) {
+        ULONG i;
+
+        if (G->SpeedGood == (1u << GPU_SPEEDS) - 1 && G->SpeedStop == NULL) {
+            T550Text(T, "GPU test 4     : PASSED, the GPU runs and draws at all %u speeds up to %u MHz\r\n", GPU_SPEEDS,
+                     s_Speed[GPU_SPEEDS - 1].Khz / 1000);
+        } else {
+            T550Text(T, "GPU test 4     : failed: %s\r\n", G->SpeedStop != NULL ? G->SpeedStop : "not finished");
+        }
+        T550Text(T, "GPU speed      : start %u kHz measured, PLL status %08x, PLL vote %08x; back at %u kHz, "
+                 "CX after %u uV\r\n", G->SpeedBaseKhz, G->SpeedPll, G->SpeedPllVote, G->SpeedEndKhz, G->SpeedCxEndUv);
+        for (i = 0; i < G->SpeedN; i++) {
+            T550Text(T, "GPU at %3u MHz : setting %08x, measured %u kHz, CX %u uV, square %s (%u pixels), %u us\r\n",
+                     s_Speed[i].Khz / 1000, G->SpeedCfg[i], G->SpeedKhz[i], G->SpeedCxUv[i],
+                     (G->SpeedGood >> i) & 1 ? "right" : "NOT right", G->SpeedPix[i], G->SpeedUs[i]);
+        }
     }
     if (G->Error != NULL) {
         T550Text(T, "GPU error value: %08x\r\n", G->ErrorValue);

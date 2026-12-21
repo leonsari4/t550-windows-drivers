@@ -173,6 +173,7 @@ typedef struct _USB_TRY {
 /* device context                                                     */
 /* ------------------------------------------------------------------ */
 /* result of the GPU test (gpu.c) */
+#define GPU_SPEEDS 3                /* GPU speeds tried by the test (gpu.c s_Speed) */
 typedef struct _GPU_TEST {
     ULONG       Runs, Step;
     const CHAR *Error;
@@ -196,6 +197,12 @@ typedef struct _GPU_TEST {
     ULONG       DrawUs[8], DrawPixels[8], DrawFirst[8], DrawOther[8], DrawMinX[8], DrawMinY[8], DrawMaxX[8], DrawMaxY[8];
     ULONG       DrawCtr[8][20];
     ULONG       DrawFence, DrawStray, DrawStrayAt, DrawStrayVal, DrawPa, DrawRegs[8];
+    BOOLEAN     DrawIdle;                                       /* the last drawing's wait ended idle */
+    /* part 5: speeds (gpu.c s_Speed) */
+    BOOLEAN     SpeedTried;
+    const CHAR *SpeedStop;                                      /* why it stopped early, NULL = all ran */
+    ULONG       SpeedN, SpeedGood, SpeedPll, SpeedPllVote, SpeedBaseKhz, SpeedEndKhz, SpeedCxEndUv;
+    ULONG       SpeedCfg[GPU_SPEEDS], SpeedKhz[GPU_SPEEDS], SpeedUs[GPU_SPEEDS], SpeedPix[GPU_SPEEDS], SpeedCxUv[GPU_SPEEDS];
     ULONG       DbgStatus, DbgInt, DbgRptr, DbgWptr, DbgCp, DbgFault, DbgProtect, DbgHalt, SmmuVote;
 } GPU_TEST;
 
@@ -377,6 +384,7 @@ NTSTATUS DvfsInit(_Inout_ PPLAT P);
 VOID     DvfsDeinit(_Inout_ PPLAT P);
 NTSTATUS DvfsSetIndex(_Inout_ PPLAT P, ULONG Idx);
 NTSTATUS DvfsVoteMx(_Inout_ PPLAT P, ULONG Corner);
+NTSTATUS DvfsVoteCx(_Inout_ PPLAT P, ULONG Corner);   /* P->Lock held */
 VOID     DvfsInitVotes(_Inout_ PPLAT P);
 VOID     DvfsMaintenance(_Inout_ PPLAT P);
 VOID     DvfsRestoreBoot(_Inout_ PPLAT P);
