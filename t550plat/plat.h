@@ -190,11 +190,12 @@ typedef struct _GPU_TEST {
     ULONG       TraceN[5], TraceUs[5][8], TraceSt[5][8];      /* RBBM_STATUS changes while waiting */
     ULONG       Waits;                                     /* bit per wait that ran */
     BOOLEAN     Run2Ok, Run3Ok;
-    /* part 4: first drawing */
-    BOOLEAN     DrawTried, DrawOk, DrawColorOk;
-    ULONG       DrawUs, DrawFence, DrawPixels, DrawFirst, DrawOther, DrawStray, DrawStrayAt, DrawStrayVal;
-    ULONG       DrawMinX, DrawMinY, DrawMaxX, DrawMaxY;
-    ULONG       DrawPa, DrawRegs[8], DrawCtr[17];
+    /* part 4: first drawing, in variants (gpu_draw.h DRAW_VARIANTS <= 8) */
+    BOOLEAN     DrawTried, DrawOk;
+    ULONG       DrawVariants, DrawGood, DrawSquare;            /* bits: variant drew the red square / any square */
+    ULONG       DrawUs[8], DrawPixels[8], DrawFirst[8], DrawOther[8], DrawMinX[8], DrawMinY[8], DrawMaxX[8], DrawMaxY[8];
+    ULONG       DrawCtr[8][20];
+    ULONG       DrawFence, DrawStray, DrawStrayAt, DrawStrayVal, DrawPa, DrawRegs[8];
     ULONG       DbgStatus, DbgInt, DbgRptr, DbgWptr, DbgCp, DbgFault, DbgProtect, DbgHalt, SmmuVote;
 } GPU_TEST;
 

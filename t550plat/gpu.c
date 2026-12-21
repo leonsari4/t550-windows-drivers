@@ -37,12 +37,15 @@
  * written unshifted.  gen.py now derives every address format from the XML and checks it against freedreno.
  * 1.0.23: address right, the draw ran (158 us), still no pixel: 1.0.24 reads 17 pipeline counters around the
  * draw (vertices, shader runs, triangles in and out of the rasterizer, quads at the output) to find the stage.
+ * 1.0.24: 6 vertices fetched (96 bytes), VS ran 6, 2 triangles reach the rasterizer, 0 leave it.  1.0.25 runs
+ * six variants (gpu_draw.h): three name the rasterizer's reasons, three try clipping off / a VS copying r0 to r1.
  *
  * Clock registers: stock kernel clock-gcc-8916.c; power domain: stock device
  * tree (0x0185901C) and gdsc.c; GPU registers: a3xx.xml (index x 4).
  */
 #include "plat.h"
 #include "gpu_draw.h"
+C_ASSERT(DRAW_VARIANTS <= 8 && DRAW_CTRS <= 20);
 
 #define GCC_OXILI_PHYS      0x01859000ULL
 #define   GFX3D_CMD         0x000       /* bit 0 update, bit 1 root on, bit 31 root off (status) */
@@ -73,10 +76,11 @@
 #define FENCE_OFF           RING_BYTES
 #define FENCE_BYTES         0x8000      /* fence words and guard, after the ring */
 #define DRAW_OFF            (FENCE_OFF + FENCE_BYTES)
-#define DRAW_VS             (DRAW_OFF + 0x000)
-#define DRAW_FS             (DRAW_OFF + 0x100)
-#define DRAW_VBO            (DRAW_OFF + 0x200)
-#define DRAW_TARGET         (DRAW_OFF + 0x1000)
+#define DRAW_VS             (DRAW_OFF + DRAW_VS_OFF)        /* offsets: gpu_draw.h */
+#define DRAW_VS2            (DRAW_OFF + DRAW_VS2_OFF)
+#define DRAW_FS             (DRAW_OFF + DRAW_FS_OFF)
+#define DRAW_VBO            (DRAW_OFF + DRAW_VBO_OFF)
+#define DRAW_TARGET         (DRAW_OFF + DRAW_TARGET_OFF)
 #define DRAW_BYTES          0x10000     /* shaders, vertices, picture and guard */
 #define MEM_BYTES           (RING_BYTES + FENCE_BYTES + DRAW_BYTES)  /* 128 KiB, also the alignment */
 #define VAL_FENCE2          0x7E57D4A3
@@ -265,94 +269,56 @@ static BOOLEAN GpuLoad(PPLAT P, PT550_MMIO Gpu, const ULONG *Pm4, const ULONG *P
 /* read back after the drawing: mode, picture format and address, frame size, scissor, vertex fetch, VS / FS start */
 static const USHORT s_DrawRegs[] = {0x20C0, 0x20C5, 0x20C6, 0x0CE0, 0x207A, 0x2247, 0x22D5, 0x22E3};
 
-/* part 4: draws a red square into memory and checks every word of the test memory; N = ring words used so far */
-static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG N)
+/* checks the picture after variant V: changed words, their bounding box, one colour? */
+static VOID GpuDrawLook(GPU_TEST *G, volatile ULONG *Mem, ULONG V)
 {
-    GPU_TEST        *G = &P->Gpu;
-    volatile ULONG  *fence = Mem + FENCE_OFF / 4;
-    volatile ULONG  *pic = Mem + DRAW_TARGET / 4;
-    ULONG            n = N, i, x, y, v;
+    volatile ULONG *pic = Mem + DRAW_TARGET / 4;
+    ULONG           x, y, v;
 
-    if (N + ARRAYSIZE(s_DrawCmd) + 8 > RING_DWORDS) {
-        GpuFail(P, "no room in the command ring for the drawing", N);
-        return;
-    }
-    Step(P, GPU_DRAW);
-    G->DrawTried = TRUE;
-    for (i = 0; i < ARRAYSIZE(s_DrawVs); i++) {
-        Mem[DRAW_VS / 4 + i] = s_DrawVs[i];
-    }
-    for (i = 0; i < ARRAYSIZE(s_DrawFs); i++) {
-        Mem[DRAW_FS / 4 + i] = s_DrawFs[i];
-    }
-    for (i = 0; i < ARRAYSIZE(s_DrawVbo); i++) {
-        Mem[DRAW_VBO / 4 + i] = s_DrawVbo[i];
-    }
-    for (i = 0; i < ARRAYSIZE(s_DrawCmd); i++) {
-        switch (i) {
-        /* each address in the format of its register (1.0.22 wrote the picture address unshifted) */
-        case DRAW_AT_TARGET:  v = (Pa + DRAW_TARGET) >> DRAW_SHR_TARGET; break;
-        case DRAW_AT_VS:      v = (Pa + DRAW_VS) >> DRAW_SHR_VS; break;
-        case DRAW_AT_FS:      v = (Pa + DRAW_FS) >> DRAW_SHR_FS; break;
-        case DRAW_AT_VS_LOAD: v = ((Pa + DRAW_VS) >> DRAW_SHR_VS_LOAD) | DRAW_ST_SHADER; break;
-        case DRAW_AT_FS_LOAD: v = ((Pa + DRAW_FS) >> DRAW_SHR_FS_LOAD) | DRAW_ST_SHADER; break;
-        case DRAW_AT_VBO:     v = (Pa + DRAW_VBO) >> DRAW_SHR_VBO; break;
-        default:              v = s_DrawCmd[i]; break;
-        }
-        Mem[n++] = v;
-    }
-    Mem[n++] = PKT3(0x46, 3);                                   /* CP_EVENT_WRITE: CACHE_FLUSH_TS, no interrupt */
-    Mem[n++] = 4;
-    Mem[n++] = Pa + FENCE_OFF + 0x80;
-    Mem[n++] = VAL_FENCE2;
-    KeMemoryBarrier();
-    for (i = 0; i < ARRAYSIZE(s_DrawCtr); i++) {                /* counters before; the selects are in the list */
-        G->DrawCtr[i] = T550Rd(Gpu, REG(s_DrawCtr[i].Reg));
-    }
-    T550Wr(Gpu, REG(0x1C5), n);
-    G->DrawOk = GpuIdle(G, Gpu, n, 4, 10, &G->DrawUs);
-    for (i = 0; i < ARRAYSIZE(s_DrawCtr); i++) {
-        G->DrawCtr[i] = T550Rd(Gpu, REG(s_DrawCtr[i].Reg)) - G->DrawCtr[i];
-    }
-    for (i = 0; i < 1000 && fence[0x20] != VAL_FENCE2; i++) {
-        T550DelayUs(10);
-    }
-    G->DrawFence = fence[0x20];
-    GpuDebug(G, Gpu, n);
-    G->DrawPa = Pa;
-    for (i = 0; i < ARRAYSIZE(s_DrawRegs); i++) {
-        G->DrawRegs[i] = T550Rd(Gpu, REG(s_DrawRegs[i]));
-    }
-
-    /* the picture: which words changed, their bounding box, one colour? */
-    G->DrawMinX = G->DrawMinY = 0xFFFFFFFF;
-    G->DrawMaxX = G->DrawMaxY = 0;
+    G->DrawMinX[V] = G->DrawMinY[V] = 0xFFFFFFFF;
+    G->DrawMaxX[V] = G->DrawMaxY[V] = 0;
+    G->DrawPixels[V] = G->DrawOther[V] = G->DrawFirst[V] = 0;
     for (y = 0; y < DRAW_H; y++) {
         for (x = 0; x < DRAW_W; x++) {
             v = pic[y * (DRAW_PITCH / 4) + x];
             if (v == VAL_GUARD) {
                 continue;
             }
-            if (G->DrawPixels++ == 0) {
-                G->DrawFirst = v;
-            } else if (v != G->DrawFirst) {
-                G->DrawOther++;
+            if (G->DrawPixels[V]++ == 0) {
+                G->DrawFirst[V] = v;
+            } else if (v != G->DrawFirst[V]) {
+                G->DrawOther[V]++;
             }
-            G->DrawMinX = x < G->DrawMinX ? x : G->DrawMinX;
-            G->DrawMinY = y < G->DrawMinY ? y : G->DrawMinY;
-            G->DrawMaxX = x > G->DrawMaxX ? x : G->DrawMaxX;
-            G->DrawMaxY = y > G->DrawMaxY ? y : G->DrawMaxY;
+            G->DrawMinX[V] = x < G->DrawMinX[V] ? x : G->DrawMinX[V];
+            G->DrawMinY[V] = y < G->DrawMinY[V] ? y : G->DrawMinY[V];
+            G->DrawMaxX[V] = x > G->DrawMaxX[V] ? x : G->DrawMaxX[V];
+            G->DrawMaxY[V] = y > G->DrawMaxY[V] ? y : G->DrawMaxY[V];
         }
     }
-    /* every other word of the drawing area must be what was put there */
-    for (i = DRAW_OFF / 4; i < MEM_BYTES / 4; i++) {
-        ULONG want = VAL_GUARD;
+    if (G->DrawPixels[V] == 16 * 16 && G->DrawOther[V] == 0 && G->DrawMaxX[V] - G->DrawMinX[V] == 15 &&
+        G->DrawMaxY[V] - G->DrawMinY[V] == 15) {
+        G->DrawSquare |= 1u << V;
+        if (G->DrawFirst[V] == VAL_RED) {
+            G->DrawGood |= 1u << V;
+        }
+    }
+}
 
+/* every word of the drawing area outside the picture, and of the fence area, must be what was put there */
+static VOID GpuDrawStray(GPU_TEST *G, volatile ULONG *Mem)
+{
+    volatile ULONG *fence = Mem + FENCE_OFF / 4;
+    ULONG           i, want;
+
+    for (i = DRAW_OFF / 4; i < MEM_BYTES / 4; i++) {
+        want = VAL_GUARD;
         if (i >= DRAW_TARGET / 4 && i < (DRAW_TARGET + DRAW_H * DRAW_PITCH) / 4) {
             continue;
         }
         if (i >= DRAW_VS / 4 && i < DRAW_VS / 4 + ARRAYSIZE(s_DrawVs)) {
             want = s_DrawVs[i - DRAW_VS / 4];
+        } else if (i >= DRAW_VS2 / 4 && i < DRAW_VS2 / 4 + ARRAYSIZE(s_DrawVs2)) {
+            want = s_DrawVs2[i - DRAW_VS2 / 4];
         } else if (i >= DRAW_FS / 4 && i < DRAW_FS / 4 + ARRAYSIZE(s_DrawFs)) {
             want = s_DrawFs[i - DRAW_FS / 4];
         } else if (i >= DRAW_VBO / 4 && i < DRAW_VBO / 4 + ARRAYSIZE(s_DrawVbo)) {
@@ -369,19 +335,98 @@ static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULON
             G->DrawStrayVal = fence[i];
         }
     }
-    G->DrawColorOk = (G->DrawPixels > 0 && G->DrawFirst == VAL_RED && G->DrawOther == 0);
-    if (!G->DrawOk) {
-        GpuFail(P, "the GPU did not finish the drawing", G->DbgStatus);
-    } else if (G->DrawFence != VAL_FENCE2) {
-        G->DrawOk = FALSE;
-        GpuFail(P, "the drawing's end mark did not arrive", G->DrawFence);
-    } else if (G->DrawStray != 0) {
+}
+
+/*
+ * part 4: draws the red square in DRAW_VARIANTS variants (gpu_draw.h), one batch each, into a picture cleared
+ * before each; N = ring words used so far.  1.0.24's counters: 2 triangles reach the rasterizer, 0 come out.
+ * Variants 0-2 name the rasterizer's reasons, 3-5 try clipping off and a VS that copies the position.
+ */
+static VOID GpuDraw(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG N)
+{
+    GPU_TEST        *G = &P->Gpu;
+    volatile ULONG  *fence = Mem + FENCE_OFF / 4;
+    ULONG            n = N, i, k, var, need = 0;
+
+    for (var = 0; var < DRAW_VARIANTS; var++) {
+        need += s_DrawVar[var].Len + 4;
+    }
+    if (N + need > RING_DWORDS) {
+        GpuFail(P, "no room in the command ring for the drawing", N);
+        return;
+    }
+    Step(P, GPU_DRAW);
+    G->DrawTried = TRUE;
+    for (i = 0; i < ARRAYSIZE(s_DrawVs); i++) {
+        Mem[DRAW_VS / 4 + i] = s_DrawVs[i];
+    }
+    for (i = 0; i < ARRAYSIZE(s_DrawVs2); i++) {
+        Mem[DRAW_VS2 / 4 + i] = s_DrawVs2[i];
+    }
+    for (i = 0; i < ARRAYSIZE(s_DrawFs); i++) {
+        Mem[DRAW_FS / 4 + i] = s_DrawFs[i];
+    }
+    for (i = 0; i < ARRAYSIZE(s_DrawVbo); i++) {
+        Mem[DRAW_VBO / 4 + i] = s_DrawVbo[i];
+    }
+    G->DrawPa = Pa;
+    G->DrawOk = TRUE;
+    for (var = 0; var < DRAW_VARIANTS && G->DrawOk; var++) {
+        const ULONG *cmd = s_DrawVar[var].Cmd;
+        ULONG        start = n;
+
+        for (i = 0; i < DRAW_H * DRAW_PITCH / 4; i++) {         /* a clean picture for each variant */
+            Mem[DRAW_TARGET / 4 + i] = VAL_GUARD;
+        }
+        fence[0x20] = VAL_GUARD;
+        for (i = 0; i < s_DrawVar[var].Len; i++) {
+            Mem[n++] = cmd[i];
+        }
+        /* each address in the format of its register (1.0.22 wrote the picture address unshifted) */
+        for (k = 0; k < s_DrawVar[var].NPatch; k++) {
+            const DRAW_PATCH *pt = &s_DrawVar[var].Patch[k];
+
+            Mem[start + pt->Index] = ((Pa + DRAW_OFF + pt->Offset) >> pt->Shr) | pt->Or;
+        }
+        Mem[n++] = PKT3(0x46, 3);                               /* CP_EVENT_WRITE: CACHE_FLUSH_TS, no interrupt */
+        Mem[n++] = 4;
+        Mem[n++] = Pa + FENCE_OFF + 0x80;
+        Mem[n++] = VAL_FENCE2;
+        KeMemoryBarrier();
+        for (i = 0; i < DRAW_CTRS; i++) {                       /* counters before; the selects are in the list */
+            G->DrawCtr[var][i] = T550Rd(Gpu, REG(s_DrawVar[var].Ctr[i].Reg));
+        }
+        T550Wr(Gpu, REG(0x1C5), n);
+        G->DrawOk = GpuIdle(G, Gpu, n, 4, 10, &G->DrawUs[var]);
+        for (i = 0; i < DRAW_CTRS; i++) {
+            G->DrawCtr[var][i] = T550Rd(Gpu, REG(s_DrawVar[var].Ctr[i].Reg)) - G->DrawCtr[var][i];
+        }
+        for (i = 0; i < 1000 && fence[0x20] != VAL_FENCE2; i++) {
+            T550DelayUs(10);
+        }
+        G->DrawFence = fence[0x20];
+        G->DrawVariants = var + 1;
+        GpuDrawLook(G, Mem, var);
+        if (!G->DrawOk) {
+            GpuDebug(G, Gpu, n);
+            GpuFail(P, "the GPU did not finish the drawing", G->DbgStatus);
+        } else if (G->DrawFence != VAL_FENCE2) {
+            G->DrawOk = FALSE;
+            GpuFail(P, "the drawing's end mark did not arrive", G->DrawFence);
+        }
+    }
+    GpuDebug(G, Gpu, n);
+    for (i = 0; i < ARRAYSIZE(s_DrawRegs); i++) {
+        G->DrawRegs[i] = T550Rd(Gpu, REG(s_DrawRegs[i]));
+    }
+    fence[0x20] = VAL_GUARD;                                    /* the stray check expects it back */
+    GpuDrawStray(G, Mem);
+    if (G->DrawOk && G->DrawStray != 0) {
         G->DrawOk = FALSE;
         GpuFail(P, "the GPU wrote outside the picture", G->DrawStrayAt);
-    } else if (G->DrawPixels != 16 * 16 || G->DrawOther != 0 || G->DrawMaxX - G->DrawMinX != 15 ||
-               G->DrawMaxY - G->DrawMinY != 15) {
-        G->DrawOk = FALSE;
-        GpuFail(P, "the picture is not the expected 16 x 16 square", G->DrawPixels);
+    } else if (G->DrawOk && G->DrawGood == 0) {
+        GpuFail(P, G->DrawSquare ? "the square has the wrong colour" : "no variant drew the 16 x 16 square",
+                G->DrawSquare);
     }
 }
 
@@ -683,9 +728,8 @@ unmap:
     if (G->RunOk) {
         T550Log(&P->Log, "GPU test 2 passed: the GPU ran its commands in %u us", G->RunUs);
     }
-    if (G->DrawOk) {
-        T550Log(&P->Log, "GPU test 3 passed: the GPU drew %u pixels in %u us, colour %08x", G->DrawPixels, G->DrawUs,
-                G->DrawFirst);
+    if (G->DrawOk && G->DrawGood != 0) {
+        T550Log(&P->Log, "GPU test 3 passed: red square drawn in variant(s) %02x", G->DrawGood);
     }
 }
 
@@ -737,26 +781,29 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
         }
     }
     if (G->DrawTried) {
-        T550Text(T, "GPU test 3     : %s%s\r\n", G->DrawOk ? "" : "failed: ", G->DrawOk ? (G->DrawColorOk ? "PASSED, the GPU draws (red square, right colour)"
-                 : "PASSED, the GPU draws (square right, colour differs)")
-                 : (G->Error != NULL ? G->Error : "not finished"));
-        T550Text(T, "GPU picture    : %u us, end mark %08x; %u pixels drawn, colour %08x (ff0000ff expected), %u other, "
-                 "x %d..%d y %d..%d; stray writes %u (first at +%x: %08x)\r\n", G->DrawUs, G->DrawFence, G->DrawPixels,
-                 G->DrawFirst, G->DrawOther, (LONG)G->DrawMinX, (LONG)G->DrawMaxX, (LONG)G->DrawMinY, (LONG)G->DrawMaxY,
-                 G->DrawStray, G->DrawStrayAt, G->DrawStrayVal);
-        T550Text(T, "GPU draw state : memory at %08x (picture %08x); mode %08x format %08x picture %08x size %08x "
-                 "scissor %08x vertices %08x vs %08x fs %08x\r\n", G->DrawPa, G->DrawPa + DRAW_TARGET, G->DrawRegs[0],
-                 G->DrawRegs[1], G->DrawRegs[2], G->DrawRegs[3], G->DrawRegs[4], G->DrawRegs[5], G->DrawRegs[6],
-                 G->DrawRegs[7]);
-        {
-            ULONG i;
+        ULONG v, i;
 
-            T550Text(T, "GPU pipeline   :");
-            for (i = 0; i < ARRAYSIZE(s_DrawCtr); i++) {
-                T550Text(T, "%s %s %u", i ? "," : "", s_DrawCtr[i].Name, G->DrawCtr[i]);
+        if (G->DrawOk && G->DrawGood != 0) {
+            T550Text(T, "GPU test 3     : PASSED, the GPU draws (red square in variant(s) %02x)\r\n", G->DrawGood);
+        } else {
+            T550Text(T, "GPU test 3     : failed: %s\r\n", G->Error != NULL ? G->Error : "not finished");
+        }
+        T550Text(T, "GPU drawing    : %u of %u variants ran, end mark %08x, stray writes %u (first at +%x: %08x); "
+                 "memory at %08x\r\n", G->DrawVariants, DRAW_VARIANTS, G->DrawFence, G->DrawStray, G->DrawStrayAt,
+                 G->DrawStrayVal, G->DrawPa);
+        for (v = 0; v < G->DrawVariants; v++) {
+            T550Text(T, "GPU variant %u  : %s: %u us, %u pixels, colour %08x, %u other, x %d..%d y %d..%d\r\n", v,
+                     s_DrawVar[v].Name, G->DrawUs[v], G->DrawPixels[v], G->DrawFirst[v], G->DrawOther[v],
+                     (LONG)G->DrawMinX[v], (LONG)G->DrawMaxX[v], (LONG)G->DrawMinY[v], (LONG)G->DrawMaxY[v]);
+            T550Text(T, "GPU counters %u :", v);
+            for (i = 0; i < DRAW_CTRS; i++) {
+                T550Text(T, "%s %s %u", i ? "," : "", s_DrawVar[v].Ctr[i].Name, G->DrawCtr[v][i]);
             }
             T550Text(T, "\r\n");
         }
+        T550Text(T, "GPU draw state : mode %08x format %08x picture %08x size %08x scissor %08x vertices %08x vs %08x "
+                 "fs %08x\r\n", G->DrawRegs[0], G->DrawRegs[1], G->DrawRegs[2], G->DrawRegs[3], G->DrawRegs[4],
+                 G->DrawRegs[5], G->DrawRegs[6], G->DrawRegs[7]);
     }
     if (G->Error != NULL) {
         T550Text(T, "GPU error value: %08x\r\n", G->ErrorValue);
