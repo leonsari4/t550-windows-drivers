@@ -1,0 +1,24 @@
+# quick build of the screen/GPU driver alone, for tests in an emulator (branch "test", no version, no release)
+name: Test build of t550disp
+
+on:
+  push:
+    branches: [ test ]
+
+jobs:
+  disp:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+          & "$vs\MSBuild\Current\Bin\amd64\MSBuild.exe" t550disp\t550disp.vcxproj /nologo /v:minimal /p:Configuration=Release /p:Platform=ARM64
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: t550disp
+          path: out/t550disp/

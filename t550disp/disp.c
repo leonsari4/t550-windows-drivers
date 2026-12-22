@@ -21,61 +21,16 @@
  * the picture with its basic display driver. Before the user has confirmed that the picture is
  * there, only the user's answer (asked by the T550 service) removes the mark.
  */
-#define DXGKDDI_INTERFACE_VERSION DXGKDDI_INTERFACE_VERSION_WIN8
-#include <ntddk.h>
-#include <windef.h>
-#include <ntddvdeo.h>
-#include <d3dkmddi.h>
-#include <dispmprt.h>
-#include "../common/t550ioctl.h"
-#include "flip.h"
-
-#define T550_TAG   'sD5T'
-#define VIEWS      1
-#define CHILDREN   1
-#define MAX_RECTS  16
-
-/* parts of the screen; too many of them become the whole screen */
-typedef struct _PARTS {
-    ULONG N;
-    RECT  R[MAX_RECTS];
-} PARTS;
-
-typedef struct _SCREEN {
-    PDEVICE_OBJECT           Pdo;
-    DXGKRNL_INTERFACE        Dxgk;
-    DXGK_DISPLAY_INFORMATION Info;      /* size, pitch, format and address of the picture memory */
-    UCHAR                   *Fb;        /* mapped picture memory */
-    SIZE_T                   FbSize;
-    BOOLEAN                  Started;
-    BOOLEAN                  Active;    /* a mode is set and the picture memory is mapped */
-    BOOLEAN                  Visible;
-    DEVICE_POWER_STATE       MonitorPower;
-    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;
-    ULONGLONG                StartTime;     /* interrupt time, 100 ns */
-    ULONGLONG                NextReport;
-    ULONG                    Presents;      /* pictures copied since the start */
-    ULONGLONG                CopyTicks;     /* time spent in them and the pixels copied */
-    ULONGLONG                CopyPixels;
-    ULONG                    LongestUs;
-    KEVENT                   Lock;          /* pictures, mapping and swapping: one at a time */
-    FLIP                     Flip;
-    UCHAR                   *Shadow;        /* the whole screen in ordinary memory, only while swapping */
-    PARTS                    Stale;         /* what the hidden buffer still misses */
-    BOOLEAN                  Armed;         /* confirmed driver: take the mark away after a minute */
-} SCREEN;
+#include "disp.h"
 
 DRIVER_INITIALIZE DriverEntry;
 
 /* ---------- registry: the way back, and what the app shows ---------- */
 
-#define REG_BASE  L"\\Registry\\Machine\\" T550_DISP_REG
-#define REG_LIVE  REG_BASE L"\\" T550_DISP_LIVE
-
 /* the installer reads the same number in user mode (0x7FFE02C4) */
 C_ASSERT(FIELD_OFFSET(KUSER_SHARED_DATA, BootId) == 0x2C4);
 
-static HANDLE RegOpen(PCWSTR Path, ULONG Options)
+HANDLE RegOpen(PCWSTR Path, ULONG Options)
 {
     UNICODE_STRING n;
     OBJECT_ATTRIBUTES a;
@@ -86,7 +41,7 @@ static HANDLE RegOpen(PCWSTR Path, ULONG Options)
     return NT_SUCCESS(ZwCreateKey(&h, KEY_READ | KEY_WRITE, &a, 0, NULL, Options, NULL)) ? h : NULL;
 }
 
-static ULONG RegGet(HANDLE Key, PCWSTR Name)
+ULONG RegGet(HANDLE Key, PCWSTR Name)
 {
     UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
     KEY_VALUE_PARTIAL_INFORMATION *v = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
@@ -100,7 +55,7 @@ static ULONG RegGet(HANDLE Key, PCWSTR Name)
     return r;
 }
 
-static VOID RegPut(HANDLE Key, PCWSTR Name, ULONG Value)
+VOID RegPut(HANDLE Key, PCWSTR Name, ULONG Value)
 {
     UNICODE_STRING n;
 
@@ -192,13 +147,13 @@ static VOID LiveReport(SCREEN *s, NTSTATUS Status)
 
 /* ---------- picture memory ---------- */
 
-static VOID LockScreen(SCREEN *s)
+VOID LockScreen(SCREEN *s)
 {
     KeEnterCriticalRegion();
     (VOID)KeWaitForSingleObject(&s->Lock, Executive, KernelMode, FALSE, NULL);
 }
 
-static VOID UnlockScreen(SCREEN *s)
+VOID UnlockScreen(SCREEN *s)
 {
     (VOID)KeSetEvent(&s->Lock, IO_NO_INCREMENT, FALSE);
     KeLeaveCriticalRegion();
@@ -231,7 +186,7 @@ static NTSTATUS MapScreen(SCREEN *s)
     if (!s->Fb)
         return STATUS_INSUFFICIENT_RESOURCES;
     k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
-    off = RegGet(k, L"NoFlip");
+    off = RegGet(k, L"NoFlip") != 0 || s->Render != NULL;   /* the full mode shows its own memory */
     if (k)
         ZwClose(k);
 #pragma warning(suppress: 4996)
@@ -437,7 +392,7 @@ static NTSTATUS DispAddDevice(const PDEVICE_OBJECT Pdo, PVOID *Context)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS DispRemoveDevice(const PVOID Context)
+NTSTATUS DispRemoveDevice(const PVOID Context)
 {
     SCREEN *s = Context;
 
@@ -464,7 +419,7 @@ static NTSTATUS TakeScreen(SCREEN *s)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS DispStartDevice(const PVOID Context, PDXGK_START_INFO StartInfo, PDXGKRNL_INTERFACE Dxgk,
+NTSTATUS DispStartDevice(const PVOID Context, PDXGK_START_INFO StartInfo, PDXGKRNL_INTERFACE Dxgk,
                                 PULONG Views, PULONG Children)
 {
     SCREEN *s = Context;
@@ -494,7 +449,7 @@ static NTSTATUS DispStartDevice(const PVOID Context, PDXGK_START_INFO StartInfo,
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS DispStopDevice(const PVOID Context)
+NTSTATUS DispStopDevice(const PVOID Context)
 {
     SCREEN *s = Context;
 
@@ -506,7 +461,7 @@ static NTSTATUS DispStopDevice(const PVOID Context)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS DispStopAndRelease(PVOID Context, D3DDDI_VIDEO_PRESENT_TARGET_ID Target,
+NTSTATUS DispStopAndRelease(PVOID Context, D3DDDI_VIDEO_PRESENT_TARGET_ID Target,
                                    PDXGK_DISPLAY_INFORMATION Info)
 {
     SCREEN *s = Context;
@@ -1038,9 +993,67 @@ static VOID APIENTRY DispSystemWrite(PVOID Context, PVOID Source, UINT W, UINT H
     CopyRect32(s, Shown(s), (const UCHAR *)Source - (LONG_PTR)Y * Stride - (LONG_PTR)X * 4, (LONG)Stride, &r, s->Rotation, NULL);
 }
 
+/*
+ * The full driver mode (render.c) is switched on with the value "Full". If a start in this mode was not good (its
+ * mark is still there), the mode is switched off and the tested display-only mode goes on.
+ */
+static BOOLEAN WantFull(VOID)
+{
+    HANDLE k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
+    BOOLEAN full;
+    ULONG armed;
+
+    full = RegGet(k, L"Full") == 1;
+    armed = RegGet(k, L"ArmedBoot");
+    if (full && armed != 0 && armed != SharedUserData->BootId) {
+        RegPut(k, L"Full", 2);          /* 2 = switched off after a bad start */
+        RegPut(k, L"ArmedBoot", 0);
+        (VOID)ZwFlushKey(k);
+        full = FALSE;
+    }
+    if (k)
+        ZwClose(k);
+    return full;
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     KMDDOD_INITIALIZATION_DATA d;
+
+    if (WantFull()) {
+        static DRIVER_INITIALIZATION_DATA f;
+
+        f.Version = DXGKDDI_INTERFACE_VERSION;
+        f.DxgkDdiAddDevice = DispAddDevice;
+        f.DxgkDdiStartDevice = DispStartDevice;
+        f.DxgkDdiStopDevice = DispStopDevice;
+        f.DxgkDdiRemoveDevice = DispRemoveDevice;
+        f.DxgkDdiDispatchIoRequest = DispDispatchIo;
+        f.DxgkDdiInterruptRoutine = DispInterrupt;
+        f.DxgkDdiDpcRoutine = DispDpc;
+        f.DxgkDdiQueryChildRelations = DispQueryChildRelations;
+        f.DxgkDdiQueryChildStatus = DispQueryChildStatus;
+        f.DxgkDdiQueryDeviceDescriptor = DispQueryDescriptor;
+        f.DxgkDdiSetPowerState = DispSetPower;
+        f.DxgkDdiResetDevice = DispResetDevice;
+        f.DxgkDdiUnload = DispUnload;
+        f.DxgkDdiQueryAdapterInfo = DispQueryAdapterInfo;
+        f.DxgkDdiSetPointerPosition = DispSetPointerPosition;
+        f.DxgkDdiSetPointerShape = DispSetPointerShape;
+        f.DxgkDdiIsSupportedVidPn = DispIsSupportedVidPn;
+        f.DxgkDdiRecommendFunctionalVidPn = DispRecommendFunctionalVidPn;
+        f.DxgkDdiEnumVidPnCofuncModality = DispEnumModality;
+        f.DxgkDdiSetVidPnSourceVisibility = DispSetVisibility;
+        f.DxgkDdiCommitVidPn = DispCommitVidPn;
+        f.DxgkDdiUpdateActiveVidPnPresentPath = DispUpdatePath;
+        f.DxgkDdiRecommendMonitorModes = DispRecommendMonitorModes;
+        f.DxgkDdiQueryVidPnHWCapability = DispQueryHwCaps;
+        f.DxgkDdiStopDeviceAndReleasePostDisplayOwnership = DispStopAndRelease;
+        f.DxgkDdiSystemDisplayEnable = DispSystemEnable;
+        f.DxgkDdiSystemDisplayWrite = DispSystemWrite;
+        RenderFill(&f);
+        return DxgkInitialize(DriverObject, RegistryPath, &f);
+    }
 
     RtlZeroMemory(&d, sizeof(d));
     d.Version = DXGKDDI_INTERFACE_VERSION;
