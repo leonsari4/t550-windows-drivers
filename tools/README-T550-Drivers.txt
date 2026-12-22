@@ -131,6 +131,21 @@ tick it. The GPU test in Settings > Help needs Microsoft's screen driver.
     switches between them (from the next start on).
 
 
+Date and time
+-------------
+The clock in the tablet's power chip keeps counting while the tablet is
+off, but the date cannot be stored in it. The drivers' helper keeps the
+difference and sets Windows' time at every start.
+New, for other systems too: it also saves the difference in the small file
+EFI\T550\clock.bin on the boot partition. Firmware v0.61 or newer reads it
+and gives every system started from it the right time.
+  - Set the time in Windows once. After changing it, wait half a minute
+    or shut down normally.
+  - The clock holds local time, as on most PCs. Linux expects UTC unless
+    it is told otherwise.
+  - If the battery runs completely empty, set the time in Windows again.
+
+
 USB speed
 ---------
 The driver first connects a USB stick at high speed (480 Mbit/s). If that

@@ -879,7 +879,7 @@ static VOID KeysIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                 }
                 T550Text(&t, "\r\n");
             }
-            T550Text(&t, "Button service : %u actions sent, %u lost (service not listening)\r\n", K->ActQ.Sent, K->ActQ.Unsent);
+            T550Text(&t, "Button service : %u actions sent, %u could not be sent\r\n", K->ActQ.Sent, K->ActQ.Unsent);
             if (K->ResetKnown) {
                 T550Text(&t, "Forced restart : %s%u ms (power chip; never changed by the driver)\r\n",
                          K->ResetMs ? "after holding the power key " : "OFF in the power chip, ", K->ResetMs);

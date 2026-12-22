@@ -1146,7 +1146,7 @@ static VOID TouchIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
                 T550ActText(&t, BtnAction(T, i));
                 T550Text(&t, "%s\r\n", T->Act[i] == T550_ACT_DEFAULT ? " (normal)" : " (changed)");
             }
-            T550Text(&t, "Button service : %u actions sent, %u lost (service not listening)\r\n", T->ActQ.Sent, T->ActQ.Unsent);
+            T550Text(&t, "Button service : %u actions sent, %u could not be sent\r\n", T->ActQ.Sent, T->ActQ.Unsent);
             T550Text(&t, "Counters       : %u polls, %u messages, %u reports, %u inits, VHF %s\r\n", T->Polls,
                      T->Messages, T->Reports, T->InitCount, T->VhfStarted ? "started" : "NOT started");
             T550Text(&t, "Screen         : %s, Windows input mode %u\r\n", ScreenIsOff(T) ? "off" : "on",

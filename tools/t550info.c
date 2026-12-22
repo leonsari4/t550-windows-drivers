@@ -1389,6 +1389,17 @@ static void ApDispButtons(void)
             Ap("Last action    : %s\r\n", Narrow(t));
         }
     }
+    {
+        DWORD err = 0, size = sizeof(err);
+
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\T550", L"ClockFile", RRF_RT_REG_DWORD, NULL, &err, &size) != ERROR_SUCCESS) {
+            Ap("Firmware clock : clock file not written yet\r\n");
+        } else if (err == ERROR_SUCCESS) {
+            Ap("Firmware clock : clock file on the boot partition is up to date (used by firmware v0.61 or newer)\r\n");
+        } else {
+            Ap("Firmware clock : clock file could not be written, error %lu\r\n", err);
+        }
+    }
 }
 
 /* the Windows side of the battery icon and of automatic rotation */
@@ -3935,6 +3946,128 @@ static int ClockDecide(BOOL IsSet, LONGLONG Chip, LONGLONG Now, LONGLONG SavedDi
     return (SavedDiff <= 0 || Chip < SavedChip || d >= 2 || d <= -2 || Chip - SavedChip >= 600) ? CLOCK_KEEP : CLOCK_NOTHING;
 }
 
+/* The firmware (v0.61+) cannot store the date in the power chip either. It reads this file from the boot (EFI
+   system) partition and gives every operating system the right time. Same layout as CLOCK_RECORD in its
+   Pm8916RealTimeClockLib. */
+typedef struct {
+    char     Magic[8];
+    UINT32   Size, Chip;
+    LONGLONG Diff;      /* the clock's date in seconds since 1970 minus the chip's counter */
+    UINT32   Reserved, Crc;
+} T550_CLOCK_FILE;
+C_ASSERT(sizeof(T550_CLOCK_FILE) == 32);
+
+static UINT32 ClockCrc(const void *Data, size_t Len)
+{
+    const BYTE *p = Data;
+    UINT32      c = 0xFFFFFFFF;
+    int         i;
+
+    while (Len--) {
+        c ^= *p++;
+        for (i = 0; i < 8; i++) {
+            c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+        }
+    }
+    return ~c;
+}
+
+static void ClockRecord(T550_CLOCK_FILE *F, LONGLONG Chip, LONGLONG Date1970)
+{
+    memset(F, 0, sizeof(*F));
+    memcpy(F->Magic, "T550CLK1", 8);
+    F->Size = sizeof(*F);
+    F->Chip = (UINT32)Chip;
+    F->Diff = Date1970 - Chip;
+    F->Crc = ClockCrc(F, offsetof(T550_CLOCK_FILE, Crc));
+}
+
+/* FALSE = the file on the boot partition already gives the right time (within 2 s) */
+static BOOL ClockFileOld(const T550_CLOCK_FILE *Old, DWORD Len, const T550_CLOCK_FILE *New)
+{
+    LONGLONG d = New->Diff - Old->Diff;
+
+    return Len != sizeof(*Old) || memcmp(Old->Magic, New->Magic, 8) != 0 || Old->Size != sizeof(*Old) ||
+           Old->Crc != ClockCrc(Old, offsetof(T550_CLOCK_FILE, Crc)) || Old->Chip > New->Chip || d > 2 || d < -2;
+}
+
+/* Now = Windows' time (UTC, 100 ns since 1601). Result for the report: 0 = file is right */
+static DWORD ClockToFirmware(ULONGLONG Chip, ULONGLONG Now)
+{
+    wchar_t         dev[128] = L"", dir[200], path[220], tmp[220];
+    DWORD           size = sizeof(dev), utc = 0, got = 0, err = ERROR_SUCCESS;
+    FILETIME        ft, lt;
+    ULARGE_INTEGER  u;
+    T550_CLOCK_FILE rec, old;
+    static T550_CLOCK_FILE good;        /* what the file holds, once checked: no need to read the card again */
+    HANDLE          h;
+
+    if (Chip >= 1577836800) {           /* the chip itself holds the date */
+        return ERROR_SUCCESS;
+    }
+    /* "\Device\HarddiskVolumeN": the partition that this Windows was started from */
+    err = (DWORD)RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\Setup", L"SystemPartition", RRF_RT_REG_SZ, NULL, dev, &size);
+    if (err != ERROR_SUCCESS) {
+        return err;
+    }
+    if (_wcsnicmp(dev, L"\\Device\\", 8) != 0) {
+        return ERROR_BAD_PATHNAME;
+    }
+    ft.dwLowDateTime = (DWORD)Now;
+    ft.dwHighDateTime = (DWORD)(Now >> 32);
+    size = sizeof(utc);
+    (void)RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation", L"RealTimeIsUniversal",
+                       RRF_RT_REG_DWORD, NULL, &utc, &size);
+    lt = ft;                            /* a PC's clock holds local time, unless Windows was told otherwise */
+    if (utc == 0 && !FileTimeToLocalFileTime(&ft, &lt)) {
+        return GetLastError();
+    }
+    u.LowPart = lt.dwLowDateTime;
+    u.HighPart = lt.dwHighDateTime;
+    ClockRecord(&rec, (LONGLONG)Chip, (LONGLONG)(u.QuadPart / 10000000) - 11644473600LL);
+
+    if (!ClockFileOld(&good, sizeof(good), &rec)) {
+        return ERROR_SUCCESS;
+    }
+
+    /* only a real boot partition: the T550 folder is made inside its EFI folder */
+    swprintf(dir, ARRAYSIZE(dir), L"\\\\?\\GLOBALROOT%ls\\EFI\\T550", dev);
+    swprintf(path, ARRAYSIZE(path), L"%ls\\clock.bin", dir);
+    swprintf(tmp, ARRAYSIZE(tmp), L"%ls\\clock.new", dir);
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        BYTE  buf[sizeof(old) + 1];
+        BOOL  ok = ReadFile(h, buf, sizeof(buf), &got, NULL);
+
+        CloseHandle(h);
+        memcpy(&old, buf, sizeof(old));
+        if (ok && !ClockFileOld(&old, got, &rec)) {
+            good = old;
+            return ERROR_SUCCESS;
+        }
+    } else if (!CreateDirectoryW(dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        return GetLastError();
+    }
+    /* a new file first, then the swap: a power cut leaves the old or the new one, and the firmware checks both */
+    h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_WRITE_THROUGH, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return GetLastError();
+    }
+    if (!WriteFile(h, &rec, sizeof(rec), &got, NULL) || got != sizeof(rec) || !FlushFileBuffers(h)) {
+        err = GetLastError() != ERROR_SUCCESS ? GetLastError() : ERROR_WRITE_FAULT;
+    }
+    CloseHandle(h);
+    if (err == ERROR_SUCCESS && !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        err = GetLastError();
+    }
+    if (err != ERROR_SUCCESS) {
+        (void)DeleteFileW(tmp);
+    } else {
+        good = rec;
+    }
+    return err;
+}
+
 static void SvcClock(void)
 {
     ULONGLONG      chip;
@@ -3968,7 +4101,17 @@ static void SvcClock(void)
         break;
     }
     if (!InterlockedCompareExchange(&g_SvcSuspended, 0, 0)) {
+        ULONGLONG chip2;
+        DWORD     err;
+
         InterlockedExchange(&g_SvcClockSet, 1);
+        if (SvcReadChip(&chip2)) {
+            GetSystemTimeAsFileTime(&ft);
+            u.LowPart = ft.dwLowDateTime;
+            u.HighPart = ft.dwHighDateTime;
+            err = ClockToFirmware(chip2, u.QuadPart);
+            (void)RegSetKeyValueW(HKEY_LOCAL_MACHINE, CLOCK_KEY, L"ClockFile", REG_DWORD, &err, sizeof(err));
+        }
     }
 }
 
