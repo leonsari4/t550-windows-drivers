@@ -174,6 +174,13 @@ static __inline int T550ActValid(unsigned long A)
 #define T550_DISP_BLK_NO        0
 #define T550_DISP_BLK_GUARD     1   /* the last start was never confirmed or did not last */
 #define T550_DISP_BLK_USER      2   /* switched off by the user */
+/* the GPU mode of the same driver (render.c).  Full = T550_FULL_*; FullConfirmed = the user saw its picture; the
+   display-only mode keeps its own Confirmed.  FullTold = the user knows why it went off */
+#define T550_DISP_LAST          L"FullLast"     /* stays on the SD card: the last numbers of the GPU mode */
+#define T550_FULL_OFF           0
+#define T550_FULL_ON            1
+#define T550_FULL_BADSTART      2   /* the last start with it was not confirmed or ended early */
+#define T550_FULL_NOSTART       3   /* the driver itself could not start it */
 
 /* Keys for the accelerometer driver (t550accel) */
 #define T550_KEY_ACCEL_MOUNT     30 /* 0..7: axis mapping variant (see t550info) */

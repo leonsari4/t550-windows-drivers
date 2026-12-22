@@ -37,6 +37,7 @@
 #include <shellapi.h>
 #include <commdlg.h>
 #include <wtsapi32.h>
+#include <tlhelp32.h>
 #include <userenv.h>
 #include <shlobj.h>
 #include <cfgmgr32.h>
@@ -119,6 +120,7 @@
 #define IDC_AUTO        122
 #define IDC_REPORT      123
 #define IDC_DISPSW      130     /* T550 screen driver on / off */
+#define IDC_FULLSW      190     /* its GPU mode on / off */
 #define IDC_BTNRESET    131
 #define IDC_HOLDMS      132
 #define IDC_LONGMS      133
@@ -245,7 +247,7 @@ static BOOL      g_Loading;
 enum { C_CPU, C_BATT, C_USB, C_ROT, C_TOUCH, C_SYS, C_DRV, NCARD };
 static RECT g_CardRc[NCARD];
 
-static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BtnList[T550_BTN_COUNT], g_BtnHold, g_BtnLong, g_BtnReset, g_BtnNote, g_DispNow, g_DispSw,
+static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BtnList[T550_BTN_COUNT], g_BtnHold, g_BtnLong, g_BtnReset, g_BtnNote, g_DispNow, g_DispSw, g_FullNow, g_FullSw,
             g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset, g_MemFast, g_MemKhz;
 static char g_SdResult[256];         /* last SD card measurement, for the report */
 #define NLBL 22     /* 12..19 = the buttons, 20 and 21 = the hold times */
@@ -477,6 +479,15 @@ static DWORD DispGet(const wchar_t *Name, BOOL Live)
 static BOOL DispSet(const wchar_t *Name, DWORD V)
 {
     return RegSetKeyValueW(HKEY_LOCAL_MACHINE, T550_DISP_REG, Name, REG_DWORD, &V, sizeof(V)) == ERROR_SUCCESS;
+}
+
+/* what the GPU mode left on the SD card: its numbers from the last start with it */
+static DWORD LastGet(const wchar_t *Name)
+{
+    DWORD v = 0, size = sizeof(v);
+
+    return RegGetValueW(HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\" T550_DISP_LAST, Name, RRF_RT_REG_DWORD, NULL, &v,
+                        &size) == ERROR_SUCCESS ? v : 0;
 }
 
 /* number of this start of Windows (KUSER_SHARED_DATA.BootId; the driver uses the same) */
@@ -1136,7 +1147,7 @@ static void Ap(const char *Fmt, ...)
 
 static const char *Narrow(const wchar_t *W)
 {
-    static char buf[4][320];
+    static char buf[4][1024];
     static int  next;
     char       *b = buf[next];
 
@@ -1347,6 +1358,137 @@ static void ApScreenType(void)
 
 static BOOL DispState(wchar_t *Out, size_t Len);
 
+static BOOL FullState(wchar_t *Out, size_t Len);
+
+/* the last crash of Windows: number and parameters from the head of the newest small memory dump */
+static void ApCrash(void)
+{
+    WIN32_FIND_DATAW fd;
+    wchar_t          dir[MAX_PATH], path[2 * MAX_PATH], best[MAX_PATH] = L"";
+    FILETIME         when = {0, 0};
+    SYSTEMTIME       u, l;
+    HANDLE           h;
+    BYTE             head[0x60];
+    DWORD            got = 0, n = 0;
+
+    GetWindowsDirectoryW(dir, ARRAYSIZE(dir));
+    swprintf(path, ARRAYSIZE(path), L"%s\\Minidump\\*.dmp", dir);
+    h = FindFirstFileW(path, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            n++;
+            if (CompareFileTime(&fd.ftLastWriteTime, &when) > 0) {
+                when = fd.ftLastWriteTime;
+                wcscpy_s(best, ARRAYSIZE(best), fd.cFileName);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (best[0] == 0) {
+        Ap("Windows crashes: no small memory dump found\r\n");
+        return;
+    }
+    swprintf(path, ARRAYSIZE(path), L"%s\\Minidump\\%s", dir, best);
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        if (!ReadFile(h, head, sizeof(head), &got, NULL)) {
+            got = 0;
+        }
+        CloseHandle(h);
+    }
+    memset(&l, 0, sizeof(l));
+    if (FileTimeToSystemTime(&when, &u)) {
+        (void)SystemTimeToTzSpecificLocalTime(NULL, &u, &l);
+    }
+    Ap("Windows crashes: %lu dump(s), newest %04u-%02u-%02u %02u:%02u", n, l.wYear, l.wMonth, l.wDay, l.wHour, l.wMinute);
+    if (got == sizeof(head) && memcmp(head, "PAGEDU64", 8) == 0) {      /* DUMP_HEADER64 */
+        ULONGLONG p[4];
+        DWORD     code;
+
+        memcpy(&code, head + 0x38, sizeof(code));
+        memcpy(p, head + 0x40, sizeof(p));
+        Ap(", stop 0x%08lx (%llx, %llx, %llx, %llx)\r\n", code, p[0], p[1], p[2], p[3]);
+    } else {
+        Ap(", not readable\r\n");
+    }
+}
+
+/* the GPU mode: this start, and the last start with it (also after a start with a black picture) */
+static void ApGpuMode(void)
+{
+    static const wchar_t *num[] = {L"FullMB", L"FullJobs", L"FullOps", L"FullBad", L"FullLost", L"FullVsyncs", L"FullFlips",
+                                   L"FullPreempts", L"FullResets", L"FullPagedKB", L"GpuOn", L"GpuWhy", L"GpuWhyValue",
+                                   L"GpuVersion", L"GpuOps", L"CpuOps", L"GpuBatches", L"GpuMs", L"GpuLongestUs", L"GpuIrqs",
+                                   L"GpuIrqErrors", L"GpuShows", L"GpuLongestShowUs"};
+    static const wchar_t *more[] = {L"Boot", L"Seconds", L"Status", L"Active", L"Visible", L"Rotation", L"FlipOn", L"FlipWhy",
+                                    L"Flips"};
+    static DWORD trace[96 * 3];
+    wchar_t t[600];
+    DWORD   size = sizeof(trace), i, n;
+
+    (void)FullState(t, ARRAYSIZE(t));
+    Ap("GPU mode       : %s\r\n", Narrow(t));
+    Ap("GPU mode guard : full %lu, confirmed %lu, told %lu\r\n", DispGet(L"Full", FALSE), DispGet(L"FullConfirmed", FALSE),
+       DispGet(L"FullTold", FALSE));
+    if (DispGet(L"FullOn", TRUE)) {
+        Ap("GPU mode now   :");
+        for (i = 0; i < ARRAYSIZE(num); i++) {
+            Ap(" %s=%lu", Narrow(num[i]), DispGet(num[i], TRUE));
+        }
+        Ap("\r\n");
+    }
+    if (LastGet(L"Boot") != 0) {
+        Ap("GPU mode last  :");
+        for (i = 0; i < ARRAYSIZE(more); i++) {
+            Ap(" %s=%lu", Narrow(more[i]), LastGet(more[i]));
+        }
+        for (i = 0; i < ARRAYSIZE(num); i++) {
+            Ap(" %s=%lu", Narrow(num[i]), LastGet(num[i]));
+        }
+        Ap("\r\n");
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\" T550_DISP_LAST, L"Trace", RRF_RT_REG_BINARY, NULL, trace,
+                         &size) == ERROR_SUCCESS) {
+            Ap("GPU mode calls : %lu,", LastGet(L"Traces"));
+            for (i = 0; i + 2 < size / sizeof(DWORD); i += 3) {
+                if (trace[i] == 0) {
+                    break;
+                }
+                Ap(" ");
+                for (n = 4; n-- > 0;) {
+                    char c = (char)(trace[i] >> (8 * n));
+
+                    Ap("%c", c >= 32 && c < 127 ? c : '?');
+                }
+                Ap(":%lx", trace[i + 1]);
+                if (trace[i + 2] != 0) {
+                    Ap("!%lx", trace[i + 2]);
+                }
+            }
+            Ap("\r\n");
+        }
+        size = sizeof(t);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\" T550_DISP_LAST, L"Desktop", RRF_RT_REG_SZ, NULL, t, &size) ==
+            ERROR_SUCCESS) {
+            Ap("GPU mode dwm   : %s\r\n", Narrow(t));
+        }
+        {
+            BYTE  bad[256];
+            DWORD len = sizeof(bad);
+
+            if (LastGet(L"FullBad") != 0 &&
+                RegGetValueW(HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\" T550_DISP_LAST, L"FullFirstBad", RRF_RT_REG_BINARY, NULL,
+                             bad, &len) == ERROR_SUCCESS) {
+                Ap("GPU mode bad   :");
+                for (i = 0; i < len; i++) {
+                    Ap("%s%02x", i % 4 == 0 ? " " : "", bad[i]);
+                }
+                Ap("\r\n");
+            }
+        }
+    }
+    ApCrash();
+}
+
 static void ApDispButtons(void)
 {
     static const wchar_t *live[] = {L"Boot", L"Status", L"Running", L"Width", L"Height", L"Pitch", L"Format", L"Address",
@@ -1372,6 +1514,7 @@ static void ApDispButtons(void)
         Ap(" %08lx", DispGet(name, TRUE));
     }
     Ap("\r\n");
+    ApGpuMode();
     for (i = 0; i < T550_BTN_COUNT; i++) {
         ULONG act = BtnAct(i);
 
@@ -2385,6 +2528,8 @@ static void CreateSettings(HWND P)
     g_BtnReset = Ctl(P, L"BUTTON", L"Reset buttons to defaults", BS_PUSHBUTTON | WS_TABSTOP, IDC_BTNRESET);
     g_DispNow = Ctl(P, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1);
     g_DispSw = Ctl(P, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, IDC_DISPSW);
+    g_FullNow = Ctl(P, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1);
+    g_FullSw = Ctl(P, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, IDC_FULLSW);
     g_Charge = Combo(P, IDC_CHARGE, g_ChargeNames, ARRAYSIZE(g_ChargeNames));
     g_Otg = Ctl(P, L"BUTTON", L"Power USB devices automatically when an OTG adapter is plugged in",
                 BS_AUTOCHECKBOX | WS_TABSTOP, IDC_OTG);
@@ -2592,6 +2737,10 @@ static void LayoutSettings(void)
     dw = Place(dw, g_DispNow, cx + pad, y, cardW - 2 * pad, S(66));
     y += S(72);
     dw = Place(dw, g_DispSw, cx + pad, y, min(cardW - 2 * pad, S(400)), ctlH);
+    y += rowH;
+    dw = Place(dw, g_FullNow, cx + pad, y, cardW - 2 * pad, S(44));
+    y += S(50);
+    dw = Place(dw, g_FullSw, cx + pad, y, min(cardW - 2 * pad, S(400)), ctlH);
     y += rowH;
     dw = Place(dw, g_Lbl[10], cx + pad, y, lblW, ctlH);
     dw = Place(dw, g_GpuMode, ctlX, y, ctlW, S(200));
@@ -2939,6 +3088,40 @@ static BOOL DispState(wchar_t *Out, size_t Len)
     return TRUE;
 }
 
+/* the GPU mode of the T550 screen driver; TRUE = the button can be used */
+static BOOL FullState(wchar_t *Out, size_t Len)
+{
+    const DRV *d = &g_Drv[D_DISP];
+    DWORD      full = DispGet(L"Full", FALSE);
+    BOOL       ours = d->Present && !d->Other && d->Problem != 1 && d->Problem != 28;
+
+    if (DispGet(L"FullOn", TRUE)) {
+        swprintf(Out, Len, L"GPU mode: on. The graphics chip has made %lu copies and shown %lu pictures.%s",
+                 DispGet(L"GpuOps", TRUE), DispGet(L"GpuShows", TRUE),
+                 !DispGet(L"GpuOn", TRUE) ? L" The chip has stopped; the processor goes on in its place." :
+                 full != T550_FULL_ON ? L" Off from the next start on." :
+                 DispGet(L"FullConfirmed", FALSE) ? L"" : L" You have not confirmed yet that it works.");
+        return TRUE;
+    }
+    if (full == T550_FULL_ON) {
+        wcscpy_s(Out, Len, L"GPU mode: starts with the next start of Windows.");
+        return TRUE;
+    }
+    if (!ours || !d->Running || DispGet(L"Blocked", FALSE) || !DispGet(L"Confirmed", FALSE)) {
+        wcscpy_s(Out, Len, L"GPU mode: off. It needs the T550 screen driver, running and confirmed.");
+        return FALSE;
+    }
+    if (full == T550_FULL_BADSTART) {
+        wcscpy_s(Out, Len, L"GPU mode: off, because the last start with it was not confirmed or ended early. Please save a report.");
+    } else if (full == T550_FULL_NOSTART) {
+        swprintf(Out, Len, L"GPU mode: off, the driver could not start it (0x%08lx, chip %lu). Please save a report.",
+                 LastGet(L"Status"), LastGet(L"GpuWhy"));
+    } else {
+        wcscpy_s(Out, Len, L"GPU mode: off. New and experimental: the graphics chip then puts the picture together.");
+    }
+    return TRUE;
+}
+
 static void LiveTexts(void)
 {
     wchar_t t[512];
@@ -2948,6 +3131,10 @@ static void LiveTexts(void)
     }
     EnableWindow(g_DispSw, DispState(t, ARRAYSIZE(t)));
     SetText(g_DispNow, t);
+    EnableWindow(g_FullSw, FullState(t, ARRAYSIZE(t)));
+    SetText(g_FullNow, t);
+    SetText(g_FullSw, DispGet(L"Full", FALSE) == T550_FULL_ON ? L"Switch the GPU mode off from the next start on"
+                                                              : L"Try the GPU mode at the next start");
     SetText(g_DispSw, DispGet(L"Blocked", FALSE) ? L"Use the T550 screen driver from the next start on"
                                                  : L"Use Microsoft's screen driver from the next start on");
     {
@@ -3416,6 +3603,32 @@ static void SwitchDisp(void)
                 L"T550 Drivers - screen driver", ok ? MB_ICONINFORMATION : MB_ICONWARNING);
 }
 
+static void SwitchFull(void)
+{
+    BOOL on = DispGet(L"Full", FALSE) != T550_FULL_ON, ok;
+
+    if (on && MessageBoxW(g_Wnd,
+                          L"The GPU mode is experimental. The next start of Windows lets the graphics chip put the picture "
+                          L"together. Programs do not get 3D from it yet.\n\n"
+                          L"The screen may stay black. Then just wait: if you do not confirm the picture, the tablet restarts by "
+                          L"itself after about 5 minutes and goes back to the screen driver you use now. You can also hold Power "
+                          L"and Volume Down together until it restarts.\n\n"
+                          L"Save your work first. Try it at the next start?",
+                          L"T550 Drivers - GPU mode", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        return;
+    }
+    if (on) {
+        ok = DispSet(L"FullConfirmed", 0) && DispSet(L"FullTold", 1) && DispSet(L"ArmedBoot", 0) && DispSet(L"Full", T550_FULL_ON);
+    } else {
+        ok = DispSet(L"Full", T550_FULL_OFF) && DispSet(L"FullConfirmed", 0) && DispSet(L"ArmedBoot", 0);
+    }
+    LiveTexts();
+    MessageBoxW(g_Wnd, !ok ? L"The setting could not be stored." :
+                on ? L"Restart the tablet to try the GPU mode. A window then asks if the picture looks right." :
+                     L"From the next start on, the GPU mode is off.",
+                L"T550 Drivers - GPU mode", ok ? MB_ICONINFORMATION : MB_ICONWARNING);
+}
+
 static void OnCommand(int Id, int Code)
 {
     LRESULT i;
@@ -3504,6 +3717,9 @@ static void OnCommand(int Id, int Code)
         break;
     case IDC_DISPSW:
         SwitchDisp();
+        break;
+    case IDC_FULLSW:
+        SwitchFull();
         break;
     case IDC_OTG:
         (void)SetValue(&GUID_T550_BATT, T550_KEY_BATT_OTG, SendMessageW(g_Otg, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -4161,7 +4377,8 @@ static DWORD SvcMessage(const wchar_t *Title, const wchar_t *Text, DWORD Style, 
                            Style | MB_SETFOREGROUND | MB_TOPMOST, Timeout, &answer, TRUE) ? answer : 0;
 }
 
-static DWORD SvcShutdown(BOOL Restart)
+/* the service may use this right, but has to switch it on */
+static void SvcRight(const wchar_t *Name)
 {
     HANDLE           tok;
     TOKEN_PRIVILEGES tp;
@@ -4169,12 +4386,79 @@ static DWORD SvcShutdown(BOOL Restart)
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
         tp.PrivilegeCount = 1;
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        if (LookupPrivilegeValueW(NULL, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid)) {
+        if (LookupPrivilegeValueW(NULL, Name, &tp.Privileges[0].Luid)) {
             (void)AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL);
         }
         CloseHandle(tok);
     }
-    return InitiateShutdownW(NULL, NULL, 0, Restart ? SHUTDOWN_RESTART : SHUTDOWN_POWEROFF,
+}
+
+/*
+ * The GPU mode is new: how does Windows' desktop (dwm.exe) take it?  Counts how often it had to start and keeps the
+ * names of the graphics libraries it uses (FullLast\Desktop, for the report).
+ */
+static void SvcWatchDesktop(void)
+{
+    static const wchar_t *want[] = {L"d3d", L"dxgi", L"dxcore", L"dcomp", L"t550"};
+    static DWORD   last, starts;
+    static wchar_t old[400];
+    PROCESSENTRY32W pe;
+    MODULEENTRY32W  me;
+    HANDLE          h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    DWORD           pid = 0, i;
+    wchar_t         t[400] = L"";
+
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(h, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"dwm.exe") == 0) {
+                pid = pe.th32ProcessID;
+            }
+        } while (Process32NextW(h, &pe));
+    }
+    CloseHandle(h);
+    if (pid != 0 && pid != last) {
+        starts++;
+    }
+    last = pid;
+    swprintf(t, ARRAYSIZE(t), L"%s, started %lu time(s):", pid != 0 ? L"running" : L"NOT RUNNING", starts);
+    if (pid != 0) {
+        h = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+        me.dwSize = sizeof(me);
+        if (h == INVALID_HANDLE_VALUE) {
+            wcscat_s(t, ARRAYSIZE(t), L" libraries not readable");
+        } else {
+            if (Module32FirstW(h, &me)) {
+                do {
+                    for (i = 0; i < ARRAYSIZE(want); i++) {
+                        if (_wcsnicmp(me.szModule, want[i], wcslen(want[i])) == 0 &&
+                            wcslen(t) + wcslen(me.szModule) + 2 < ARRAYSIZE(t)) {
+                            wcscat_s(t, ARRAYSIZE(t), L" ");
+                            wcscat_s(t, ARRAYSIZE(t), me.szModule);
+                            break;
+                        }
+                    }
+                } while (Module32NextW(h, &me));
+            }
+            CloseHandle(h);
+        }
+    }
+    if (wcscmp(t, old) != 0) {
+        wcscpy_s(old, ARRAYSIZE(old), t);
+        (void)RegSetKeyValueW(HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\" T550_DISP_LAST, L"Desktop", REG_SZ, t,
+                              (DWORD)((wcslen(t) + 1) * sizeof(wchar_t)));
+    }
+}
+
+/* Force: also with programs that do not end by themselves */
+static DWORD SvcShutdown(BOOL Restart, BOOL Force)
+{
+    SvcRight(SE_SHUTDOWN_NAME);
+    return InitiateShutdownW(NULL, NULL, 0, (Restart ? SHUTDOWN_RESTART : SHUTDOWN_POWEROFF) |
+                             (Force ? SHUTDOWN_FORCE_OTHERS | SHUTDOWN_FORCE_SELF : 0),
                              SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED);
 }
 
@@ -4207,16 +4491,16 @@ static DWORD SvcAction(ULONG Btn, ULONG Act)
     case T550_ACT_LOCK:
         return SvcScreen(2);
     case T550_ACT_SHUTDOWN:
-        return SvcShutdown(FALSE);
+        return SvcShutdown(FALSE, FALSE);
     case T550_ACT_RESTART:
-        return SvcShutdown(TRUE);
+        return SvcShutdown(TRUE, FALSE);
     case T550_ACT_SLIDE:
         GetSystemDirectoryW(win, ARRAYSIZE(win));
         swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\\SlideToShutDown.exe\"", win);
         err = SvcRunAsUser(cmd);
         if (err != ERROR_SUCCESS &&
             SvcMessage(L"T550 Drivers", L"Shut down the tablet now?", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, 20) == IDYES) {
-            err = SvcShutdown(FALSE);
+            err = SvcShutdown(FALSE, FALSE);
         }
         return err;
     case T550_ACT_RUN:
@@ -4270,14 +4554,93 @@ static DWORD WINAPI SvcButtons(LPVOID Param)
     }
 }
 
+#define FULL_WAIT_MS    300000      /* the GPU mode has to be confirmed within this time after the start */
+
+static BOOL SvcSomeone(void)        /* is a user logged on at the screen? */
+{
+    HANDLE tok = NULL;
+
+    if (!WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &tok)) {
+        return FALSE;
+    }
+    CloseHandle(tok);
+    return TRUE;
+}
+
+/* the first start in the GPU mode: Yes keeps it, No switches it off; without an answer (black picture) the tablet
+   restarts by itself.  Since = when this service started */
+static void SvcAskFull(ULONGLONG Since)
+{
+    ULONGLONG gone = GetTickCount64() - Since;
+    DWORD     a;
+
+    if (gone < FULL_WAIT_MS) {
+        if (!SvcSomeone() || WaitForSingleObject(g_SvcStop, 10000) == WAIT_OBJECT_0) {
+            return;
+        }
+        gone = GetTickCount64() - Since;
+        a = SvcMessage(L"T550 Drivers - GPU mode",
+                       L"This start uses the GPU mode: the graphics chip puts the picture together (experimental).\n\n"
+                       L"Does the picture look right? Turn the tablet once and move a window before you answer.\n\n"
+                       L"Yes = keep it.\nNo = switch it off.\nNo answer within a few minutes = the tablet restarts by itself "
+                       L"without it.",
+                       MB_YESNO | MB_ICONQUESTION, gone + 60000 < FULL_WAIT_MS ? (DWORD)((FULL_WAIT_MS - gone) / 1000) : 60);
+        if (a == IDYES) {
+            (void)DispSet(L"FullConfirmed", 1);
+            (void)DispSet(L"ArmedBoot", 0);
+            return;
+        }
+        if (a == IDNO) {
+            (void)DispSet(L"Full", T550_FULL_OFF);
+            (void)DispSet(L"ArmedBoot", 0);
+            (void)SvcMessage(L"T550 Drivers - GPU mode",
+                             L"The GPU mode is off from the next start on.\n\n"
+                             L"Please save a report first (T550 Drivers > Report), then restart the tablet.",
+                             MB_OK | MB_ICONINFORMATION, 0);
+            return;
+        }
+        if (a != 32000 /* IDTIMEOUT */) {
+            return;         /* could not be shown: the time limit above still counts */
+        }
+    }
+    (void)DispSet(L"Full", T550_FULL_BADSTART);
+    (void)DispSet(L"FullTold", 0);
+    (void)DispSet(L"ArmedBoot", 0);
+    (void)SvcShutdown(TRUE, TRUE);
+}
+
 /* first start with a new T550 screen driver: only the user can say that the picture is there */
 static DWORD WINAPI SvcAskScreen(LPVOID Param)
 {
+    const ULONGLONG since = GetTickCount64();
+
     (void)Param;
+    SvcRight(SE_DEBUG_NAME);            /* only to look at dwm.exe, see SvcWatchDesktop */
     while (WaitForSingleObject(g_SvcStop, 5000) != WAIT_OBJECT_0) {
         HANDLE tok = NULL;
-        DWORD  a;
+        DWORD  a, full = DispGet(L"Full", FALSE);
 
+        if (DispGet(L"FullOn", TRUE)) {
+            SvcWatchDesktop();
+            if (full == T550_FULL_ON && !DispGet(L"FullConfirmed", FALSE) && DispGet(L"ArmedBoot", FALSE) == BootId()) {
+                SvcAskFull(since);
+            }
+            continue;
+        }
+        if ((full == T550_FULL_BADSTART || full == T550_FULL_NOSTART) && !DispGet(L"FullTold", FALSE) && SvcSomeone()) {
+            if (WaitForSingleObject(g_SvcStop, 10000) == WAIT_OBJECT_0) {
+                break;
+            }
+            (void)DispSet(L"FullTold", 1);
+            (void)SvcMessage(L"T550 Drivers - GPU mode",
+                             full == T550_FULL_NOSTART ?
+                             L"The GPU mode could not start, so it is switched off. This start uses Microsoft's screen driver, "
+                             L"the next one the T550 screen driver again.\n\nPlease save a report (T550 Drivers > Report)." :
+                             L"The last start with the GPU mode was not confirmed or ended early, so it is switched off again.\n\n"
+                             L"Please save a report (T550 Drivers > Report): it shows how far the start came.",
+                             MB_OK | MB_ICONINFORMATION, 0);
+            continue;
+        }
         if (DispGet(L"Blocked", FALSE) || DispGet(L"Confirmed", FALSE) || DispGet(L"ArmedBoot", FALSE) != BootId() ||
             !DispGet(L"Running", TRUE) || !WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &tok)) {
             continue;
@@ -4413,7 +4776,7 @@ static VOID WINAPI SvcMain(DWORD Argc, LPWSTR *Argv)
     if (handle != NULL && unreg != NULL) {
         (void)unreg(handle);
     }
-    if (DispGet(L"Confirmed", FALSE) && DispGet(L"ArmedBoot", FALSE)) {
+    if (DispGet(DispGet(L"FullOn", TRUE) ? L"FullConfirmed" : L"Confirmed", FALSE) && DispGet(L"ArmedBoot", FALSE)) {
         (void)DispSet(L"ArmedBoot", 0);     /* a proper shut down: this start was good */
     }
     SvcClock();     /* keep a time changed in the last seconds */

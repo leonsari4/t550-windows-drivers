@@ -130,6 +130,21 @@ tick it. The GPU test in Settings > Help needs Microsoft's screen driver.
   - T550 Drivers > Settings > Graphics shows which driver is in use and
     switches between them (from the next start on).
 
+GPU mode (experimental, off at first; needs firmware v0.61)
+  In the normal mode of the GPU driver the processor copies the picture.
+  In the GPU mode the graphics chip (Adreno 306) does it, and Windows sees
+  a full graphics driver. Programs do not get 3D from it yet: the Direct3D
+  and OpenGL parts come later.
+  - Switch it on with T550 Drivers > Settings > Graphics > "Try the GPU
+    mode at the next start", then restart.
+  - After the start a window asks if the picture looks right. Yes keeps
+    the mode, No switches it off.
+  - Black screen? Just wait. Without your answer the tablet restarts by
+    itself after about 5 minutes and uses the normal mode again. Holding
+    Power and Volume Down until it restarts does the same.
+  - Then please save a report: it also contains the numbers of the last
+    start with the GPU mode.
+
 
 Date and time
 -------------

@@ -55,6 +55,8 @@
   <ItemGroup>
     <ClCompile Include="disp.c" />
     <ClCompile Include="flip.c" />
+    <ClCompile Include="render.c" />
+    <ClCompile Include="adreno.c" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>
