@@ -5,13 +5,17 @@
  * (d3d10level9.dll), which talks to a Direct3D 9 driver: this file. It keeps textures and buffers, translates the
  * small programs of Direct3D (shader model 2) for the Adreno 306 and sends the work to t550disp.sys.
  *
- * So far: answers all questions, keeps everything in ordinary memory, does not draw yet.
+ * Textures and pictures live in graphics memory, one allocation each. Jobs are collected and sent together; whatever
+ * the chip cannot do yet, the processor does in the same memory after the chip is done with it.
+ *
+ * So far: clearing, copying and showing pictures. No programs (shaders) yet, so draw calls do nothing.
  */
 #define D3D_UMD_INTERFACE_VERSION D3D_UMD_INTERFACE_VERSION_WIN8
 #include <windows.h>
 #include <d3d9types.h>
 #include <d3d9caps.h>
 #include <d3dumddi.h>
+#include "../common/t550gpu.h"
 #include "um.h"
 
 #define NFUNC (sizeof(D3DDDI_DEVICEFUNCS) / sizeof(void *))
@@ -223,14 +227,94 @@ static HRESULT APIENTRY GetCaps(HANDLE Adapter, CONST D3DDDIARG_GETCAPS *A)
     return hr;
 }
 
+/* ---- sending jobs ---- */
+
+static HRESULT Send(UM_DEVICE *D)
+{
+    D3DDDICB_RENDER c;
+    HRESULT hr;
+
+    if (D->CmdUsed == 0)
+        return S_OK;
+    ZeroMemory(&c, sizeof(c));
+    c.CommandLength = D->CmdUsed;
+    c.NumAllocations = D->ListUsed;
+    c.hContext = D->Context;
+    hr = D->Cb.pfnRenderCb(D->Runtime, &c);
+    Trace("send: %u jobs, %u bytes, %u allocations -> %08lx\r\n", D->Cmds, D->CmdUsed, D->ListUsed, hr);
+    D->CmdUsed = D->Cmds = D->ListUsed = 0;
+    if (SUCCEEDED(hr)) {                /* Windows gives new buffers for the next jobs */
+        D->Cmd = c.pNewCommandBuffer;
+        D->CmdSize = c.NewCommandBufferSize;
+        D->List = c.pNewAllocationList;
+        D->ListSize = c.NewAllocationListSize;
+        D->Patch = c.pNewPatchLocationList;
+        D->PatchSize = c.NewPatchLocationListSize;
+    }
+    return hr;
+}
+
+/* room for one more job with up to two allocations */
+static PVOID Job(UM_DEVICE *D, UINT Kind, UINT Bytes)
+{
+    T550_CMD *c;
+
+    if (D->Cmds >= T550_CMDS_MAX || D->CmdUsed + Bytes > D->CmdSize || D->ListUsed + 2 > D->ListSize)
+        (VOID)Send(D);
+    if (D->CmdUsed + Bytes > D->CmdSize)
+        return NULL;
+    c = (T550_CMD *)(D->Cmd + D->CmdUsed);
+    ZeroMemory(c, Bytes);
+    c->Kind = Kind;
+    c->Size = Bytes;
+    D->CmdUsed += Bytes;
+    D->Cmds++;
+    return c;
+}
+
+/* the place of an allocation in the list of the current buffer */
+static UINT Listed(UM_DEVICE *D, const UM_RESOURCE *R, BOOL Write)
+{
+    UINT i;
+
+    for (i = 0; i < D->ListUsed && D->List[i].hAllocation != R->Alloc; i++) {
+    }
+    if (i == D->ListUsed) {
+        D->List[i].hAllocation = R->Alloc;
+        D->List[i].Value = 0;
+        D->ListUsed++;
+    }
+    if (Write)
+        D->List[i].WriteOperation = 1;
+    return i;
+}
+
+static BOOL Waiting(const UM_DEVICE *D, const UM_RESOURCE *R)
+{
+    UINT i;
+
+    for (i = 0; i < D->ListUsed; i++) {
+        if (D->List[i].hAllocation == R->Alloc)
+            return TRUE;
+    }
+    return FALSE;
+}
+
 /* ---- textures and buffers ---- */
+
+/* bytes in one line of blocks that starts at the left edge */
+static UINT LineBytes(const UM_RESOURCE *R, UINT Width)
+{
+    return (Width + R->Block - 1) / R->Block * R->Block * R->Block * R->Bits / 8;
+}
 
 static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *A)
 {
+    UM_DEVICE *d = Device;
     UM_RESOURCE *r;
+    UINT64 total = 0;
     UINT i, bits, block;
 
-    (VOID)Device;
     Trace("CreateResource fmt %u pool %u flags %08x surf %u mip %u %ux%ux%u sys %p pitch %u source %u\r\n", A->Format, A->Pool, A->Flags.Value, A->SurfCount, A->MipLevels,
           A->pSurfList[0].Width, A->pSurfList[0].Height, A->pSurfList[0].Depth, A->pSurfList[0].pSysMem, A->pSurfList[0].SysMemPitch, A->VidPnSourceId);
     if (!FormatSize(A->Format, &bits, &block) || A->SurfCount == 0 || A->SurfCount > 4096)
@@ -247,140 +331,473 @@ static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *
     for (i = 0; i < A->SurfCount; i++) {
         const D3DDDI_SURFACEINFO *in = &A->pSurfList[i];
         UM_SURFACE *s = &r->Surf[i];
-        const UINT w = (in->Width + block - 1) / block, h = (max(in->Height, 1) + block - 1) / block;
 
         s->Width = in->Width;
         s->Height = max(in->Height, 1);
-        s->Rows = h;
+        s->Depth = max(in->Depth, 1);
+        s->Rows = (s->Height + block - 1) / block;
         if (in->pSysMem) {              /* the program's own memory */
-            s->Depth = max(in->Depth, 1);
-            s->Slice = in->SysMemSlicePitch;
             s->Mem = (UCHAR *)in->pSysMem;
             s->Pitch = in->SysMemPitch;
-            s->Foreign = TRUE;
+            s->Slice = in->SysMemSlicePitch;
             continue;
         }
-        s->Slice = 0;
-        s->Pitch = (w * block * block * bits / 8 + 63) & ~63u;
-        s->Depth = max(in->Depth, 1);
-        s->Mem = Zero((SIZE_T)s->Pitch * h * s->Depth);
-        if (!s->Mem) {
-            while (i-- > 0) {
-                if (!r->Surf[i].Foreign)
-                    Drop(r->Surf[i].Mem);
-            }
+        s->Pitch = T550_PITCH(LineBytes(r, s->Width));
+        s->Offset = (UINT)total;
+        total = T550_SURF(total + (UINT64)s->Pitch * s->Rows * s->Depth);
+        if (total > 0x7FFFFFFF) {
             Drop(r);
             return E_OUTOFMEMORY;
         }
     }
+    r->Bytes = (UINT)total;
+    if (total != 0 && A->Pool == D3DDDIPOOL_SYSTEMMEM) {
+        r->Own = Zero((SIZE_T)total);
+        if (!r->Own) {
+            Drop(r);
+            return E_OUTOFMEMORY;
+        }
+        for (i = 0; i < r->Count; i++) {
+            if (!r->Surf[i].Mem)
+                r->Surf[i].Mem = r->Own + r->Surf[i].Offset;
+        }
+    } else if (total != 0) {
+        T550_ALLOC_INFO info;
+        D3DDDI_ALLOCATIONINFO a;
+        D3DDDICB_ALLOCATE c;
+        HRESULT hr;
+
+        ZeroMemory(&info, sizeof(info));
+        info.Magic = T550_ALLOC_MAGIC;
+        info.Kind = A->Flags.Primary ? T550_ALLOC_PRIMARY : T550_ALLOC_OWN;
+        info.Width = r->Surf[0].Width;
+        info.Height = r->Surf[0].Height;
+        info.Pitch = r->Surf[0].Pitch;
+        info.Format = A->Format;
+        info.Bytes = (total + 4095) & ~4095ull;
+        ZeroMemory(&a, sizeof(a));
+        a.pPrivateDriverData = &info;
+        a.PrivateDriverDataSize = sizeof(info);
+        a.VidPnSourceId = A->VidPnSourceId;
+        a.Flags.Primary = A->Flags.Primary;
+        ZeroMemory(&c, sizeof(c));
+        c.hResource = A->hResource;
+        c.NumAllocations = 1;
+        c.pAllocationInfo = &a;
+        hr = d->Cb.pfnAllocateCb(d->Runtime, &c);
+        Trace("  allocate %u bytes -> %08lx, handle %x\r\n", (UINT)info.Bytes, hr, a.hAllocation);
+        if (FAILED(hr)) {
+            Drop(r);
+            return hr;
+        }
+        r->Alloc = a.hAllocation;
+    }
+    A->hResource = r;
+    return S_OK;
+}
+
+/* a picture shared by another program or made by Windows itself */
+static HRESULT APIENTRY OpenResource(HANDLE Device, D3DDDIARG_OPENRESOURCE *A)
+{
+    T550_ALLOC_INFO info;
+    UM_RESOURCE *r;
+    UINT bits, block;
+
+    (VOID)Device;
+    Trace("OpenResource %u allocations, private %u bytes\r\n", A->NumAllocations, A->pOpenAllocationInfo[0].PrivateDriverDataSize);
+    if (A->NumAllocations != 1 || A->pOpenAllocationInfo[0].PrivateDriverDataSize < sizeof(info))
+        return E_INVALIDARG;
+    CopyMemory(&info, A->pOpenAllocationInfo[0].pPrivateDriverData, sizeof(info));
+    if (info.Magic != T550_ALLOC_MAGIC || !FormatSize(info.Format, &bits, &block))
+        return E_INVALIDARG;
+    r = Zero(sizeof(*r));
+    if (!r)
+        return E_OUTOFMEMORY;
+    r->Runtime = A->hResource;
+    r->Format = info.Format;
+    r->Bits = bits;
+    r->Block = block;
+    r->Count = 1;
+    r->Bytes = (UINT)info.Bytes;
+    r->Alloc = A->pOpenAllocationInfo[0].hAllocation;
+    r->Opened = TRUE;
+    r->Surf[0].Width = info.Width;
+    r->Surf[0].Height = info.Height;
+    r->Surf[0].Depth = 1;
+    r->Surf[0].Rows = (info.Height + block - 1) / block;
+    r->Surf[0].Pitch = info.Pitch;
     A->hResource = r;
     return S_OK;
 }
 
 static HRESULT APIENTRY DestroyResource(HANDLE Device, HANDLE Resource)
 {
+    UM_DEVICE *d = Device;
     UM_RESOURCE *r = Resource;
-    UINT i;
 
-    (VOID)Device;
-    for (i = 0; i < r->Count; i++) {
-        if (!r->Surf[i].Foreign)
-            Drop(r->Surf[i].Mem);
+    if (d->Target == r)
+        d->Target = NULL;
+    if (r->Alloc && Waiting(d, r))
+        (VOID)Send(d);
+    if (r->Alloc && !r->Opened) {
+        D3DDDICB_DEALLOCATE c;
+
+        ZeroMemory(&c, sizeof(c));
+        c.hResource = r->Runtime;
+        (VOID)d->Cb.pfnDeallocateCb(d->Runtime, &c);
     }
+    Drop(r->Own);
     Drop(r);
     return S_OK;
 }
 
+/* the processor's view of a resource; several at a time are counted */
+static HRESULT Map(UM_DEVICE *D, UM_RESOURCE *R, D3DDDI_LOCKFLAGS F)
+{
+    D3DDDICB_LOCK c;
+    HRESULT hr;
+
+    if (!R->Alloc || R->Locks > 0) {
+        R->Locks++;
+        return S_OK;
+    }
+    if (!F.NoOverwrite && Waiting(D, R)) {
+        hr = Send(D);
+        if (FAILED(hr))
+            return hr;
+    }
+    ZeroMemory(&c, sizeof(c));
+    c.hAllocation = R->Alloc;
+    c.Flags.LockEntire = 1;
+    c.Flags.ReadOnly = F.ReadOnly;
+    c.Flags.WriteOnly = F.WriteOnly;
+    c.Flags.DonotWait = F.DoNotWait;
+    c.Flags.IgnoreSync = F.NoOverwrite;
+    hr = D->Cb.pfnLockCb(D->Runtime, &c);
+    if (FAILED(hr))
+        return hr;
+    R->Map = c.pData;
+    R->Locks = 1;
+    return S_OK;
+}
+
+static VOID Unmap(UM_DEVICE *D, UM_RESOURCE *R)
+{
+    D3DDDICB_UNLOCK c;
+
+    if (R->Locks == 0 || --R->Locks > 0 || !R->Alloc)
+        return;
+    c.NumAllocations = 1;
+    c.phAllocations = &R->Alloc;
+    (VOID)D->Cb.pfnUnlockCb(D->Runtime, &c);
+    R->Map = NULL;
+}
+
+static UCHAR *At(const UM_RESOURCE *R, UINT Sub)
+{
+    return R->Surf[Sub].Mem ? R->Surf[Sub].Mem : R->Map + R->Surf[Sub].Offset;
+}
+
 static HRESULT APIENTRY Lock(HANDLE Device, D3DDDIARG_LOCK *A)
 {
+    UM_DEVICE *d = Device;
     UM_RESOURCE *r = A->hResource;
-    UM_SURFACE *s;
-    SIZE_T at = 0;
+    const UM_SURFACE *s;
+    SIZE_T at = 0, slice;
+    HRESULT hr;
 
-    (VOID)Device;
     if (A->SubResourceIndex >= r->Count)
         return E_INVALIDARG;
     s = &r->Surf[A->SubResourceIndex];
+    slice = s->Slice ? s->Slice : (SIZE_T)s->Pitch * s->Rows;
     if (A->Flags.RangeValid)
         at = A->Range.Offset;
     else if (A->Flags.AreaValid)
-        at = (SIZE_T)(A->Area.top / r->Block) * s->Pitch + (SIZE_T)(A->Area.left / r->Block) * r->Block * r->Block * r->Bits / 8;
+        at = (SIZE_T)(A->Area.top / r->Block) * s->Pitch + LineBytes(r, A->Area.left);
     else if (A->Flags.BoxValid)
-        at = (SIZE_T)A->Box.Front * (s->Slice ? s->Slice : s->Pitch * s->Rows) + (SIZE_T)(A->Box.Top / r->Block) * s->Pitch +
-             (SIZE_T)(A->Box.Left / r->Block) * r->Block * r->Block * r->Bits / 8;
-    A->pSurfData = s->Mem + at;
+        at = A->Box.Front * slice + (SIZE_T)(A->Box.Top / r->Block) * s->Pitch + LineBytes(r, A->Box.Left);
+    hr = A->Flags.NotifyOnly ? S_OK : Map(d, r, A->Flags);
+    Trace("Lock sub %u flags %08x -> %08lx\r\n", A->SubResourceIndex, A->Flags.Value, hr);
+    if (FAILED(hr))
+        return hr;
+    A->pSurfData = A->Flags.NotifyOnly && !s->Mem ? NULL : At(r, A->SubResourceIndex) + at;
     A->Pitch = s->Pitch;
-    A->SlicePitch = s->Slice ? s->Slice : s->Pitch * s->Rows;
-    Trace("Lock sub %u flags %08x\r\n", A->SubResourceIndex, A->Flags.Value);
+    A->SlicePitch = (UINT)slice;
     return S_OK;
 }
 
 static HRESULT APIENTRY Unlock(HANDLE Device, CONST D3DDDIARG_UNLOCK *A)
 {
-    (VOID)Device; (VOID)A;
+    if (!A->Flags.NotifyOnly)
+        Unmap(Device, A->hResource);
     return S_OK;
 }
 
-/* a rectangle from one surface to another of the same format */
-static VOID CopyArea(const UM_RESOURCE *D, UINT Ds, LONG X, LONG Y, const UM_RESOURCE *S, UINT Ss, const RECT *R)
+/* a surface as the kernel part sees it: 4 bytes per pixel, whatever they mean */
+static VOID Pic(UM_DEVICE *D, const UM_RESOURCE *R, UINT Sub, BOOL Write, T550_PIC *P)
+{
+    const UM_SURFACE *s = &R->Surf[Sub];
+
+    P->Index = Listed(D, R, Write);
+    P->Offset = s->Offset;
+    P->Pitch = s->Pitch;
+    P->Width = s->Pitch / 4;
+    P->Height = s->Rows;
+}
+
+/* a rectangle, slice by slice for volumes; same format, no stretching. The chip does it if both are in its memory */
+static HRESULT CopyArea(UM_DEVICE *Dev, UM_RESOURCE *D, UINT Ds, LONG X, LONG Y, UM_RESOURCE *S, UINT Ss, const RECT *R)
 {
     const UM_SURFACE *d = &D->Surf[Ds], *s = &S->Surf[Ss];
     const LONG b = (LONG)S->Block, size = b * b * (LONG)S->Bits / 8;
-    LONG w = min(R->right, (LONG)s->Width) - R->left, h = min(R->bottom, (LONG)s->Height) - R->top, y;
+    LONG w = min(R->right, (LONG)s->Width) - R->left, h = min(R->bottom, (LONG)s->Height) - R->top, y, rows, bytes, from, to;
+    D3DDDI_LOCKFLAGS f;
+    HRESULT hr;
+    UINT z;
 
     w = min(w, (LONG)d->Width - X);
     h = min(h, (LONG)d->Height - Y);
     if (w <= 0 || h <= 0 || D->Bits != S->Bits || D->Block != S->Block || R->left < 0 || R->top < 0 || X < 0 || Y < 0)
-        return;
-    for (y = 0; y < (h + b - 1) / b; y++)
-        CopyMemory(d->Mem + (SIZE_T)(Y / b + y) * d->Pitch + (SIZE_T)(X / b) * size,
-                   s->Mem + (SIZE_T)(R->top / b + y) * s->Pitch + (SIZE_T)(R->left / b) * size, (SIZE_T)((w + b - 1) / b) * size);
+        return S_OK;
+    rows = (h + b - 1) / b;
+    bytes = (w + b - 1) / b * size;
+    from = R->left / b * size;
+    to = X / b * size;
+    if (S->Alloc && D->Alloc && (S != D || Ds != Ss) && s->Depth == 1 && d->Depth == 1 && ((bytes | from | to) & 3) == 0) {
+        T550_CMD_COPY_DATA *c = Job(Dev, T550_CMD_COPY, sizeof(*c));
+
+        if (!c)
+            return E_OUTOFMEMORY;
+        Pic(Dev, S, Ss, FALSE, &c->Src);
+        Pic(Dev, D, Ds, TRUE, &c->Dst);
+        c->SrcRect.Left = from / 4;
+        c->SrcRect.Top = R->top / b;
+        c->SrcRect.Right = (from + bytes) / 4;
+        c->SrcRect.Bottom = R->top / b + rows;
+        c->DstRect.Left = to / 4;
+        c->DstRect.Top = Y / b;
+        c->DstRect.Right = (to + bytes) / 4;
+        c->DstRect.Bottom = Y / b + rows;
+        return S_OK;
+    }
+    f.Value = 0;
+    f.ReadOnly = S != D;
+    hr = Map(Dev, S, f);
+    if (FAILED(hr))
+        return hr;
+    f.Value = 0;
+    hr = Map(Dev, D, f);
+    if (FAILED(hr)) {
+        Unmap(Dev, S);
+        return hr;
+    }
+    for (z = 0; z < min(s->Depth, d->Depth); z++) {
+        const SIZE_T sz = z * (s->Slice ? s->Slice : (SIZE_T)s->Pitch * s->Rows), dz = z * (d->Slice ? d->Slice : (SIZE_T)d->Pitch * d->Rows);
+
+        for (y = 0; y < rows; y++)
+            MoveMemory(At(D, Ds) + dz + (SIZE_T)(Y / b + y) * d->Pitch + to, At(S, Ss) + sz + (SIZE_T)(R->top / b + y) * s->Pitch + from, bytes);
+    }
+    Unmap(Dev, D);
+    Unmap(Dev, S);
+    return S_OK;
+}
+
+static BOOL Turned(UINT A, UINT B)      /* the same but for the place of red and blue */
+{
+    const BOOL a = A == D3DDDIFMT_A8B8G8R8 || A == D3DDDIFMT_X8B8G8R8, b = B == D3DDDIFMT_A8B8G8R8 || B == D3DDDIFMT_X8B8G8R8;
+
+    return a != b;
 }
 
 static HRESULT APIENTRY Blt(HANDLE Device, CONST D3DDDIARG_BLT *A)
 {
-    (VOID)Device;
-    Trace("Blt sub %u (%ld,%ld,%ld,%ld) -> sub %u (%ld,%ld,%ld,%ld) flags %08x\r\n", A->SrcSubResourceIndex, A->SrcRect.left, A->SrcRect.top, A->SrcRect.right, A->SrcRect.bottom,
-          A->DstSubResourceIndex, A->DstRect.left, A->DstRect.top, A->DstRect.right, A->DstRect.bottom, A->Flags.Value);
-    CopyArea(A->hDstResource, A->DstSubResourceIndex, A->DstRect.left, A->DstRect.top, A->hSrcResource, A->SrcSubResourceIndex, &A->SrcRect);
-    return S_OK;
+    UM_DEVICE *d = Device;
+    UM_RESOURCE *s = A->hSrcResource, *t = A->hDstResource;
+    const RECT *a = &A->SrcRect, *b = &A->DstRect;
+    HRESULT hr;
+
+    if (A->SrcSubResourceIndex >= s->Count || A->DstSubResourceIndex >= t->Count)
+        return E_INVALIDARG;
+    if (a->right - a->left == b->right - b->left && a->bottom - a->top == b->bottom - b->top) {
+        hr = CopyArea(d, t, A->DstSubResourceIndex, b->left, b->top, s, A->SrcSubResourceIndex, a);
+    } else if (s->Alloc && t->Alloc && s->Bits == 32 && t->Bits == 32 && !Turned(s->Format, t->Format)) {
+        T550_CMD_COPY_DATA *c = Job(d, T550_CMD_COPY, sizeof(*c));
+
+        if (!c)
+            return E_OUTOFMEMORY;
+        Pic(d, s, A->SrcSubResourceIndex, FALSE, &c->Src);
+        Pic(d, t, A->DstSubResourceIndex, TRUE, &c->Dst);
+        CopyMemory(&c->SrcRect, a, sizeof(*a));
+        CopyMemory(&c->DstRect, b, sizeof(*b));
+        hr = S_OK;
+    } else {
+        hr = E_NOTIMPL;                 /* comes with the shaders */
+    }
+    Trace("Blt sub %u (%ld,%ld,%ld,%ld) -> sub %u (%ld,%ld,%ld,%ld) flags %08x -> %08lx\r\n", A->SrcSubResourceIndex, a->left, a->top, a->right, a->bottom,
+          A->DstSubResourceIndex, b->left, b->top, b->right, b->bottom, A->Flags.Value, hr);
+    return hr;
 }
 
 static HRESULT APIENTRY TexBlt(HANDLE Device, CONST D3DDDIARG_TEXBLT *A)
 {
-    const UM_RESOURCE *d = A->hDstResource, *s = A->hSrcResource;
+    UM_RESOURCE *d = A->hDstResource, *s = A->hSrcResource;
+    HRESULT hr = S_OK;
     UINT i;
 
-    (VOID)Device;
     Trace("TexBlt %u -> %u levels, (%ld,%ld,%ld,%ld) to %ld,%ld\r\n", s->Count, d->Count, A->SrcRect.left, A->SrcRect.top, A->SrcRect.right, A->SrcRect.bottom, A->DstPoint.x, A->DstPoint.y);
-    for (i = 0; i < min(d->Count, s->Count); i++) {
+    for (i = 0; i < min(d->Count, s->Count) && SUCCEEDED(hr); i++) {
         RECT r;
 
         r.left = A->SrcRect.left >> i;
         r.top = A->SrcRect.top >> i;
         r.right = max(A->SrcRect.right >> i, r.left + 1);
         r.bottom = max(A->SrcRect.bottom >> i, r.top + 1);
-        CopyArea(d, i, A->DstPoint.x >> i, A->DstPoint.y >> i, s, i, &r);
+        hr = CopyArea(Device, d, i, A->DstPoint.x >> i, A->DstPoint.y >> i, s, i, &r);
     }
-    return S_OK;
+    return hr;
 }
 
 static HRESULT APIENTRY BufBlt(HANDLE Device, CONST D3DDDIARG_BUFFERBLT *A)
 {
-    const UM_RESOURCE *d = A->hDstResource, *s = A->hSrcResource;
+    UM_RESOURCE *d = A->hDstResource, *s = A->hSrcResource;
     const UINT n = A->SrcRange.Size;
+    D3DDDI_LOCKFLAGS f;
+    HRESULT hr;
 
-    (VOID)Device;
     Trace("BufBlt %u+%u -> %u\r\n", A->SrcRange.Offset, n, A->Offset);
-    if (A->SrcRange.Offset + (SIZE_T)n <= s->Surf[0].Width && A->Offset + (SIZE_T)n <= d->Surf[0].Width)
-        CopyMemory(d->Surf[0].Mem + A->Offset, s->Surf[0].Mem + A->SrcRange.Offset, n);
-    return S_OK;
+    if (A->SrcRange.Offset + (UINT64)n > s->Surf[0].Width || A->Offset + (UINT64)n > d->Surf[0].Width)
+        return E_INVALIDARG;
+    f.Value = 0;
+    hr = Map(Device, s, f);
+    if (FAILED(hr))
+        return hr;
+    hr = Map(Device, d, f);
+    if (SUCCEEDED(hr)) {
+        MoveMemory(At(d, 0) + A->Offset, At(s, 0) + A->SrcRange.Offset, n);
+        Unmap(Device, d);
+    }
+    Unmap(Device, s);
+    return hr;
 }
 
 static HRESULT APIENTRY VolBlt(HANDLE Device, CONST D3DDDIARG_VOLUMEBLT *A)
 {
     (VOID)Device; (VOID)A;
-    return E_NOTIMPL;                   /* no volume textures at this level */
+    return E_NOTIMPL;                   /* volume textures: later */
+}
+
+/* ---- pictures ---- */
+
+static HRESULT Fill(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, const RECT *Rect, UINT Color)
+{
+    const UM_SURFACE *s = &R->Surf[Sub];
+    T550_CMD_FILL_DATA *c;
+    RECT r;
+
+    r.left = max(Rect->left, 0);
+    r.top = max(Rect->top, 0);
+    r.right = min(Rect->right, (LONG)s->Width);
+    r.bottom = min(Rect->bottom, (LONG)s->Height);
+    if (r.left >= r.right || r.top >= r.bottom)
+        return S_OK;
+    if (!R->Alloc || R->Bits != 32)
+        return E_NOTIMPL;               /* comes with the shaders */
+    if (R->Format == D3DDDIFMT_A8B8G8R8 || R->Format == D3DDDIFMT_X8B8G8R8)
+        Color = (Color & 0xFF00FF00) | (Color >> 16 & 0xFF) | (Color & 0xFF) << 16;
+    c = Job(D, T550_CMD_FILL, sizeof(*c));
+    if (!c)
+        return E_OUTOFMEMORY;
+    Pic(D, R, Sub, TRUE, &c->Dst);
+    CopyMemory(&c->Rect, &r, sizeof(r));
+    c->Color = Color;
+    return S_OK;
+}
+
+static HRESULT APIENTRY SetRenderTarget(HANDLE Device, CONST D3DDDIARG_SETRENDERTARGET *A)
+{
+    UM_DEVICE *d = Device;
+
+    if (A->RenderTargetIndex == 0) {
+        d->Target = A->hRenderTarget;
+        d->TargetSub = A->SubResourceIndex;
+    }
+    return S_OK;
+}
+
+static HRESULT APIENTRY SetViewport(HANDLE Device, CONST D3DDDIARG_VIEWPORTINFO *A)
+{
+    ((UM_DEVICE *)Device)->View = *A;
+    return S_OK;
+}
+
+static HRESULT APIENTRY Clear(HANDLE Device, CONST D3DDDIARG_CLEAR *A, UINT Count, CONST RECT *Rects)
+{
+    UM_DEVICE *d = Device;
+    HRESULT hr = S_OK;
+    RECT all;
+    UINT i;
+
+    Trace("Clear flags %x colour %08x, %u rectangles\r\n", A->Flags, A->FillColor, Count);
+    if (!(A->Flags & D3DCLEAR_TARGET) || !d->Target)
+        return S_OK;                    /* depth: comes with the draw calls */
+    if (Count == 0) {
+        all.left = (LONG)d->View.X;
+        all.top = (LONG)d->View.Y;
+        all.right = all.left + (LONG)d->View.Width;
+        all.bottom = all.top + (LONG)d->View.Height;
+        Rects = &all;
+        Count = 1;
+    }
+    for (i = 0; i < Count && SUCCEEDED(hr); i++)
+        hr = Fill(d, d->Target, d->TargetSub, &Rects[i], A->FillColor);
+    return hr;
+}
+
+static HRESULT APIENTRY ColorFill(HANDLE Device, CONST D3DDDIARG_COLORFILL *A)
+{
+    return Fill(Device, A->hResource, A->SubResourceIndex, &A->DstRect, A->Color);
+}
+
+static HRESULT APIENTRY Flush(HANDLE Device)
+{
+    return Send(Device);
+}
+
+static HRESULT APIENTRY Present(HANDLE Device, CONST D3DDDIARG_PRESENT *A)
+{
+    UM_DEVICE *d = Device;
+    const UM_RESOURCE *s = A->hSrcResource, *t = A->hDstResource;
+    D3DDDICB_PRESENT c;
+    HRESULT hr = Send(d);
+
+    if (FAILED(hr))
+        return hr;
+    ZeroMemory(&c, sizeof(c));
+    c.hSrcAllocation = s ? s->Alloc : 0;
+    c.hDstAllocation = t ? t->Alloc : 0;
+    c.hContext = d->Context;
+    hr = d->Cb.pfnPresentCb(d->Runtime, &c);
+    Trace("Present flags %x -> %08lx\r\n", A->Flags.Value, hr);
+    return hr;
+}
+
+static HRESULT APIENTRY SetDisplayMode(HANDLE Device, CONST D3DDDIARG_SETDISPLAYMODE *A)
+{
+    UM_DEVICE *d = Device;
+    D3DDDICB_SETDISPLAYMODE c;
+    HRESULT hr;
+
+    ZeroMemory(&c, sizeof(c));
+    c.hPrimaryAllocation = ((UM_RESOURCE *)A->hResource)->Alloc;
+    hr = d->Cb.pfnSetDisplayModeCb(d->Runtime, &c);
+    Trace("SetDisplayMode -> %08lx\r\n", hr);
+    return hr;
+}
+
+static HRESULT APIENTRY QueryResidency(HANDLE Device, CONST D3DDDIARG_QUERYRESOURCERESIDENCY *A)
+{
+    (VOID)Device; (VOID)A;
+    return S_OK;                        /* Windows brings everything back by itself */
 }
 
 /* ---- programs ---- */
@@ -462,11 +879,11 @@ static HRESULT APIENTRY GetQueryData(HANDLE Device, CONST D3DDDIARG_GETQUERYDATA
 {
     LARGE_INTEGER t;
 
-    (VOID)Device;
     if (!A->pData)
         return S_OK;
     switch (*(UINT *)A->hQuery) {
-    case D3DDDIQUERYTYPE_EVENT:
+    case D3DDDIQUERYTYPE_EVENT:         /* a lock waits for the chip by itself, so "all sent" is enough here */
+        (VOID)Send(Device);
         *(BOOL *)A->pData = TRUE;
         break;
     case D3DDDIQUERYTYPE_TIMESTAMP:
@@ -545,6 +962,12 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
         return hr;
     }
     d->Context = c.hContext;
+    d->Cmd = c.pCommandBuffer;
+    d->CmdSize = c.CommandBufferSize;
+    d->List = c.pAllocationList;
+    d->ListSize = c.AllocationListSize;
+    d->Patch = c.pPatchLocationList;
+    d->PatchSize = c.PatchLocationListSize;
     for (i = 0; i < NFUNC; i++)
 #ifdef UM_TRACE
         ((PVOID *)f)[i] = g_Rest[i];
@@ -562,6 +985,15 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
     f->pfnDestroyResource = DestroyResource;
     f->pfnLock = Lock;
     f->pfnUnlock = Unlock;
+    f->pfnOpenResource = OpenResource;
+    f->pfnQueryResourceResidency = QueryResidency;
+    f->pfnSetRenderTarget = SetRenderTarget;
+    f->pfnSetViewport = SetViewport;
+    f->pfnClear = Clear;
+    f->pfnColorFill = ColorFill;
+    f->pfnFlush = Flush;
+    f->pfnPresent = Present;
+    f->pfnSetDisplayMode = SetDisplayMode;
     f->pfnBlt = Blt;
     f->pfnTexBlt = TexBlt;
     f->pfnBufBlt = BufBlt;
