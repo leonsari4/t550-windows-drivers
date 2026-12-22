@@ -1189,6 +1189,19 @@ static VOID TraceSave(ULONG Call)
         (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, st, c * sizeof(PVOID));
         RtlInitUnicodeString(&n, L"Notify");
         (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, &g_NotifyAddress, sizeof(PVOID));
+        /* EMULATOR ONLY, 19041.1: Windows' own error log. Remove before a release. */
+        if (Call == 'RELE') {
+            UCHAR *base = (UCHAR *)g_NotifyAddress - 0x14ab0;
+            typedef PVOID (*NEWENTRY)(VOID);
+            UCHAR *e = (UCHAR *)(*(NEWENTRY *)(base + 0xa50b8))();
+            UCHAR *from = (UCHAR *)((ULONG_PTR)e & ~(ULONG_PTR)0xFFF);
+
+            RtlInitUnicodeString(&n, L"WdAt");
+            (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, &e, sizeof(e));
+            RtlInitUnicodeString(&n, L"WdLog");
+            if (MmIsAddressValid(from))
+                (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, from, 0x1000);
+        }
         TracePut(k);
         ZwClose(k);
     }
