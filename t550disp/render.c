@@ -14,9 +14,6 @@
  */
 #include "disp.h"
 
-/* exported by the kernel, declared only in ntifs.h */
-NTSYSAPI USHORT NTAPI RtlCaptureStackBackTrace(ULONG FramesToSkip, ULONG FramesToCapture, PVOID *BackTrace, PULONG BackTraceHash);
-
 #define R_TAG           'rD5T'
 #define SEGMENT_ID      1
 #define DMA_BYTES       0x10000
@@ -33,7 +30,6 @@ NTSYSAPI USHORT NTAPI RtlCaptureStackBackTrace(ULONG FramesToSkip, ULONG FramesT
 #define TRACE_ALL   96
 static struct { ULONG Call, Arg, Status; } g_Trace[TRACE_ALL];
 static volatile LONG g_Traces;
-static PVOID g_NotifyAddress;           /* to find Windows' graphics kernel in memory */
 
 /* Call: four letters */
 static NTSTATUS T(ULONG Call, ULONG Arg, NTSTATUS Status)
@@ -55,25 +51,6 @@ static VOID TracePut(HANDLE Key)
     RtlInitUnicodeString(&n, L"Trace");
     RegPut(Key, L"Traces", (ULONG)g_Traces);
     (VOID)ZwSetValueKey(Key, &n, 0, REG_BINARY, g_Trace, sizeof(g_Trace));
-}
-
-/* EMULATOR ONLY, 19041.1: Windows' own error log. Remove before a release. */
-static VOID WdDump(HANDLE k)
-{
-    static const ULONG slot[] = {0xa50b8, 0xa5028};     /* errors, ... */
-    UCHAR *base = (UCHAR *)g_NotifyAddress - 0x14ab0;
-    typedef PVOID (*NEWENTRY)(VOID);
-    UCHAR *e = (UCHAR *)(*(NEWENTRY *)(base + slot[0]))();
-    UCHAR *from = (UCHAR *)((ULONG_PTR)e & ~(ULONG_PTR)0xFFF);
-    UNICODE_STRING n;
-
-    RtlInitUnicodeString(&n, L"WdAt");
-    (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, &e, sizeof(e));
-    RtlInitUnicodeString(&n, L"Notify");
-    (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, &g_NotifyAddress, sizeof(PVOID));
-    RtlInitUnicodeString(&n, L"WdLog");
-    if (MmIsAddressValid(from))
-        (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, from, 0x1000);
 }
 
 /* ---- what Windows keeps for us ---- */
@@ -533,8 +510,6 @@ static VOID Beat(PVOID Context)
                     RtlInitUnicodeString(&v, L"FullFirstBad");
                     (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->FirstBad, sizeof(R->FirstBad));
                 }
-                if (count == 300)
-                    WdDump(k);
                 ZwClose(k);
             }
         }
@@ -1222,7 +1197,6 @@ static NTSTATUS RStartDevice(const PVOID Context, PDXGK_START_INFO Info, PDXGKRN
 
     if (!NT_SUCCESS(st))
         return st;
-    g_NotifyAddress = (PVOID)s->Dxgk.DxgkCbNotifyInterrupt;
     st = RenderStart(s);
     {
         HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
@@ -1243,16 +1217,6 @@ static VOID TraceSave(ULONG Call)
 
     (VOID)T(Call, 0, 0);
     if (k) {
-        PVOID st[24];
-        UNICODE_STRING n;
-        USHORT c = RtlCaptureStackBackTrace(0, ARRAYSIZE(st), st, NULL);
-
-        RtlInitUnicodeString(&n, Call == 'RELE' ? L"StackRELE" : Call == 'STOP' ? L"StackSTOP" : L"StackREMO");
-        (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, st, c * sizeof(PVOID));
-        RtlInitUnicodeString(&n, L"Notify");
-        (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, &g_NotifyAddress, sizeof(PVOID));
-        if (Call == 'RELE')
-            WdDump(k);
         TracePut(k);
         ZwClose(k);
     }
