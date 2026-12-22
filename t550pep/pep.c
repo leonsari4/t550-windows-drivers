@@ -17,6 +17,7 @@
  */
 #include <ntddk.h>
 #include <pepfx.h>
+#include "../common/t550ioctl.h"
 
 #define TAG             'pe5T'
 #define APCS_PHYS       0x0B011000
@@ -507,6 +508,69 @@ static VOID PepUnload(PDRIVER_OBJECT Driver)
     if (g.RegPath.Buffer != NULL) ExFreePoolWithTag(g.RegPath.Buffer, TAG);
 }
 
+/* ---- graphics memory for the GPU mode of t550disp (see t550ioctl.h) ---- */
+static T550_GPU_MEM g_Mem;
+
+static VOID MemAnswer(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    T550_GPU_MEM *m = Argument1;
+
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Argument2);
+    if (m != NULL && m->Size == sizeof(*m)) {
+        *m = g_Mem;
+    }
+}
+
+/* at boot, before anything else has cut the memory into pieces; it is never given back */
+static VOID MemReserve(VOID)
+{
+    static const ULONG             mb[] = {64, 48, 32};
+    UNICODE_STRING                 key = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\" T550_DISP_REG);
+    UNICODE_STRING                 val = RTL_CONSTANT_STRING(L"Full"), name = RTL_CONSTANT_STRING(T550_GPU_MEM_CALLBACK);
+    UCHAR                          buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    KEY_VALUE_PARTIAL_INFORMATION *v = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+    OBJECT_ATTRIBUTES              oa;
+    PCALLBACK_OBJECT               cb;
+    PHYSICAL_ADDRESS               lo, hi, any;
+    ULONG                          len, i, full = 0;
+    HANDLE                         k;
+
+    InitializeObjectAttributes(&oa, &key, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&k, KEY_READ, &oa))) {
+        return;
+    }
+    if (NT_SUCCESS(ZwQueryValueKey(k, &val, KeyValuePartialInformation, v, sizeof(buf), &len)) && v->Type == REG_DWORD &&
+        v->DataLength == sizeof(ULONG)) {
+        RtlCopyMemory(&full, v->Data, sizeof(full));
+    }
+    ZwClose(k);
+    if (full != T550_FULL_ON) {
+        return;
+    }
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_PERMANENT, NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&cb, &oa, TRUE, TRUE))) {
+        return;
+    }
+    lo.QuadPart = any.QuadPart = 0;
+    hi.QuadPart = 0xFFFFFFFF;
+    for (i = 0; i < ARRAYSIZE(mb) && g_Mem.Va == NULL; i++) {
+        g_Mem.Bytes = (SIZE_T)mb[i] << 20;
+        g_Mem.Va = MmAllocateContiguousMemorySpecifyCache(g_Mem.Bytes, lo, hi, any, MmWriteCombined);
+    }
+    if (g_Mem.Va == NULL) {
+        ObDereferenceObject(cb);
+        return;
+    }
+    g_Mem.Size = sizeof(g_Mem);
+    g_Mem.Pa = MmGetPhysicalAddress(g_Mem.Va);
+    if (ExRegisterCallback(cb, MemAnswer, NULL) == NULL) {
+        MmFreeContiguousMemorySpecifyCache(g_Mem.Va, g_Mem.Bytes, MmWriteCombined);
+        RtlZeroMemory(&g_Mem, sizeof(g_Mem));
+        ObDereferenceObject(cb);
+    }
+}
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
 {
     ULONG i;
@@ -527,6 +591,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     Driver->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = PepPower;
     Driver->MajorFunction[IRP_MJ_SHUTDOWN] = PepShutdown;
     Driver->DriverExtension->AddDevice = PepAddDevice;
-    Driver->DriverUnload = PepUnload;
+    MemReserve();
+    if (g_Mem.Va == NULL) {             /* with the memory given away this driver has to stay */
+        Driver->DriverUnload = PepUnload;
+    }
     return STATUS_SUCCESS;
 }

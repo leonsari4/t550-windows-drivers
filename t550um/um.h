@@ -1,0 +1,117 @@
+/* um.h - data of the Direct3D part (t550um.dll) */
+#ifndef T550_UM_H
+#define T550_UM_H
+
+#include "sm2.h"
+
+typedef struct _UM_ADAPTER {
+    HANDLE Runtime;
+} UM_ADAPTER;
+
+typedef struct _UM_SURFACE {            /* one picture: a mip level or a side of a cube */
+    UINT   Width, Height, Depth, Rows, Pitch, Slice;    /* Rows: of blocks for compressed formats; Slice 0 = Pitch * Rows */
+    UINT   Offset;                      /* inside the allocation */
+    UCHAR *Mem;                         /* in ordinary memory instead */
+} UM_SURFACE;
+
+typedef struct _UM_RESOURCE {
+    HANDLE        Runtime;
+    UINT          Format, Flags, Bits, Block, Count;
+    UINT          Levels;                      /* of a texture; Count / Levels = 6 for a cube */
+    D3DKMT_HANDLE Alloc;                /* graphics memory; 0 = every surface has its Mem */
+    UINT          Bytes;
+    BOOL          Opened;               /* made by somebody else */
+    UCHAR        *Own;                  /* memory of ours behind Mem */
+    UINT          Locks;                /* how often it is locked now */
+    UCHAR        *Map;                  /* where, while it is */
+    UM_SURFACE    Surf[1];
+} UM_RESOURCE;
+
+typedef struct _UM_SHADER {             /* a translated program (sm2.h without the empty places) */
+    BOOL               Pixel;
+    int                Error;           /* SH_*: why it cannot be used */
+    UINT               Words, Consts;
+    UCHAR              Position, PointSize, Color, Kills;
+    UCHAR              Link[SH_LINKS], LinkMask[SH_LINKS];
+    UINT               Samplers;
+    UCHAR              SamplerKind[16];
+    UINT               Inputs;
+    struct { UCHAR Usage, Index, Reg; } Input[16];
+    struct { USHORT From; UINT Num[4]; } *Const;
+    unsigned long long *Code;
+    /* where it is in the buffer that is being filled, if Buffer says so */
+    UINT               Buffer, Item, ConstBuffer, ConstItem, ConstSerial;
+} UM_SHADER;
+
+typedef struct _UM_DECL {               /* where the corners' values are */
+    UINT               Count;
+    D3DDDIVERTEXELEMENT E[1];
+} UM_DECL;
+
+typedef struct _UM_STREAM {
+    UM_RESOURCE *Buffer;
+    const UCHAR *User;                  /* the program's own memory instead */
+    UINT         Offset, Stride;
+} UM_STREAM;
+
+typedef struct _UM_DEVICE {
+    HANDLE                    Runtime, Context;
+    D3DDDI_DEVICECALLBACKS    Cb;
+    /* the buffer being filled */
+    UCHAR                    *Cmd;
+    UINT                      CmdSize, CmdUsed, Cmds, Items;
+    UINT                      Buffer;           /* its number, never 0 */
+    D3DDDI_ALLOCATIONLIST    *List;
+    UINT                      ListSize, ListUsed;
+    D3DDDI_PATCHLOCATIONLIST *Patch;
+    UINT                      PatchSize;
+    /* state */
+    UM_RESOURCE              *Target;
+    HANDLE                    Depth;            /* only for the numbers: no depth test yet */
+    UINT                      TargetSub;
+    D3DDDIARG_VIEWPORTINFO    View;
+    FLOAT                     MinZ, MaxZ;
+    RECT                      Scissor;
+    UINT                      Rs[256];          /* D3DDDIRS_* */
+    UINT                      Tss[16][36];      /* D3DDDITSS_* */
+    UM_RESOURCE              *Tex[16];
+    UM_SHADER                *Vs, *Ps;
+    UM_DECL                  *Decl;
+    UM_STREAM                 Stream[16];
+    UM_RESOURCE              *Index;
+    const UCHAR              *IndexUser;
+    UINT                      IndexBytes;
+    FLOAT                     Vc[256][4], Pc[256][4];
+    UINT                      VcSerial, PcSerial;       /* count up with every change */
+    UINT                      Order[2048];      /* room for Draw */
+    /* of our own: for copies with another size or format, filling, texture levels; made when first needed */
+    UM_SHADER                *QuadVs, *QuadCopy, *QuadFill;
+    T550_STAT                 Stat;
+    HANDLE                    Adapter;
+    UM_RESOURCE              *Empty[2];         /* flat and cube: where a program reads and no texture is set */
+} UM_DEVICE;
+
+/* um.c */
+PVOID   UmZero(SIZE_T Bytes);
+VOID    UmDrop(PVOID P);
+HRESULT UmSend(UM_DEVICE *D);
+BOOL    UmRoom(UM_DEVICE *D, UINT Bytes, UINT Jobs, UINT Items, UINT Allocations);     /* sends if there is no room for all of it */
+PVOID   UmJob(UM_DEVICE *D, UINT Kind, UINT Bytes);
+UINT    UmListed(UM_DEVICE *D, const UM_RESOURCE *R, BOOL Write);
+VOID    UmTell(UM_DEVICE *D);           /* numbers for the report */
+UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube);
+#ifdef UM_TRACE
+VOID    UmTrace(PCSTR Format, ...);
+#define Trace UmTrace
+#else
+#define Trace(...) ((void)0)
+#endif
+
+/* um3d.c */
+VOID    UmDrawInit(UM_DEVICE *D);
+VOID    UmDrawFuncs(D3DDDI_DEVICEFUNCS *F);
+VOID    UmDrawEnd(UM_DEVICE *D);
+VOID    UmForget(UM_DEVICE *D, const VOID *Thing);      /* a resource or program that goes away */
+HRESULT UmQuad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From, BOOL Smooth, const UINT *Color);
+
+#endif

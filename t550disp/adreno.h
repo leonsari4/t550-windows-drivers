@@ -17,8 +17,11 @@
 #define AD_FILES     11     /* the microcode files are missing or wrong */
 #define AD_TRIAL     12     /* the first copy was wrong */
 #define AD_HANG      13     /* a later job did not end */
+#define AD_DRAW      14     /* the first drawings were wrong (trial.c) */
 
 #define AD_BATCH     16     /* most copies per call of AdrenoCopy */
+
+#define AD_WORDS     7000   /* most words per call of AdrenoRun */
 
 typedef struct _AD_REGION {
     volatile UCHAR *Va;
@@ -46,7 +49,7 @@ typedef struct _ADRENO {
     ULONG           Undo;
     BOOLEAN         LeftOn;         /* could not be stopped: its memory is never given back */
     /* for the report */
-    ULONG           Version, Copies, Batches, LongestUs, Irqs, IrqErrors, Mask;
+    ULONG           Version, Copies, Batches, Lists, LongestUs, Irqs, IrqErrors, Mask;
     ULONGLONG       SumUs;
 } ADRENO;
 
@@ -55,6 +58,7 @@ BOOLEAN AdrenoStart(ADRENO *A, const ULONG *Pm4, const ULONG *Pfp);
 VOID    AdrenoStop(ADRENO *A);
 BOOLEAN AdrenoCan(const AD_COPY *C);
 BOOLEAN AdrenoCopy(ADRENO *A, const AD_COPY *C, ULONG N);      /* FALSE = did not end: the chip is out of use then */
+BOOLEAN AdrenoRun(ADRENO *A, const ULONG *Words, ULONG N);      /* a command list of draw.c, up to AD_WORDS words; the same */
 BOOLEAN AdrenoIsr(ADRENO *A);                                   /* TRUE = it was the chip; then AdrenoDpc has to follow */
 VOID    AdrenoDpc(ADRENO *A);
 ULONG   AdrenoCrc32(const UCHAR *Data, ULONG Len);

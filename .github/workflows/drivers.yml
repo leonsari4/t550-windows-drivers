@@ -63,7 +63,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $failed += $d }
           }
           if ($failed.Count -gt 0) { throw "failed to build: $($failed -join ', ')" }
-          Get-ChildItem out -Recurse -Include *.sys | ForEach-Object { Write-Host "$($_.FullName) $($_.Length) bytes" }
+          cmd /c "tools\build-tools.cmd um"        # the Direct3D part of t550disp
+          if ($LASTEXITCODE -ne 0) { throw "t550um build failed" }
+          Get-ChildItem out -Recurse -Include *.sys,*.dll | ForEach-Object { Write-Host "$($_.FullName) $($_.Length) bytes" }
 
       - name: Package and sign
         run: |
@@ -83,6 +85,9 @@ jobs:
             if ($d -eq 't550disp') {     # the graphics chip's microcode belongs to the driver package
               Copy-Item gpu\a300_pm4.fw "$p\t550pm4.bin"
               Copy-Item gpu\a300_pfp.fw "$p\t550pfp.bin"
+              Copy-Item out\t550um\t550um.dll $p
+              & $signtool sign /q /fd sha256 /sha1 $cert.Thumbprint /s My "$p\t550um.dll"
+              if ($LASTEXITCODE -ne 0) { throw "signing t550um.dll failed" }
             }
             $inf = Get-Content "$d\$d.inf" -Raw
             $inf = $inf -replace 'DriverVer\s*=\s*[^\r\n]*', "DriverVer   = $env:DRVDATE,$env:DRVVER"

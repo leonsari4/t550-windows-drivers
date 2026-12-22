@@ -152,7 +152,7 @@ VOID LiveReport(SCREEN *s, NTSTATUS Status)
 }
 
 /*
- * Windows refuses a full driver without UserModeDriverName (the Direct3D part, which comes later). For the
+ * Windows refuses a full driver without UserModeDriverName (the Direct3D part, t550um.dll in System32). For the
  * display-only mode the entry goes again, so that nothing looks for that file.
  */
 VOID NameUserDriver(SCREEN *s, BOOLEAN Full)
@@ -404,6 +404,16 @@ static VOID CopyRect32(SCREEN *s, UCHAR *to, const UCHAR *src, LONG pitch, const
             }
         }
     }
+}
+
+VOID ScreenCopy(SCREEN *s, UCHAR *To, const UCHAR *From, ULONG Pitch, D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation)
+{
+    RECT all;
+
+    all.left = all.top = 0;
+    all.right = (LONG)(Sideways(Rotation) ? s->Info.Height : s->Info.Width);
+    all.bottom = (LONG)(Sideways(Rotation) ? s->Info.Width : s->Info.Height);
+    CopyRect32(s, To, From, (LONG)Pitch, &all, Rotation, NULL);
 }
 
 /* ---------- plug and play, power ---------- */

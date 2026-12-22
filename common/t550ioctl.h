@@ -181,6 +181,20 @@ static __inline int T550ActValid(unsigned long A)
 #define T550_FULL_ON            1
 #define T550_FULL_BADSTART      2   /* the last start with it was not confirmed or ended early */
 #define T550_FULL_NOSTART       3   /* the driver itself could not start it */
+/*
+ * Graphics memory for the GPU mode: one contiguous block, which Windows only has free right after its start.  The
+ * boot-start driver t550pep takes it when Full = 1 and keeps it; t550disp asks for it through this callback object
+ * (ExNotifyCallback, Argument1 = T550_GPU_MEM with Size set by t550disp).
+ */
+#define T550_GPU_MEM_CALLBACK   L"\\Callback\\T550GpuMemory"
+#ifdef _NTDDK_
+typedef struct _T550_GPU_MEM {
+    ULONG            Size;              /* of this structure */
+    PVOID            Va;                /* write-combined; NULL = nobody answered */
+    PHYSICAL_ADDRESS Pa;
+    SIZE_T           Bytes;
+} T550_GPU_MEM;
+#endif
 
 /* Keys for the accelerometer driver (t550accel) */
 #define T550_KEY_ACCEL_MOUNT     30 /* 0..7: axis mapping variant (see t550info) */

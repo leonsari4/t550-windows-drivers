@@ -438,17 +438,13 @@ static VOID PutCopy(ADRENO *A, const AD_COPY *C, ULONG Slot)
 #undef AT
 }
 
-BOOLEAN AdrenoCopy(ADRENO *A, const AD_COPY *C, ULONG N)
+/* tells the chip about everything in the ring and waits until it is done */
+static BOOLEAN Go(ADRENO *A)
 {
     volatile ULONG *fence = A->Mem + FENCE_OFF / 4;
+    const ULONG     seq = ++A->Seq;
     ULONGLONG       t0, us;
-    ULONG           i, seq;
 
-    if (!A->On || N == 0 || N > AD_BATCH)
-        return FALSE;
-    for (i = 0; i < N; i++)
-        PutCopy(A, &C[i], i);
-    seq = ++A->Seq;
     Put(A, PKT3(0x46, 3));                                      /* CP_EVENT_WRITE */
     Put(A, 0x80000000 | 4);                                     /* with an interrupt: CACHE_FLUSH_TS */
     Put(A, A->Pa + FENCE_OFF);
@@ -477,9 +473,37 @@ BOOLEAN AdrenoCopy(ADRENO *A, const AD_COPY *C, ULONG N)
     }
     KeMemoryBarrier();
     A->Batches++;
-    A->Copies += N;
     A->SumUs += us;
     A->LongestUs = max(A->LongestUs, (ULONG)us);
+    return TRUE;
+}
+
+BOOLEAN AdrenoCopy(ADRENO *A, const AD_COPY *C, ULONG N)
+{
+    ULONG i;
+
+    if (!A->On || N == 0 || N > AD_BATCH)
+        return FALSE;
+    for (i = 0; i < N; i++)
+        PutCopy(A, &C[i], i);
+    if (!Go(A))
+        return FALSE;
+    A->Copies += N;
+    return TRUE;
+}
+
+BOOLEAN AdrenoRun(ADRENO *A, const ULONG *Words, ULONG N)
+{
+    ULONG i;
+
+    C_ASSERT(AD_WORDS + 4 < RING_DWORDS);
+    if (!A->On || N == 0 || N > AD_WORDS)
+        return FALSE;
+    for (i = 0; i < N; i++)
+        Put(A, Words[i]);
+    if (!Go(A))
+        return FALSE;
+    A->Lists++;
     return TRUE;
 }
 
