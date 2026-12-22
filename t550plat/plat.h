@@ -210,7 +210,6 @@ typedef struct _GPU_TEST {
     ULONG       BigPa[2], BigCpuUs[GPU_BIG_RUNS], BigGood, BigStray, BigBadAt, BigBadGot, BigBadWant, BigRan[GPU_BIG_RUNS];
     ULONG       BigUs[GPU_BIG_RUNS][GPU_BIGS], BigBad[GPU_BIG_RUNS][GPU_BIGS];
     BOOLEAN     MemTried;                                       /* part 6c: memory clock */
-    ULONG       MemVotes, MemFails;
     const CHAR *MemStop;
     ULONG       SpeedVar;                                       /* variant drawn at each speed */
     BOOLEAN     DrawIdle;                                       /* the last drawing's wait ended idle */
@@ -332,6 +331,11 @@ typedef struct _PLAT {
     volatile LONG    OcOn;          /* overclock armed for this session */
     BOOLEAN          OcCrashOff;    /* switched off at start: last session did not end cleanly */
     BOOLEAN          OcHot;
+    /* fast memory (mem.c) */
+    BOOLEAN          MemWant, MemArmed, MemClosing;
+    volatile ULONG   MemState;      /* MEM_* */
+    ULONGLONG        MemAtUs;
+    const CHAR      *MemWhy;
     ULONG            LimIdx;        /* highest speed right now ... */
     const CHAR      *LimWhy;        /* ... and what sets it (gov.c) */
     ULONGLONG        OcFromUs;
@@ -437,6 +441,18 @@ VOID     UsbWatchStart(_Inout_ PPLAT P);
 VOID     UsbWatchStop(_Inout_ PPLAT P);
 VOID     UsbRelease(_Inout_ PPLAT P);
 VOID     UsbStatus(_Inout_ PPLAT P, _Inout_ T550_TEXT *T);
+#define MEM_OFF     0
+#define MEM_WAITING 1
+#define MEM_FAST    2
+#define MEM_FAILED  3
+#define MEM_CRASHED 4
+const CHAR *MemRequest(_Inout_ PPLAT P);
+VOID     MemInit(_Inout_ PPLAT P, ULONG Want, ULONG Armed, ULONG CrashOff);
+VOID     MemStart(_Inout_ PPLAT P);
+VOID     MemTick(_Inout_ PPLAT P);
+VOID     MemClose(_Inout_ PPLAT P);
+VOID     MemSet(_Inout_ PPLAT P, BOOLEAN On);
+VOID     MemStatus(_Inout_ PPLAT P, _Inout_ T550_TEXT *T);
 VOID     GpuReserve(_Inout_ PPLAT P);
 VOID     GpuRelease(_Inout_ PPLAT P);
 BOOLEAN  RtcRead(_Inout_ PPLAT P, _Out_ ULONG *Seconds);

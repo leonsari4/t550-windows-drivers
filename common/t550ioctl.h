@@ -61,6 +61,7 @@ typedef struct _T550_GPU_FW {
 #define T550_KEY_PLAT_USB_FORCEFS 7 /* 1 = USB at full speed only (12 Mbit/s); 0 = high speed, full speed if it
                                      fails (setting 0 also starts the high-speed test again) */
 
+#define T550_KEY_PLAT_MEMFAST   9   /* 1 = memory and system buses fast (default), 0 = as the boot loader left them */
 #define T550_KEY_PLAT_GPUTEST   8   /* 1 = run the GPU test now (gpu.c); the result is in the status text */
 
 /* overclock limits (also checked by the driver) */

@@ -107,6 +107,7 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     PPLAT                        P;
     NTSTATUS                     s;
 
+    ULONG                        memFast = 1, memArmed = 0, memCrash = 0;
     ULONG                        ocKhz = 0, ocUv = OC_DEFAULT_UV, armed = 0, fixedKhz = 800000;
     ULONG                        crashOff = 0, usbFull = 0, usbTable = 0, usbFailed = 0, usbGood = 0;
     WDF_OBJECT_ATTRIBUTES        qattr;
@@ -151,6 +152,9 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         ocUv = RegDword(key, L"OcUv", OC_DEFAULT_UV);
         armed = RegDword(key, L"OcArmed", 0);
         crashOff = RegDword(key, L"OcCrashOff", 0);
+        memFast = RegDword(key, L"MemFast", 1);
+        memArmed = RegDword(key, L"MemArmed", 0);
+        memCrash = RegDword(key, L"MemCrashOff", 0);
         usbFull = RegDword(key, L"UsbFullOnly", 0);     /* up to 1.0.9: UsbForceFs, default on */
         usbTable = RegDword(key, L"UsbHsTable", 0);
         usbFailed = RegDword(key, L"UsbHsFailed", 0);
@@ -170,6 +174,7 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         ocKhz = 0;
     }
     P->OcCrashOff = (crashOff != 0);
+    MemInit(P, memFast, memArmed, memCrash);
     if (ocKhz != 0 && armed != 0) {
         /* the last session ended without a shut down or restart while overclocked */
         RegSetDword(Driver, L"OcMaxKhz", 0);
@@ -209,6 +214,7 @@ static VOID PlatCleanup(WDFOBJECT Object)
 
     PowerSettingsUnregister(P);
     GpuRelease(P);
+    MemClose(P);
     if (P->ShutdownRegistered) {
         IoUnregisterShutdownNotification(WdfDeviceWdmGetDeviceObject((WDFDEVICE)Object));
         P->ShutdownRegistered = FALSE;
@@ -223,6 +229,7 @@ static NTSTATUS PlatShutdownIrp(WDFDEVICE Device, PIRP Irp)
 {
     PPLAT P = PlatGet(Device);
 
+    MemClose(P);
     if (InterlockedCompareExchange(&P->OcOn, 0, 0)) {
         RegSetDwordFlush(WdfGetDriver(), L"OcArmed", 0);
     }
@@ -318,6 +325,7 @@ static NTSTATUS PlatD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
             P->PonShutdown = FALSE;
         }
     }
+    MemStart(P);
     P->OcFromUs = T550NowUs() + OC_START_DELAY_US;     /* overclock speeds only 30 s after start */
     s = DvfsInit(P);
     if (!NT_SUCCESS(s)) {
@@ -415,6 +423,7 @@ static VOID PlatIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                              "Windows shuts down)\r\n", PonTypeName(rt));
                 }
             }
+            MemStatus(P, &t);
             MiscStatus(P, &t);
             UsbStatus(P, &t);
             GpuStatus(P, &t);
@@ -513,6 +522,14 @@ static VOID PlatIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                 }
                 T550Log(&P->Log, "USB: %s (from the next plug-in)",
                         in->Value ? "full speed only" : "high speed is tested again");
+                break;
+            case T550_KEY_PLAT_MEMFAST:
+                if (in->Value < 0 || in->Value > 1) {
+                    s = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                MemSet(P, in->Value != 0);
+                T550Log(&P->Log, "fast memory switched %s", in->Value ? "on" : "off (from the next start on)");
                 break;
             case T550_KEY_PLAT_GPUTEST:
                 if (in->Value != 1 || g_Disabled) {

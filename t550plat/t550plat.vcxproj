@@ -64,6 +64,7 @@
     <ClCompile Include="usb.c" />
     <ClCompile Include="gpu.c" />
     <ClCompile Include="misc.c" />
+    <ClCompile Include="mem.c" />
     <ClCompile Include="..\common\t550hw.c" />
     <ClCompile Include="..\common\spmi.c" />
   </ItemGroup>

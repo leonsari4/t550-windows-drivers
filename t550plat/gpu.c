@@ -595,42 +595,32 @@ static BOOLEAN GpuBig(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, UL
  * part 6c: 1.0.33 took the same time for a screen at 200 and 400 MHz, about 300 MB/s: the memory is the limit, and
  * nobody asks the RPM for a memory clock.  Stock device tree: 4264000 KB/s for the GPU at 400 MHz; the bus is 8 bytes
  * wide (msm8916.c mas_gfx, icc-rpm.c qcom_icc_calc_rate) = 533000 kHz.
- * Stage A: only that request.  Stage B, if A changed nothing: what Linux does at every start (clk-smd-rpm.c), in its
- * order: the highest rate for all three buses in both sets FIRST, then "scaling enabled" in the sleep and the active
- * set.  Enabling it without the other requests could slow the display and the SD card down.
+ * Stage A: only that request.  Stage B, if A changed nothing: MemRequest() in mem.c, what Linux does at every start.
+ * 1.0.34 on the tablet: A no change; B fill 10.5 -> 2.0 ms, copy 22.8 -> 3.1 ms.
  * The requests stay until Windows restarts: without them the buses could fall below what the display needs.
  */
 #define MEM_KHZ             533000
-#define KHZ_MAX             0x7FFFFFFF  /* INT_MAX, as clk_smd_rpm_handoff */
-
-static BOOLEAN MemVote(PPLAT P, ULONG Set, ULONG Type, ULONG Id, ULONG Key, ULONG Value)
-{
-    RPM_KVP  kv;
-    NTSTATUS s;
-
-    kv.Key = Key;
-    kv.Value = Value;
-    KeAcquireGuardedMutex(&P->Lock);
-    s = RpmVoteSet(P, Set, Type, Id, &kv, 1);
-    KeReleaseGuardedMutex(&P->Lock);
-    P->Gpu.MemVotes++;
-    if (!NT_SUCCESS(s)) {
-        P->Gpu.MemFails++;
-        T550Log(&P->Log, "memory speed: request %08x/%u set %u refused (0x%08x)", Type, Id, Set, s);
-    }
-    return NT_SUCCESS(s);
-}
 
 /* TRUE = the GPU is still fine */
 static BOOLEAN GpuMemory(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG *N)
 {
-    static const struct { ULONG Type, Id; } bus[3] = {{RPM_TYPE_MEM_CLK, 0}, {RPM_TYPE_BUS_CLK, 0}, {RPM_TYPE_BUS_CLK, 1}};
     GPU_TEST *G = &P->Gpu;
-    ULONG     i, before = G->BigUs[GPU_SPEEDS - 1][0];
+    RPM_KVP   kv;
+    NTSTATUS  s;
+    ULONG     before = G->BigUs[GPU_SPEEDS - 1][0];
 
     Step(P, GPU_MEMORY);
     G->MemTried = TRUE;
-    if (!MemVote(P, 0, RPM_TYPE_MEM_CLK, 0, RPM_KEY_KHZ, MEM_KHZ)) {
+    if (P->MemState == MEM_FAST) {                              /* 1.0.35: normally done at the start (mem.c) */
+        G->MemStop = "already fast before the test";
+        return TRUE;
+    }
+    kv.Key = RPM_KEY_KHZ;
+    kv.Value = MEM_KHZ;
+    KeAcquireGuardedMutex(&P->Lock);
+    s = RpmVoteSet(P, 0, RPM_TYPE_MEM_CLK, 0, &kv, 1);
+    KeReleaseGuardedMutex(&P->Lock);
+    if (!NT_SUCCESS(s)) {
         G->MemStop = "the power controller refused the memory speed";
         return TRUE;
     }
@@ -641,16 +631,8 @@ static BOOLEAN GpuMemory(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa,
     if (G->BigUs[GPU_SPEEDS][0] < before - before / 5) {
         return TRUE;                                            /* faster: stage B is not needed */
     }
-    for (i = 0; i < 3; i++) {
-        if (!MemVote(P, 0, bus[i].Type, bus[i].Id, RPM_KEY_KHZ, KHZ_MAX) ||
-            !MemVote(P, 1, bus[i].Type, bus[i].Id, RPM_KEY_KHZ, KHZ_MAX)) {
-            G->MemStop = "the power controller refused a bus speed, scaling was not switched on";
-            return TRUE;
-        }
-    }
-    if (!MemVote(P, 1, RPM_TYPE_MISC_CLK, RPM_SCALING_ID, RPM_KEY_ENABLE, 1) ||
-        !MemVote(P, 0, RPM_TYPE_MISC_CLK, RPM_SCALING_ID, RPM_KEY_ENABLE, 1)) {
-        G->MemStop = "the power controller refused to switch scaling on";
+    G->MemStop = MemRequest(P);
+    if (G->MemStop != NULL) {
         return TRUE;
     }
     T550SleepMs(20);
@@ -1232,8 +1214,8 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
                  (G->BigGood & BIG_ALL) == BIG_ALL ? "PASSED, the GPU fills and copies whole screens" :
                  G->BigRan[0] == 0 ? "not run" : "failed", G->BigGood & BIG_ALL, BIG_ALL, G->BigStray, G->BigPa[0], G->BigPa[1]);
         if (G->MemTried) {
-            T550Text(T, "GPU test 7     : memory speed: %s (%u requests, %u refused, right: %02x)\r\n",
-                     G->MemStop != NULL ? G->MemStop : MemFaster(G) ? "FASTER" : "no change", G->MemVotes, G->MemFails,
+            T550Text(T, "GPU test 7     : memory speed: %s (right: %02x)\r\n",
+                     G->MemStop != NULL ? G->MemStop : MemFaster(G) ? "FASTER" : "no change",
                      G->BigGood >> (GPU_SPEEDS * GPU_BIGS));
         }
         for (sp = 0; sp < GPU_BIG_RUNS; sp++) {

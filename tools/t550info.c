@@ -104,6 +104,7 @@
 #define IDC_USBFS       116
 #define IDC_GPUOC       118     /* placeholder: GPU overclock comes later */
 #define IDC_SDTEST      125
+#define IDC_MEMFAST     128
 #define IDC_CPURESET    126
 #define IDC_GPURESET    127     /* placeholder like the GPU settings */
 #define IDC_GPUMODE     119     /* placeholder: GPU speed mode comes with the GPU driver */
@@ -227,7 +228,7 @@ enum { C_CPU, C_BATT, C_USB, C_ROT, C_TOUCH, C_SYS, C_DRV, NCARD };
 static RECT g_CardRc[NCARD];
 
 static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BackKey,
-            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset;
+            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset, g_MemFast;
 static char g_SdResult[256];         /* last SD card measurement, for the report */
 #define NLBL 11
 static HWND g_Lbl[NLBL];
@@ -2115,6 +2116,9 @@ static void CreateSettings(HWND P)
     g_OcUv = Track(P, IDC_OCUV, 0, OC_UV_STEPS, 2, TRUE);
     g_OcUvVal = Ctl(P, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, -1);
     g_OcWarn = Ctl(P, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1);
+    g_MemFast = Ctl(P, L"BUTTON", L"Fast memory: Windows, graphics and the SD card run faster (off: from the next "
+                                  L"restart on; saves some battery)",
+                    BS_AUTOCHECKBOX | BS_MULTILINE | WS_TABSTOP, IDC_MEMFAST);
     g_CpuReset = Ctl(P, L"BUTTON", L"Reset processor settings to defaults", BS_PUSHBUTTON | WS_TABSTOP, IDC_CPURESET);
     g_Bright = Track(P, IDC_BRIGHT, 8, 255, 16, FALSE);
     g_ScreenOff = Ctl(P, L"BUTTON", L"Screen off", BS_PUSHBUTTON | WS_TABSTOP, IDC_SCREENOFF);
@@ -2221,6 +2225,8 @@ static void LayoutSettings(void)
     y += rowH;
     dw = Place(dw, g_SpeedNow, cx + pad, y, cardW - 2 * pad, S(44));    /* two lines */
     y += S(50);
+    dw = Place(dw, g_MemFast, cx + pad, y, cardW - 2 * pad, S(44));
+    y += S(52);
     dw = Place(dw, g_OcOn, cx + pad, y, cardW - 2 * pad, S(30));
     y += S(40);
     {
@@ -2420,6 +2426,8 @@ static void LoadSettings(void)
         OcLabels();
         OcText();
     }
+    SendMessageW(g_MemFast, BM_SETCHECK, RegValue(L"t550plat", L"MemFast", 1) && !RegValue(L"t550plat", L"MemCrashOff", 0) ?
+                 BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_UsbFs, BM_SETCHECK, RegValue(L"t550plat", L"UsbFullOnly", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
     v = RegValue(L"t550plat", L"UserMaxKhz", 0);
     for (i = 0; i < (int)ARRAYSIZE(g_MaxValues); i++) {
@@ -2650,12 +2658,12 @@ static BOOL SetCpu(ULONG Key, LONG Value)
     return ok;
 }
 
-/* speed mode automatic, no limit, fixed speed 800 MHz, overclock off, its sliders as after the installation */
+/* speed mode automatic, no limit, fixed speed 800 MHz, fast memory on, overclock off, its sliders as after the installation */
 static void ResetCpu(void)
 {
     static const T550_SET_VALUE d[] = {{T550_KEY_PLAT_OC_KHZ, 0}, {T550_KEY_PLAT_OC_UV, OC_UV_DEFAULT},
                                        {T550_KEY_PLAT_MODE, T550_PLAT_MODE_AUTO}, {T550_KEY_PLAT_MAXKHZ, 0},
-                                       {T550_KEY_PLAT_FIXED_KHZ, 800000}};
+                                       {T550_KEY_PLAT_FIXED_KHZ, 800000}, {T550_KEY_PLAT_MEMFAST, 1}};
     DWORD first = (DWORD)g_OcSpeeds[0];
     int   i;
 
@@ -2724,6 +2732,9 @@ static void OnCommand(int Id, int Code)
             (void)SetCpu(T550_KEY_PLAT_OC_KHZ, 0);
         }
         OcText();
+        break;
+    case IDC_MEMFAST:
+        (void)SetCpu(T550_KEY_PLAT_MEMFAST, SendMessageW(g_MemFast, BM_GETCHECK, 0, 0) == BST_CHECKED);
         break;
     case IDC_USBFS:
         (void)SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_USB_FORCEFS,

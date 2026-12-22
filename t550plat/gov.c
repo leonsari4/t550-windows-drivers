@@ -246,6 +246,7 @@ static VOID GovTick(PVOID Context)
     ULONG              load, cur, target, maxIdx, minIdx, mode, userMax, top, prof, hispeed, tries;
     LONG               pct;
 
+    MemTick(P);
     load = SampleLoad(P);       /* outside the lock: worker-only data */
 
     KeAcquireGuardedMutex(&P->Lock);
