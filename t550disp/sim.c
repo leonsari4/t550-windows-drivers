@@ -7,6 +7,9 @@
  */
 typedef int SIM_ONLY_FOR_TESTS;         /* a release contains nothing else of this file */
 #if defined(T550_ON_PC) || defined(T550_SIM)
+#ifdef T550_SIM
+int _fltused;                             /* the linker asks for it as soon as there is a floating point number */
+#endif
 #include "sim.h"
 #include "../common/a3xx.h"
 
@@ -449,7 +452,7 @@ static const char *Draw(SIM *S, U32 Init, U32 Count, U32 Pa, U32 Bytes)
     if (Count == 0) return 0;
     if (!(r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS) || GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_BIN_WIDTH) != (W + 31) / 32) return "render mode";
     if (FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 0, 14) != W - 1 || FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 16, 30) != H - 1 || r[REG_GRAS_SC_SCREEN_SCISSOR_TL] || FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 0, 14) >= W || FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 16, 30) >= H) return "scissor";
-    if (GET(r[REG_SP_VS_PARAM_REG], A3_SP_VS_PARAM_REG_TOTALVSOUTVAR) > 16 || FL(r[REG_GRAS_CL_CLIP_CNTL], 12, 12) != (GET(r[REG_VPC_ATTR], A3_VPC_ATTR_TOTALATTR) != 0)) return "values";
+    if (GET(r[REG_SP_VS_PARAM_REG], A3_SP_VS_PARAM_REG_TOTALVSOUTVAR) > 16 || !FL(r[REG_GRAS_CL_CLIP_CNTL], 12, 12) != !GET(r[REG_VPC_ATTR], A3_VPC_ATTR_TOTALATTR)) return "values";
     /* long programs are read from memory while they run */
     for (k = 0; k < 2; k++) {
         const U32 c0 = r[k ? REG_SP_FS_CTRL_REG0 : REG_SP_VS_CTRL_REG0], units = k ? fl : vl, len = GET(c0, A3_SP_VS_CTRL_REG0_LENGTH);

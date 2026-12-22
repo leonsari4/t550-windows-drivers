@@ -393,7 +393,7 @@ static VOID ChipRun(RENDER *R, const AD_COPY *c, const OP *const *o, ULONG n)
 }
 
 #ifdef T550_SIM
-static UCHAR *SimMem(PVOID Context, ULONG Pa, ULONG Bytes)
+static UCHAR *SimMem(PVOID Context, unsigned int Pa, unsigned int Bytes)
 {
     RENDER *R = Context;
 
