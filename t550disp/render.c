@@ -1170,21 +1170,27 @@ static NTSTATUS RStartDevice(const PVOID Context, PDXGK_START_INFO Info, PDXGKRN
     return st;
 }
 
-static NTSTATUS RStopDevice(const PVOID Context)
+static VOID TraceSave(ULONG Call)
 {
     HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
 
-    (VOID)T('STOP', 0, 0);
+    (VOID)T(Call, 0, 0);
     if (k) {
         TracePut(k);
         ZwClose(k);
     }
+}
+
+static NTSTATUS RStopDevice(const PVOID Context)
+{
+    TraceSave('STOP');
     RenderStop(Context);
     return DispStopDevice(Context);
 }
 
 static NTSTATUS RRemoveDevice(const PVOID Context)
 {
+    TraceSave('REMO');
     if (Context)
         RenderStop(Context);
     return DispRemoveDevice(Context);
@@ -1192,6 +1198,7 @@ static NTSTATUS RRemoveDevice(const PVOID Context)
 
 static NTSTATUS RStopAndRelease(PVOID Context, D3DDDI_VIDEO_PRESENT_TARGET_ID Target, PDXGK_DISPLAY_INFORMATION Info)
 {
+    TraceSave('RELE');
     RenderStop(Context);
     return DispStopAndRelease(Context, Target, Info);
 }
