@@ -14,6 +14,9 @@
  */
 #include "disp.h"
 
+/* exported by the kernel, declared only in ntifs.h */
+NTSYSAPI USHORT NTAPI RtlCaptureStackBackTrace(ULONG FramesToSkip, ULONG FramesToCapture, PVOID *BackTrace, PULONG BackTraceHash);
+
 #define R_TAG           'rD5T'
 #define SEGMENT_ID      1
 #define DMA_BYTES       0x10000
