@@ -123,6 +123,7 @@ typedef struct _RENDER {
     UCHAR           *Mem;
     PHYSICAL_ADDRESS Pa;
     SIZE_T           Size;
+    BOOLEAN          Reserved;          /* belongs to t550pep, which took it at boot: never freed here */
     /* the queue; Spin also protects the fences and the preemption request */
     KSPIN_LOCK       Spin;
     JOB              Job[QUEUE];
@@ -216,7 +217,11 @@ static BOOLEAN DoRect(RENDER *R, const OP *o)
     dw = dr->right - dr->left;
     dh = dr->bottom - dr->top;
     if (o->Rect.Rotation == D3DKMDT_VPPR_IDENTITY && sw == dw && sh == dh) {
-        for (y = c->top; y < c->bottom; y++) {
+        const BOOLEAN up = o->Src == o->Dst && dr->top > sr->top;      /* a picture that moves down over itself */
+        LONG k;
+
+        for (k = c->top; k < c->bottom; k++) {
+            y = up ? c->bottom - 1 - (k - c->top) : k;
             RtlMoveMemory(d + (SIZE_T)y * o->Rect.DstPitch + (SIZE_T)c->left * 4,
                           f + (SIZE_T)(y - dr->top + sr->top) * o->Rect.SrcPitch + (SIZE_T)(c->left - dr->left + sr->left) * 4,
                           (SIZE_T)(c->right - c->left) * 4);
@@ -313,6 +318,7 @@ static VOID UnlockChip(RENDER *R)
 static BOOLEAN ForChip(RENDER *R, const OP *o, AD_COPY *c)
 {
     if (o->Kind != OP_COPY || !R->Chip.On || o->Rect.Rotation < 1 || o->Rect.Rotation > 4 ||
+        o->Src == o->Dst ||             /* the chip has no order of pixels: a move over itself is the processor's */
         !Seg(R, o->Dst, (ULONGLONG)o->Rect.DstPitch * o->Rect.DstH) || !Seg(R, o->Src, (ULONGLONG)o->Rect.SrcPitch * o->Rect.SrcH))
         return FALSE;
     c->Dst = (ULONG)o->Dst;
@@ -587,6 +593,7 @@ static VOID ShowByCpu(SCREEN *s, const UCHAR *From)
 static VOID FullReport(RENDER *R, HANDLE k)
 {
     RegPut(k, L"FullMB", (ULONG)(R->Size >> 20));
+    RegPut(k, L"FullEarlyMem", R->Reserved);
     RegPut(k, L"FullJobs", R->Jobs);
     RegPut(k, L"FullOps", R->Ops);
     RegPut(k, L"FullBad", R->Bad);
@@ -1150,6 +1157,12 @@ static VOID Turn(RECT *r, D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation, LONG W, 
     }
 }
 
+/* the screen's own picture memory */
+static BOOLEAN IsPrimary(const OPENED *o)
+{
+    return o->Alloc->Info.Kind == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE;
+}
+
 static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
 {
     SCREEN *s = ((RCONTEXT *)Context)->Device->Screen;
@@ -1157,8 +1170,9 @@ static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
     const OPENED *to = A->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
     UCHAR *priv = A->pDmaBufferPrivateData;
     ULONG left = A->DmaBufferPrivateDataSize, i;
-    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot = A->Flags.Rotate ? s->Rotation : D3DKMDT_VPPR_IDENTITY;
-    RECT whole, dst;
+    /* what the panel shows is stored turned; every other picture is upright */
+    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot = A->Flags.Rotate ? s->Rotation : D3DKMDT_VPPR_IDENTITY, turn = rot, op = rot;
+    RECT whole, dst, src;
     LONG w, h;
 
     if (A->Flags.Flip)
@@ -1175,7 +1189,20 @@ static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
     whole.right = rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270 ? h : w;
     whole.bottom = rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270 ? w : h;
     dst = A->DstRect;
-    Turn(&dst, rot, w, h);
+    src = A->SrcRect;
+    if (rot != D3DKMDT_VPPR_IDENTITY && so && !A->Flags.ColorFill && IsPrimary(so)) {
+        Turn(&src, rot, (LONG)so->Alloc->Info.Width, (LONG)so->Alloc->Info.Height);
+        if (IsPrimary(to)) {
+            op = D3DKMDT_VPPR_IDENTITY;     /* a move on the screen: both are turned the same way */
+        } else {                            /* from the screen into an upright picture: the way back */
+            turn = D3DKMDT_VPPR_IDENTITY;
+            op = rot == D3DKMDT_VPPR_ROTATE90 ? D3DKMDT_VPPR_ROTATE270 :
+                 rot == D3DKMDT_VPPR_ROTATE270 ? D3DKMDT_VPPR_ROTATE90 : rot;
+            whole.right = w;
+            whole.bottom = h;
+        }
+    }
+    Turn(&dst, turn, w, h);
     for (i = A->MultipassOffset; i < A->SubRectCnt; i++) {
         OP *o = (OP *)priv;
         RECT c = A->pDstSubRects[i];
@@ -1184,7 +1211,7 @@ static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
             continue;
         if (left < sizeof(OP))
             break;
-        Turn(&c, rot, w, h);
+        Turn(&c, turn, w, h);
         RtlZeroMemory(o, sizeof(*o));
         o->Kind = A->Flags.ColorFill ? OP_FILL : OP_COPY;
         o->Size = sizeof(OP);
@@ -1202,11 +1229,11 @@ static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
         o->Rect.DstPitch = to->Alloc->Info.Pitch;
         o->Rect.DstW = to->Alloc->Info.Width;
         o->Rect.DstH = to->Alloc->Info.Height;
-        o->Rect.SrcRect = A->SrcRect;
+        o->Rect.SrcRect = src;
         o->Rect.DstRect = dst;
         o->Rect.Clip = c;
         o->Rect.Color = A->Color;
-        o->Rect.Rotation = (ULONG)rot;
+        o->Rect.Rotation = (ULONG)op;
         priv += sizeof(OP);
         left -= sizeof(OP);
     }
@@ -1329,7 +1356,7 @@ static VOID RenderStop(SCREEN *s)
         IoFreeMdl(R->Mdl);
     if (R->Chip.LeftOn)
         return;                         /* the chip did not stop and may still write: nothing is given back */
-    if (R->Mem)
+    if (R->Mem && !R->Reserved)
         MmFreeContiguousMemorySpecifyCache(R->Mem, R->Size, MmWriteCombined);
     ExFreePoolWithTag(R, R_TAG);
 }
@@ -1428,9 +1455,32 @@ static BOOLEAN HasInterrupt(SCREEN *s)
     return FALSE;
 }
 
+/* the block that t550pep has kept free since the start of Windows (t550ioctl.h) */
+static BOOLEAN BootMemory(RENDER *R)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(T550_GPU_MEM_CALLBACK);
+    OBJECT_ATTRIBUTES oa;
+    PCALLBACK_OBJECT cb;
+    T550_GPU_MEM m;
+
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&cb, &oa, FALSE, TRUE)))
+        return FALSE;
+    RtlZeroMemory(&m, sizeof(m));
+    m.Size = sizeof(m);
+    ExNotifyCallback(cb, &m, NULL);
+    ObDereferenceObject(cb);
+    if (!m.Va || m.Bytes < 16 << 20)
+        return FALSE;
+    R->Mem = m.Va;
+    R->Pa = m.Pa;
+    R->Size = m.Bytes;
+    return TRUE;
+}
+
 static NTSTATUS RenderStart(SCREEN *s)
 {
-    static const ULONG mb[] = {128, 96, 64, 48, 32};
+    static const ULONG mb[] = {64, 48, 32, 24, 16};
     KSTART_ROUTINE *const run[THREADS] = {Worker, Beat, Saver};
     PHYSICAL_ADDRESS lo, hi, any;
     OBJECT_ATTRIBUTES oa;
@@ -1453,12 +1503,15 @@ static NTSTATUS RenderStart(SCREEN *s)
     lo.QuadPart = 0;
     hi.QuadPart = 0xFFFFFFFF;
     any.QuadPart = 0;
+    if (BootMemory(R))
+        R->Reserved = TRUE;
     for (i = 0; i < ARRAYSIZE(mb) && !R->Mem; i++) {
         R->Size = (SIZE_T)mb[i] << 20;
         R->Mem = MmAllocateContiguousMemorySpecifyCache(R->Size, lo, hi, any, MmWriteCombined);
     }
     if (R->Mem) {
-        R->Pa = MmGetPhysicalAddress(R->Mem);
+        if (!R->Reserved)
+            R->Pa = MmGetPhysicalAddress(R->Mem);
         RtlZeroMemory(R->Mem, R->Size);                 /* nothing of other programs may show up in it */
     }
     R->Mdl = IoAllocateMdl(NULL, CHUNK, FALSE, FALSE, NULL);
@@ -1522,6 +1575,7 @@ static NTSTATUS RStartDevice(const PVOID Context, PDXGK_START_INFO Info, PDXGKRN
     if (NT_SUCCESS(st)) {
         SaveLast(s, st, 0);
     } else {
+        SaveLast(s, st, 0);
         /* the next start is a normal one again: this one has no picture of ours, so there is nothing to confirm */
         HANDLE k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
 

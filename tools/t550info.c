@@ -37,6 +37,7 @@
 #include <shellapi.h>
 #include <commdlg.h>
 #include <wtsapi32.h>
+#include <tlhelp32.h>
 #include <userenv.h>
 #include <shlobj.h>
 #include <cfgmgr32.h>
@@ -1146,7 +1147,7 @@ static void Ap(const char *Fmt, ...)
 
 static const char *Narrow(const wchar_t *W)
 {
-    static char buf[4][320];
+    static char buf[4][1024];
     static int  next;
     char       *b = buf[next];
 
@@ -1415,7 +1416,7 @@ static void ApCrash(void)
 /* the GPU mode: this start, and the last start with it (also after a start with a black picture) */
 static void ApGpuMode(void)
 {
-    static const wchar_t *num[] = {L"FullMB", L"FullJobs", L"FullOps", L"FullBad", L"FullLost", L"FullVsyncs", L"FullFlips",
+    static const wchar_t *num[] = {L"FullMB", L"FullEarlyMem", L"FullJobs", L"FullOps", L"FullBad", L"FullLost", L"FullVsyncs", L"FullFlips",
                                    L"FullPreempts", L"FullResets", L"FullPagedKB", L"GpuOn", L"GpuWhy", L"GpuWhyValue",
                                    L"GpuVersion", L"GpuOps", L"CpuOps", L"GpuBatches", L"GpuMs", L"GpuLongestUs", L"GpuIrqs",
                                    L"GpuIrqErrors", L"GpuShows", L"GpuLongestShowUs"};
@@ -1464,6 +1465,11 @@ static void ApGpuMode(void)
                 }
             }
             Ap("\r\n");
+        }
+        size = sizeof(t);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\" T550_DISP_LAST, L"Desktop", RRF_RT_REG_SZ, NULL, t, &size) ==
+            ERROR_SUCCESS) {
+            Ap("GPU mode dwm   : %s\r\n", Narrow(t));
         }
         {
             BYTE  bad[256];
@@ -4371,8 +4377,8 @@ static DWORD SvcMessage(const wchar_t *Title, const wchar_t *Text, DWORD Style, 
                            Style | MB_SETFOREGROUND | MB_TOPMOST, Timeout, &answer, TRUE) ? answer : 0;
 }
 
-/* Force: also with programs that do not end by themselves */
-static DWORD SvcShutdown(BOOL Restart, BOOL Force)
+/* the service may use this right, but has to switch it on */
+static void SvcRight(const wchar_t *Name)
 {
     HANDLE           tok;
     TOKEN_PRIVILEGES tp;
@@ -4380,11 +4386,77 @@ static DWORD SvcShutdown(BOOL Restart, BOOL Force)
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
         tp.PrivilegeCount = 1;
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        if (LookupPrivilegeValueW(NULL, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid)) {
+        if (LookupPrivilegeValueW(NULL, Name, &tp.Privileges[0].Luid)) {
             (void)AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL);
         }
         CloseHandle(tok);
     }
+}
+
+/*
+ * The GPU mode is new: how does Windows' desktop (dwm.exe) take it?  Counts how often it had to start and keeps the
+ * names of the graphics libraries it uses (FullLast\Desktop, for the report).
+ */
+static void SvcWatchDesktop(void)
+{
+    static const wchar_t *want[] = {L"d3d", L"dxgi", L"dxcore", L"dcomp", L"t550"};
+    static DWORD   last, starts;
+    static wchar_t old[400];
+    PROCESSENTRY32W pe;
+    MODULEENTRY32W  me;
+    HANDLE          h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    DWORD           pid = 0, i;
+    wchar_t         t[400] = L"";
+
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(h, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"dwm.exe") == 0) {
+                pid = pe.th32ProcessID;
+            }
+        } while (Process32NextW(h, &pe));
+    }
+    CloseHandle(h);
+    if (pid != 0 && pid != last) {
+        starts++;
+    }
+    last = pid;
+    swprintf(t, ARRAYSIZE(t), L"%s, started %lu time(s):", pid != 0 ? L"running" : L"NOT RUNNING", starts);
+    if (pid != 0) {
+        h = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+        me.dwSize = sizeof(me);
+        if (h == INVALID_HANDLE_VALUE) {
+            wcscat_s(t, ARRAYSIZE(t), L" libraries not readable");
+        } else {
+            if (Module32FirstW(h, &me)) {
+                do {
+                    for (i = 0; i < ARRAYSIZE(want); i++) {
+                        if (_wcsnicmp(me.szModule, want[i], wcslen(want[i])) == 0 &&
+                            wcslen(t) + wcslen(me.szModule) + 2 < ARRAYSIZE(t)) {
+                            wcscat_s(t, ARRAYSIZE(t), L" ");
+                            wcscat_s(t, ARRAYSIZE(t), me.szModule);
+                            break;
+                        }
+                    }
+                } while (Module32NextW(h, &me));
+            }
+            CloseHandle(h);
+        }
+    }
+    if (wcscmp(t, old) != 0) {
+        wcscpy_s(old, ARRAYSIZE(old), t);
+        (void)RegSetKeyValueW(HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\" T550_DISP_LAST, L"Desktop", REG_SZ, t,
+                              (DWORD)((wcslen(t) + 1) * sizeof(wchar_t)));
+    }
+}
+
+/* Force: also with programs that do not end by themselves */
+static DWORD SvcShutdown(BOOL Restart, BOOL Force)
+{
+    SvcRight(SE_SHUTDOWN_NAME);
     return InitiateShutdownW(NULL, NULL, 0, (Restart ? SHUTDOWN_RESTART : SHUTDOWN_POWEROFF) |
                              (Force ? SHUTDOWN_FORCE_OTHERS | SHUTDOWN_FORCE_SELF : 0),
                              SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED);
@@ -4543,11 +4615,13 @@ static DWORD WINAPI SvcAskScreen(LPVOID Param)
     const ULONGLONG since = GetTickCount64();
 
     (void)Param;
+    SvcRight(SE_DEBUG_NAME);            /* only to look at dwm.exe, see SvcWatchDesktop */
     while (WaitForSingleObject(g_SvcStop, 5000) != WAIT_OBJECT_0) {
         HANDLE tok = NULL;
         DWORD  a, full = DispGet(L"Full", FALSE);
 
         if (DispGet(L"FullOn", TRUE)) {
+            SvcWatchDesktop();
             if (full == T550_FULL_ON && !DispGet(L"FullConfirmed", FALSE) && DispGet(L"ArmedBoot", FALSE) == BootId()) {
                 SvcAskFull(since);
             }

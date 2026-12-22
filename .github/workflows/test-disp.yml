@@ -16,9 +16,15 @@ jobs:
       - name: Build
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
-          & "$vs\MSBuild\Current\Bin\amd64\MSBuild.exe" t550disp\t550disp.vcxproj /nologo /v:minimal /p:Configuration=Release /p:Platform=ARM64
-          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+          foreach ($d in 't550disp', 't550pep') {
+            & "$vs\MSBuild\Current\Bin\amd64\MSBuild.exe" "$d\$d.vcxproj" /nologo /v:minimal /p:Configuration=Release /p:Platform=ARM64
+            if ($LASTEXITCODE -ne 0) { throw "build failed: $d" }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: t550disp
           path: out/t550disp/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: t550pep
+          path: out/t550pep/
