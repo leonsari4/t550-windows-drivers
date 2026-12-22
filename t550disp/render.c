@@ -57,6 +57,25 @@ static VOID TracePut(HANDLE Key)
     (VOID)ZwSetValueKey(Key, &n, 0, REG_BINARY, g_Trace, sizeof(g_Trace));
 }
 
+/* EMULATOR ONLY, 19041.1: Windows' own error log. Remove before a release. */
+static VOID WdDump(HANDLE k)
+{
+    static const ULONG slot[] = {0xa50b8, 0xa5028};     /* errors, ... */
+    UCHAR *base = (UCHAR *)g_NotifyAddress - 0x14ab0;
+    typedef PVOID (*NEWENTRY)(VOID);
+    UCHAR *e = (UCHAR *)(*(NEWENTRY *)(base + slot[0]))();
+    UCHAR *from = (UCHAR *)((ULONG_PTR)e & ~(ULONG_PTR)0xFFF);
+    UNICODE_STRING n;
+
+    RtlInitUnicodeString(&n, L"WdAt");
+    (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, &e, sizeof(e));
+    RtlInitUnicodeString(&n, L"Notify");
+    (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, &g_NotifyAddress, sizeof(PVOID));
+    RtlInitUnicodeString(&n, L"WdLog");
+    if (MmIsAddressValid(from))
+        (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, from, 0x1000);
+}
+
 /* ---- what Windows keeps for us ---- */
 
 /* private data of an allocation, the same for the user-mode driver later */
@@ -508,6 +527,8 @@ static VOID Beat(PVOID Context)
                 RegPut(k, L"FullResets", R->Resets);
                 RegPut(k, L"FullPagedKB", (ULONG)(R->PagedBytes >> 10));
                 TracePut(k);
+                if (count == 300)
+                    WdDump(k);
                 ZwClose(k);
             }
         }
@@ -1189,19 +1210,8 @@ static VOID TraceSave(ULONG Call)
         (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, st, c * sizeof(PVOID));
         RtlInitUnicodeString(&n, L"Notify");
         (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, &g_NotifyAddress, sizeof(PVOID));
-        /* EMULATOR ONLY, 19041.1: Windows' own error log. Remove before a release. */
-        if (Call == 'RELE') {
-            UCHAR *base = (UCHAR *)g_NotifyAddress - 0x14ab0;
-            typedef PVOID (*NEWENTRY)(VOID);
-            UCHAR *e = (UCHAR *)(*(NEWENTRY *)(base + 0xa50b8))();
-            UCHAR *from = (UCHAR *)((ULONG_PTR)e & ~(ULONG_PTR)0xFFF);
-
-            RtlInitUnicodeString(&n, L"WdAt");
-            (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, &e, sizeof(e));
-            RtlInitUnicodeString(&n, L"WdLog");
-            if (MmIsAddressValid(from))
-                (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, from, 0x1000);
-        }
+        if (Call == 'RELE')
+            WdDump(k);
         TracePut(k);
         ZwClose(k);
     }
@@ -1296,8 +1306,47 @@ static NTSTATUS APIENTRY TControlInterrupt(const HANDLE A, const DXGK_INTERRUPT_
     return T('CINT', (ULONG)B | (ULONG)C << 8, RControlInterrupt(A, B, C));
 }
 
+static DRIVER_INITIALIZATION_DATA g_Shared;     /* the functions of the display-only mode */
+
+static NTSTATUS APIENTRY TCommitVidPn(const HANDLE A, const DXGKARG_COMMITVIDPN *const B)
+{
+    return T('CVPN', 0, g_Shared.DxgkDdiCommitVidPn(A, B));
+}
+
+static NTSTATUS APIENTRY TIsSupportedVidPn(const HANDLE A, DXGKARG_ISSUPPORTEDVIDPN *B)
+{
+    return T('ISVP', 0, g_Shared.DxgkDdiIsSupportedVidPn(A, B));
+}
+
+static NTSTATUS APIENTRY TEnumVidPnCofuncModality(const HANDLE A, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *const B)
+{
+    return T('ENUM', 0, g_Shared.DxgkDdiEnumVidPnCofuncModality(A, B));
+}
+
+static NTSTATUS APIENTRY TSetVidPnSourceVisibility(const HANDLE A, const DXGKARG_SETVIDPNSOURCEVISIBILITY *B)
+{
+    return T('VISI', 0, g_Shared.DxgkDdiSetVidPnSourceVisibility(A, B));
+}
+
+static NTSTATUS APIENTRY TRecommendMonitorModes(const HANDLE A, const DXGKARG_RECOMMENDMONITORMODES *const B)
+{
+    return T('MMOD', 0, g_Shared.DxgkDdiRecommendMonitorModes(A, B));
+}
+
+static NTSTATUS APIENTRY TRecommendFunctionalVidPn(const HANDLE A, const DXGKARG_RECOMMENDFUNCTIONALVIDPN *const B)
+{
+    return T('RFVP', 0, g_Shared.DxgkDdiRecommendFunctionalVidPn(A, B));
+}
+
 VOID RenderFill(DRIVER_INITIALIZATION_DATA *d)
 {
+    g_Shared = *d;
+    d->DxgkDdiCommitVidPn = TCommitVidPn;
+    d->DxgkDdiIsSupportedVidPn = TIsSupportedVidPn;
+    d->DxgkDdiEnumVidPnCofuncModality = TEnumVidPnCofuncModality;
+    d->DxgkDdiSetVidPnSourceVisibility = TSetVidPnSourceVisibility;
+    d->DxgkDdiRecommendMonitorModes = TRecommendMonitorModes;
+    d->DxgkDdiRecommendFunctionalVidPn = TRecommendFunctionalVidPn;
     d->DxgkDdiStartDevice = RStartDevice;
     d->DxgkDdiStopDevice = RStopDevice;
     d->DxgkDdiRemoveDevice = RRemoveDevice;
