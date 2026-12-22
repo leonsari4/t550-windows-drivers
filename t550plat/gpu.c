@@ -481,7 +481,7 @@ static const struct { ULONG Khz; ULONG Div; ULONG Corner; } s_Speed[GPU_SPEEDS] 
 #define   GPLL0_STATUS      0x01C       /* bit 17: active */
 #define APCS_GPLL_ENA_VOTE  0x000       /* in the page at GCC_SMMU_PHYS (0x01845000); bit 0: GPLL0 */
 #define SRC_GPLL0_AUX       3           /* gpll0_aux_source_val */
-#define CX_HIGH_UV          1250000     /* measured with the 400 MHz vote: 1287500 */
+#define SCREEN_SPEED        1           /* s_Speed: 266 MHz, enough for 60 pictures a second */
 #define SPEED_SLOT          7           /* Draw* slot used for the drawings at each speed */
 C_ASSERT(DRAW_VARIANTS <= SPEED_SLOT);
 #define DRAW_PICTURE        2           /* variant "picture" */
@@ -781,6 +781,9 @@ static BOOLEAN GpuScreen(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa,
     for (i = 0; i < SCREEN_PIXELS; i++) {                       /* Windows may have drawn something meanwhile */
         G->ScreenDiff += P->GpuBig[0].Va[BIG_START / 4 + i] != P->GpuBig[1].Va[BIG_START / 4 + i];
     }
+    for (i = 0; i < BIG_BYTES / 4; i++) {                       /* the source picture of the next full-size copies */
+        P->GpuBig[0].Va[BIG_START / 4 + i] = BIG_PIXEL(i);
+    }
     G->ScreenDone = TRUE;
     return TRUE;
 }
@@ -860,19 +863,23 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
 
             KeAcquireGuardedMutex(&P->Lock);
             s = (P->Rpm.Ready && P->CxFloor != 0) ? DvfsVoteCx(P, s_Speed[i].Corner) : STATUS_NOT_SUPPORTED;
-            /* once the fast memory is on, the RPM takes longer than the 200 us of before (1.0.36 gave up too early) */
-            for (cxTry = 0; cxTry < 100; cxTry++) {
+            /*
+             * With the fast memory on, CX stays at 1137.5 mV whatever is asked for, before it went from 1037.5 to
+             * 1287.5 mV (1.0.36, 1.0.37): the RPM decides.  The stock kernel goes on once the RPM has confirmed the
+             * request (rpm-smd-regulator.c) and never looks at the voltage; so do we, unless it fell.
+             */
+            for (cxTry = 0; cxTry < 25; cxTry++) {
                 KeStallExecutionProcessor(200);
                 cx = PmicSmpsUv(&P->S1, NULL);
-                if (cx > G->SpeedCxUv[0] || cx >= CX_HIGH_UV) {
+                if (cx > G->SpeedCxUv[0]) {
                     break;
                 }
             }
             KeReleaseGuardedMutex(&P->Lock);
             cxUp = TRUE;
             G->SpeedCxUv[i] = cx;
-            if (!NT_SUCCESS(s) || (cx <= G->SpeedCxUv[0] && cx < CX_HIGH_UV)) {
-                G->SpeedStop = "the CX voltage did not go up for this speed";
+            if (!NT_SUCCESS(s) || cx == 0 || cx < G->SpeedCxUv[0]) {
+                G->SpeedStop = "the power controller did not confirm the CX voltage for this speed";
                 break;
             }
         } else {
@@ -915,7 +922,8 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
             G->SpeedStop = "the GPU did not finish a full-size picture after the memory speed changed";
             break;
         }
-        if (i == GPU_SPEEDS - 1 && P->MemState == MEM_FAST && (G->BigGood & BIG_ALL) == BIG_ALL &&
+        if (i == SCREEN_SPEED && P->MemState == MEM_FAST &&
+            ((G->BigGood >> (SCREEN_SPEED * GPU_BIGS)) & ((1u << GPU_BIGS) - 1)) == (1u << GPU_BIGS) - 1 &&
             !GpuScreen(P, Gpu, Mem, Pa, &n)) {
             GpuDebug(G, Gpu, n);
             G->SpeedStop = "the GPU did not finish a picture on the screen";
@@ -1396,9 +1404,14 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
                      G->BigBadAt / BIG_W, G->BigBadGot, G->BigBadWant);
         }
     }
+    if (G->SpeedTried && !G->ScreenTried) {
+        T550Text(T, "GPU test 8     : not run: %s\r\n", P->MemState != MEM_FAST ?
+                 "the memory is not fast (switch \"Fast memory\" on, wait 10 s after the start)" :
+                 "an earlier step was not right");
+    }
     if (G->ScreenTried) {
         T550Text(T, "GPU test 8     : %s (%u frames, GPU %u us each, longest %u us, %u late; not saved %u, different after "
-                 "it %u pixels)\r\n", G->ScreenDone ? "PASSED, the GPU drew on the screen" : G->ScreenFrames == 0 ?
+                 "it %u pixels)\r\n", G->ScreenDone ? "PASSED, the GPU drew on the screen" : G->ScreenUnsaved > SCREEN_PIXELS / 2 ?
                  "failed: the screen could not be saved" : "failed: stopped in the middle", G->ScreenFrames,
                  G->ScreenFrames ? G->ScreenSumUs / G->ScreenFrames : 0, G->ScreenMaxUs, G->ScreenLate, G->ScreenUnsaved,
                  G->ScreenDiff);
