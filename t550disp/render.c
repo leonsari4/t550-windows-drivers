@@ -1107,10 +1107,12 @@ static NTSTATUS APIENTRY RCreateAllocation(const HANDLE Adapter, DXGKARG_CREATEA
 static NTSTATUS APIENTRY RDescribeAllocation(const HANDLE Adapter, DXGKARG_DESCRIBEALLOCATION *A)
 {
     const ALLOC *p = A->hAllocation;
+    const BOOLEAN side = p->Info.Rotation == D3DDDI_ROTATION_90 || p->Info.Rotation == D3DDDI_ROTATION_270;
 
     UNREFERENCED_PARAMETER(Adapter);
-    A->Width = p->Info.Width;
-    A->Height = p->Info.Height;
+    /* Windows compares the size with the panel's mode, which is not turned */
+    A->Width = side ? p->Info.Height : p->Info.Width;
+    A->Height = side ? p->Info.Width : p->Info.Height;
     A->Format = (D3DDDIFORMAT)p->Info.Format;
     A->MultisampleMethod.NumSamples = 0;
     A->MultisampleMethod.NumQualityLevels = 0;
