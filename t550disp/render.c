@@ -155,7 +155,7 @@ typedef struct _RENDER {
     /* counters for the report */
     ULONG            Jobs, Ops, Bad, Vsyncs, Flips, Preempts, Resets, Lost;
     ULONGLONG        PagedBytes;
-    HANDLE           Dummy;
+    OP               FirstBad;          /* the first order that could not be done */
 } RENDER;
 
 /* ---- messages to Windows: at the interrupt's level, as from a real interrupt ---- */
@@ -316,8 +316,8 @@ static VOID DoJob(RENDER *R, const JOB *j)
             R->Bad++;
             return;
         }
-        if (!DoOp(R, o))
-            R->Bad++;
+        if (!DoOp(R, o) && R->Bad++ == 0)
+            R->FirstBad = *o;
         R->Ops++;
         at += o->Size;
     }
@@ -527,6 +527,12 @@ static VOID Beat(PVOID Context)
                 RegPut(k, L"FullResets", R->Resets);
                 RegPut(k, L"FullPagedKB", (ULONG)(R->PagedBytes >> 10));
                 TracePut(k);
+                if (R->Bad != 0) {
+                    UNICODE_STRING v;
+
+                    RtlInitUnicodeString(&v, L"FullFirstBad");
+                    (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->FirstBad, sizeof(R->FirstBad));
+                }
                 if (count == 300)
                     WdDump(k);
                 ZwClose(k);
@@ -1012,6 +1018,7 @@ static NTSTATUS APIENTRY RPatch(const HANDLE Adapter, const DXGKARG_PATCH *A)
     const ULONG end = min(A->DmaBufferPrivateDataSubmissionEndOffset, A->DmaBufferPrivateDataSize);
 
     UNREFERENCED_PARAMETER(Adapter);
+    (VOID)T('PATC', at << 16 | end, (NTSTATUS)A->AllocationListSize);
     if (!A->pDmaBufferPrivateData)
         return STATUS_SUCCESS;
     while (at < end && end - at >= sizeof(OP)) {
