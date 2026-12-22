@@ -975,6 +975,10 @@ static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
         o->Size = sizeof(OP);
         o->Rect.SrcIndex = DXGK_PRESENT_SOURCE_INDEX;
         o->Rect.DstIndex = DXGK_PRESENT_DESTINATION_INDEX;
+        /* where they are now; Windows calls RPatch only if they have moved by the time the job is sent */
+        if (!A->Flags.ColorFill)
+            o->Src = (ULONGLONG)A->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].PhysicalAddress.QuadPart;
+        o->Dst = (ULONGLONG)A->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].PhysicalAddress.QuadPart;
         if (so && !A->Flags.ColorFill) {
             o->Rect.SrcPitch = so->Alloc->Info.Pitch;
             o->Rect.SrcW = so->Alloc->Info.Width;
