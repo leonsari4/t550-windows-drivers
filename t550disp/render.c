@@ -942,6 +942,29 @@ static BOOLEAN Cut(RECT *r, const RECT *by)
     return r->left < r->right && r->top < r->bottom;
 }
 
+/* from the turned desktop's coordinates to the panel's, as CopyRect32 in disp.c does it; W x H = the panel */
+static VOID Turn(RECT *r, D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation, LONG W, LONG H)
+{
+    const RECT d = *r;
+
+    switch (Rotation) {
+    case D3DKMDT_VPPR_ROTATE90:
+        r->left = d.top;        r->right = d.bottom;
+        r->top = H - d.right;   r->bottom = H - d.left;
+        break;
+    case D3DKMDT_VPPR_ROTATE180:
+        r->left = W - d.right;  r->right = W - d.left;
+        r->top = H - d.bottom;  r->bottom = H - d.top;
+        break;
+    case D3DKMDT_VPPR_ROTATE270:
+        r->left = W - d.bottom; r->right = W - d.top;
+        r->top = d.left;        r->bottom = d.right;
+        break;
+    default:
+        break;
+    }
+}
+
 static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
 {
     SCREEN *s = ((RCONTEXT *)Context)->Device->Screen;
@@ -949,7 +972,9 @@ static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
     const OPENED *to = A->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
     UCHAR *priv = A->pDmaBufferPrivateData;
     ULONG left = A->DmaBufferPrivateDataSize, i;
-    RECT whole;
+    D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot = A->Flags.Rotate ? s->Rotation : D3DKMDT_VPPR_IDENTITY;
+    RECT whole, dst;
+    LONG w, h;
 
     if (A->Flags.Flip)
         return STATUS_SUCCESS;          /* done by RSetAddress */
@@ -959,9 +984,13 @@ static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
         return STATUS_NOT_SUPPORTED;
     if (A->DmaSize < DMA_USED || A->PatchLocationListOutSize < 2)
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-    whole.left = whole.top = 0;
-    whole.right = (LONG)to->Alloc->Info.Width;
-    whole.bottom = (LONG)to->Alloc->Info.Height;
+    w = (LONG)to->Alloc->Info.Width;
+    h = (LONG)to->Alloc->Info.Height;
+    whole.left = whole.top = 0;             /* the target as the desktop sees it */
+    whole.right = rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270 ? h : w;
+    whole.bottom = rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270 ? w : h;
+    dst = A->DstRect;
+    Turn(&dst, rot, w, h);
     for (i = A->MultipassOffset; i < A->SubRectCnt; i++) {
         OP *o = (OP *)priv;
         RECT c = A->pDstSubRects[i];
@@ -970,6 +999,7 @@ static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
             continue;
         if (left < sizeof(OP))
             break;
+        Turn(&c, rot, w, h);
         RtlZeroMemory(o, sizeof(*o));
         o->Kind = A->Flags.ColorFill ? OP_FILL : OP_COPY;
         o->Size = sizeof(OP);
@@ -988,10 +1018,10 @@ static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
         o->Rect.DstW = to->Alloc->Info.Width;
         o->Rect.DstH = to->Alloc->Info.Height;
         o->Rect.SrcRect = A->SrcRect;
-        o->Rect.DstRect = A->DstRect;
+        o->Rect.DstRect = dst;
         o->Rect.Clip = c;
         o->Rect.Color = A->Color;
-        o->Rect.Rotation = A->Flags.Rotate ? (ULONG)s->Rotation : (ULONG)D3DKMDT_VPPR_IDENTITY;
+        o->Rect.Rotation = (ULONG)rot;
         priv += sizeof(OP);
         left -= sizeof(OP);
     }
