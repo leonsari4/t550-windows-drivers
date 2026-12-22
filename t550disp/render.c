@@ -18,13 +18,18 @@
  */
 #include "disp.h"
 #include "adreno.h"
-#include "../common/t550gpu.h"
+#include "draw.h"
+#ifdef T550_SIM
+#include "sim.h"
+#endif
 
 #define R_TAG           'rD5T'
 #define SEGMENT_ID      1
 #define DMA_BYTES       0x10000
+#define LIST_MAX        256             /* allocations per buffer */
 #define DMA_USED        16              /* a buffer without a single byte would not be submitted */
-#define PRIV_BYTES      0x4000
+#define PRIV_BYTES      (DMA_BYTES + T550_CMDS_MAX * 160)       /* a job becomes an order that is at most this much longer */
+#define UPLOAD_BYTES    0x40000         /* at the end of the segment: what the drawing jobs of one buffer bring with them */
 #define QUEUE           64
 #define THREADS         3
 #define CHUNK           0x10000         /* most bytes per paging order: 16 pages */
@@ -88,6 +93,8 @@ typedef struct _RDEVICE {
 #define OP_PAGEOUT 4                    /* segment -> ordinary pages */
 #define OP_MOVE   5                     /* inside the segment */
 #define OP_SET    6                     /* bytes in the segment, with a 32 bit pattern */
+#define OP_ITEM   7                     /* numbers or a program for the drawing orders after it */
+#define OP_DRAW   8
 
 typedef struct _OP {
     ULONG     Kind, Size;               /* Size: of this order, to the next one */
@@ -109,6 +116,26 @@ typedef struct _OP {
     };
 } OP;
 
+/* these two begin like OP and are at least as long */
+typedef struct _ITEM_OP {
+    ULONG     Kind, Size;
+    ULONGLONG Src, Dst;
+    ULONG     Bytes;
+    BOOLEAN   IsCode;
+    DRAW_CODE Code;
+    DECLSPEC_ALIGN(16) UCHAR Data[16];  /* Bytes bytes */
+} ITEM_OP;
+
+typedef struct _DRAW_OP {
+    ULONG              Kind, Size;
+    ULONGLONG          Src, Dst;        /* Dst: start of the target's allocation */
+    ULONG              Tex[T550_TEXTURES];      /* of the textures' allocations */
+    T550_CMD_DRAW_DATA D;               /* and its textures */
+} DRAW_OP;
+
+C_ASSERT(FIELD_OFFSET(ITEM_OP, Dst) == FIELD_OFFSET(OP, Dst) && FIELD_OFFSET(DRAW_OP, Dst) == FIELD_OFFSET(OP, Dst) && sizeof(DRAW_OP) >= sizeof(OP));
+C_ASSERT(FIELD_OFFSET(ITEM_OP, Data) - sizeof(T550_CMD_ITEM_DATA) + 16 <= 160 && FIELD_OFFSET(DRAW_OP, D) <= 160 && sizeof(OP) <= 160);
+
 typedef struct _JOB {
     ULONG  Fence, Bytes;
     UCHAR *Ops;
@@ -119,6 +146,8 @@ typedef struct _RENDER {
     UCHAR           *Mem;
     PHYSICAL_ADDRESS Pa;
     SIZE_T           Size;
+    UCHAR           *Upload;            /* the block's last UPLOAD_BYTES bytes, behind the segment; only the chip reads them */
+    ULONG            UploadPa;
     BOOLEAN          Reserved;          /* belongs to t550pep, which took it at boot: never freed here */
     /* the queue; Spin also protects the fences and the preemption request */
     KSPIN_LOCK       Spin;
@@ -145,6 +174,11 @@ typedef struct _RENDER {
     ULONGLONG        PagedBytes;
     AD_COPY          Batch[AD_BATCH];   /* only for the worker thread */
     OP               FirstBad;          /* the first order that could not be done */
+    /* drawing; only for the worker thread */
+    ULONG            Draws, NoDraws, Restarts, HangValue;
+    ULONG            Items, Uploaded, WordCount, LastTarget;
+    DRAW_ITEM        Item[T550_ITEMS_MAX];
+    ULONG            Words[AD_WORDS];
 } RENDER;
 
 /* ---- messages to Windows: at the interrupt's level, as from a real interrupt ---- */
@@ -298,6 +332,8 @@ static BOOLEAN DoOp(RENDER *R, const OP *o)
     }
 }
 
+static BOOLEAN StartChip(RENDER *R);
+
 static VOID LockChip(RENDER *R)
 {
     KeEnterCriticalRegion();
@@ -356,6 +392,99 @@ static VOID ChipRun(RENDER *R, const AD_COPY *c, const OP *const *o, ULONG n)
     }
 }
 
+#ifdef T550_SIM
+static UCHAR *SimMem(PVOID Context, ULONG Pa, ULONG Bytes)
+{
+    RENDER *R = Context;
+
+    if (Pa >= R->UploadPa && Bytes <= UPLOAD_BYTES && Pa - R->UploadPa <= UPLOAD_BYTES - Bytes)
+        return R->Upload + (Pa - R->UploadPa);
+    return Seg(R, Pa, Bytes);
+}
+#endif
+
+/* the chip did not end a list in time and was switched off: once more from the start, but not for ever */
+static VOID Restart(RENDER *R)
+{
+    R->HangValue = R->Chip.WhyValue;
+    if (R->Chip.LeftOn || R->Restarts >= 3)
+        return;
+    R->Restarts++;
+    (VOID)StartChip(R);
+}
+
+/* sends the collected drawing commands */
+static VOID DrawRun(RENDER *R)
+{
+    BOOLEAN ok;
+
+    if (R->WordCount == 0)
+        return;
+    LockChip(R);
+    ok = AdrenoRun(&R->Chip, R->Words, R->WordCount);
+    if (!ok && R->Chip.Why == AD_HANG)
+        Restart(R);
+    UnlockChip(R);
+#ifdef T550_SIM
+    if (!R->HasChip) {
+        static SIM  sim;
+        const char *why;
+
+        sim.Mem = SimMem;
+        sim.Context = R;
+        why = SimRun(&sim, (const unsigned int *)R->Words, R->WordCount);
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "t550sim: %s, %u draws, %u pixels\n", why ? why : "ok", sim.Draws, sim.Pixels);
+        ok = why == NULL;
+    }
+#endif
+    if (!ok)
+        R->NoDraws++;
+    R->WordCount = 0;
+}
+
+/* numbers or a program: into the memory that only the chip reads, for the drawing orders of the same buffer */
+static BOOLEAN DoItem(RENDER *R, const ITEM_OP *o)
+{
+    const ULONG at = (R->Uploaded + 255) & ~255u;
+    DRAW_ITEM  *i;
+
+    if (R->Items >= T550_ITEMS_MAX || o->Bytes > UPLOAD_BYTES || at > UPLOAD_BYTES - o->Bytes)
+        return FALSE;
+    i = &R->Item[R->Items++];
+    i->Data = o->Data;
+    i->Bytes = o->Bytes;
+    i->Pa = R->UploadPa + at;
+    i->IsCode = o->IsCode;
+    i->Code = o->Code;
+    RtlCopyMemory(R->Upload + at, o->Data, o->Bytes);
+    R->Uploaded = at + o->Bytes;
+    return TRUE;
+}
+
+static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o)
+{
+    const T550_TEXTURE *t = (const T550_TEXTURE *)(&o->D + 1);
+    ULONG               i;
+
+    /* the places come from Windows; the sizes were compared with the allocations when the job was made */
+    if (!Seg(R, o->Dst, DrawTargetEnd(&o->D)))
+        return FALSE;
+    for (i = 0; i < o->D.Textures; i++) {
+        if (!Seg(R, o->Tex[i], DrawTextureEnd(&t[i])))
+            return FALSE;
+    }
+    if (R->WordCount > AD_WORDS - DRAW_SYNC_MAX - DRAW_WORDS_MAX)
+        DrawRun(R);
+    if (R->WordCount == 0)
+        R->WordCount = DrawBegin(R->Words);
+    else if (R->LastTarget != (ULONG)o->Dst + o->D.Offset)      /* perhaps the last target is a texture now */
+        R->WordCount += DrawSync(R->Words + R->WordCount);
+    R->LastTarget = (ULONG)o->Dst + o->D.Offset;
+    R->WordCount += DrawWords(R->Words + R->WordCount, &o->D, R->Item, (ULONG)o->Dst, o->Tex);
+    R->Draws++;
+    return TRUE;
+}
+
 static VOID DoJob(RENDER *R, const JOB *j)
 {
     AD_COPY   *batch = R->Batch;
@@ -364,6 +493,8 @@ static VOID DoJob(RENDER *R, const JOB *j)
     const ULONGLONG shown = (ULONGLONG)R->Primary;
     BOOLEAN dirty = FALSE;
 
+    C_ASSERT(AD_WORDS > DRAW_BEGIN_MAX + DRAW_SYNC_MAX + DRAW_WORDS_MAX);
+    R->Items = R->Uploaded = R->WordCount = 0;
     while (j->Bytes - at >= sizeof(OP)) {
         const OP *o = (const OP *)(j->Ops + at);
 
@@ -371,12 +502,23 @@ static VOID DoJob(RENDER *R, const JOB *j)
             R->Bad++;
             break;
         }
-        if (o->Kind != OP_PAGEOUT && shown != 0) {
-            const ULONGLONG bytes = o->Kind == OP_COPY || o->Kind == OP_FILL ? (ULONGLONG)o->Rect.DstPitch * o->Rect.DstH : o->Page.Bytes;
+        if (o->Kind != OP_PAGEOUT && o->Kind != OP_ITEM && shown != 0) {
+            const ULONGLONG bytes = o->Kind == OP_DRAW ? DrawTargetEnd(&((const DRAW_OP *)o)->D) :
+                                    o->Kind == OP_COPY || o->Kind == OP_FILL ? (ULONGLONG)o->Rect.DstPitch * o->Rect.DstH : o->Page.Bytes;
 
             if (o->Dst < shown + R->ShownBytes && o->Dst + bytes > shown)
                 dirty = TRUE;
         }
+        if (o->Kind == OP_ITEM || o->Kind == OP_DRAW) {
+            ChipRun(R, batch, from, n); /* in the order given */
+            n = 0;
+            if (!(o->Kind == OP_ITEM ? DoItem(R, (const ITEM_OP *)o) : DoDraw(R, (const DRAW_OP *)o)) && R->Bad++ == 0)
+                R->FirstBad = *o;
+            R->Ops++;
+            at += o->Size;
+            continue;
+        }
+        DrawRun(R);
         if (ForChip(R, o, &batch[n])) {
             from[n++] = o;
             if (n == AD_BATCH) {
@@ -394,6 +536,7 @@ static VOID DoJob(RENDER *R, const JOB *j)
         at += o->Size;
     }
     ChipRun(R, batch, from, n);
+    DrawRun(R);
     if (dirty)
         (VOID)InterlockedExchange(&R->Dirty, 1);
 }
@@ -589,13 +732,18 @@ static VOID ShowByCpu(SCREEN *s, const UCHAR *From)
 /* the numbers of this mode for the report */
 static VOID FullReport(RENDER *R, HANDLE k)
 {
-    RegPut(k, L"FullMB", (ULONG)(R->Size >> 20));
+    RegPut(k, L"FullMB", (ULONG)((R->Size + UPLOAD_BYTES) >> 20));
     RegPut(k, L"FullEarlyMem", R->Reserved);
     RegPut(k, L"FullJobs", R->Jobs);
     RegPut(k, L"FullOps", R->Ops);
     RegPut(k, L"FullBad", R->Bad);
     RegPut(k, L"FullLost", R->Lost);
     RegPut(k, L"FullVsyncs", R->Vsyncs);
+    RegPut(k, L"FullDraws", R->Draws);
+    RegPut(k, L"FullNoDraws", R->NoDraws);
+    RegPut(k, L"FullRestarts", R->Restarts);
+    RegPut(k, L"FullHangValue", R->HangValue);
+    RegPut(k, L"GpuLists", R->Chip.Lists);
     RegPut(k, L"FullFlips", R->Flips);
     RegPut(k, L"FullPreempts", R->Preempts);
     RegPut(k, L"FullResets", R->Resets);
@@ -1022,8 +1170,8 @@ static NTSTATUS APIENTRY RCreateContext(const HANDLE Device, DXGKARG_CREATECONTE
     A->ContextInfo.DmaBufferSize = DMA_BYTES;
     A->ContextInfo.DmaBufferSegmentSet = 0;         /* contiguous ordinary memory */
     A->ContextInfo.DmaBufferPrivateDataSize = PRIV_BYTES;
-    A->ContextInfo.AllocationListSize = 256;
-    A->ContextInfo.PatchLocationListSize = 256;
+    A->ContextInfo.AllocationListSize = LIST_MAX;
+    A->ContextInfo.PatchLocationListSize = LIST_MAX;
     return STATUS_SUCCESS;
 }
 
@@ -1275,6 +1423,19 @@ static NTSTATUS APIENTRY RPatch(const HANDLE Adapter, const DXGKARG_PATCH *A)
             if (o->Kind == OP_COPY)
                 o->Src = (ULONGLONG)A->pAllocationList[o->Rect.SrcIndex].PhysicalAddress.QuadPart + o->Rect.SrcOffset;
             o->Dst = (ULONGLONG)A->pAllocationList[o->Rect.DstIndex].PhysicalAddress.QuadPart + o->Rect.DstOffset;
+        } else if (o->Kind == OP_DRAW) {
+            DRAW_OP            *w = (DRAW_OP *)o;
+            const T550_TEXTURE *t = (const T550_TEXTURE *)(&w->D + 1);
+            ULONG               i;
+
+            if (w->D.Index >= A->AllocationListSize)
+                return STATUS_INVALID_PARAMETER;
+            w->Dst = (ULONGLONG)A->pAllocationList[w->D.Index].PhysicalAddress.QuadPart;
+            for (i = 0; i < w->D.Textures; i++) {
+                if (t[i].Index >= A->AllocationListSize)
+                    return STATUS_INVALID_PARAMETER;
+                w->Tex[i] = (ULONG)A->pAllocationList[t[i].Index].PhysicalAddress.QuadPart;
+            }
         }
         at += o->Size;
     }
@@ -1294,7 +1455,7 @@ static const DXGK_ALLOCATIONLIST *PicIn(const DXGKARG_RENDER *A, const T550_PIC 
     l = &A->pAllocationList[p->Index];
     o = l->hDeviceSpecificAllocation;
     if (!o || p->Width == 0 || p->Height == 0 || p->Width > 8192 || p->Height > 8192 || p->Pitch < p->Width * 4 || p->Pitch > 0x20000 ||
-        (p->Pitch & 127) != 0 || (p->Offset & 255) != 0 || p->Offset + (ULONGLONG)p->Pitch * p->Height > o->Alloc->Info.Bytes)
+        (p->Pitch & 127) != 0 || (p->Offset & 127) != 0 || p->Offset + (ULONGLONG)p->Pitch * p->Height > o->Alloc->Info.Bytes)
         return NULL;
     return l;
 }
@@ -1354,45 +1515,167 @@ static BOOLEAN MakeOrder(const DXGKARG_RENDER *A, const UCHAR *Cmd, ULONG Bytes,
     return TRUE;
 }
 
-static NTSTATUS APIENTRY RRender(const HANDLE Context, DXGKARG_RENDER *A)
+/* an allocation of the list, if End bytes fit into it */
+static const DXGK_ALLOCATIONLIST *ListIn(const DXGKARG_RENDER *A, ULONG Index, ULONGLONG End)
+{
+    const OPENED *o;
+
+    if (Index >= A->AllocationListSize || End == 0)
+        return NULL;
+    o = A->pAllocationList[Index].hDeviceSpecificAllocation;
+    return o && End <= o->Alloc->Info.Bytes ? &A->pAllocationList[Index] : NULL;
+}
+
+/* numbers or a program; Cmd is our own copy already */
+static BOOLEAN MakeItem(ITEM_OP *o, ULONG Bytes, DRAW_ITEM *i)
+{
+    if (o->IsCode && !DrawReadCode((const ULONGLONG *)o->Data, Bytes, o->Code.Pixel, &o->Code))
+        return FALSE;
+    o->Bytes = Bytes;
+    i->Data = o->Data;
+    i->Bytes = Bytes;
+    i->Pa = 0;
+    i->IsCode = o->IsCode;
+    i->Code = o->Code;
+    return TRUE;
+}
+
+static BOOLEAN MakeDraw(const DXGKARG_RENDER *A, DRAW_OP *o, ULONG Bytes, const DRAW_ITEM *Items, ULONG Count)
+{
+    const T550_TEXTURE        *t = (const T550_TEXTURE *)(&o->D + 1);
+    const DXGK_ALLOCATIONLIST *l;
+    ULONG                      i;
+
+    if (!Items || !DrawCheck(&o->D, Bytes, Items, Count))
+        return FALSE;
+    l = ListIn(A, o->D.Index, DrawTargetEnd(&o->D));
+    if (!l)
+        return FALSE;
+    o->Dst = (ULONGLONG)l->PhysicalAddress.QuadPart;
+    for (i = 0; i < o->D.Textures; i++) {
+        l = ListIn(A, t[i].Index, DrawTextureEnd(&t[i]));
+        if (!l)
+            return FALSE;
+        o->Tex[i] = (ULONG)l->PhysicalAddress.QuadPart;
+    }
+    return TRUE;
+}
+
+/* copies from the program's memory: once into our own, then only that counts */
+static BOOLEAN Take(VOID *To, const DXGKARG_RENDER *A, ULONG At, ULONG Bytes)
+{
+    __try {
+        RtlCopyMemory(To, (const UCHAR *)A->pCommand + At, Bytes);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static NTSTATUS RenderJobs(DXGKARG_RENDER *A, UCHAR *Priv, UCHAR **End, DRAW_ITEM **Items, ULONG *Used)
 {
     __declspec(align(8)) UCHAR cmd[sizeof(T550_CMD_COPY_DATA)];
-    ULONG at = 0, n, left = A->DmaBufferPrivateDataSize, patches = A->PatchLocationListOutSize;
-    UCHAR *priv = A->pDmaBufferPrivateData;
+    const T550_CMD *h = (const T550_CMD *)cmd;
+    ULONG           at = 0, left = A->DmaBufferPrivateDataSize, items = 0, size;
+
+    C_ASSERT(sizeof(T550_CMD_COPY_DATA) >= sizeof(T550_CMD_FILL_DATA) && sizeof(T550_CMD_COPY_DATA) >= sizeof(T550_CMD_ITEM_DATA));
+#define USE(i) Used[(i) / 32] |= 1u << ((i) % 32)
+    while (at < A->CommandLength) {
+        const ULONG rest = A->CommandLength - at;
+
+        if (rest < sizeof(T550_CMD) || !Take(cmd, A, at, min(rest, (ULONG)sizeof(cmd))))
+            return STATUS_INVALID_USER_BUFFER;
+        if (h->Size < sizeof(T550_CMD) || h->Size > rest || (h->Size & 7) != 0)
+            return STATUS_ILLEGAL_INSTRUCTION;
+        if (h->Kind == T550_CMD_DATA || h->Kind == T550_CMD_CODE) {
+            const T550_CMD_ITEM_DATA *c = (const T550_CMD_ITEM_DATA *)cmd;
+            ITEM_OP                  *o = (ITEM_OP *)Priv;
+
+            if (h->Size < sizeof(*c) || c->Bytes == 0 || c->Bytes > h->Size - sizeof(*c) || items >= T550_ITEMS_MAX)
+                return STATUS_ILLEGAL_INSTRUCTION;
+            size = (FIELD_OFFSET(ITEM_OP, Data) + c->Bytes + 15) & ~15u;
+            size = max(size, (ULONG)((sizeof(OP) + 15) & ~15u));
+            if (left < size)
+                return STATUS_ILLEGAL_INSTRUCTION;
+            if (!*Items) {
+#pragma warning(suppress: 4996)
+                *Items = ExAllocatePoolWithTag(NonPagedPoolNx, T550_ITEMS_MAX * sizeof(DRAW_ITEM), R_TAG);
+                if (!*Items)
+                    return STATUS_NO_MEMORY;
+            }
+            RtlZeroMemory(o, FIELD_OFFSET(ITEM_OP, Data));
+            o->Kind = OP_ITEM;
+            o->Size = size;
+            o->IsCode = h->Kind == T550_CMD_CODE;
+            o->Code.Pixel = c->Pixel != 0;
+            if (!Take(o->Data, A, at + sizeof(*c), c->Bytes))
+                return STATUS_INVALID_USER_BUFFER;
+            if (!MakeItem(o, c->Bytes, &(*Items)[items++]))
+                return STATUS_ILLEGAL_INSTRUCTION;
+        } else if (h->Kind == T550_CMD_DRAW) {
+            DRAW_OP *o = (DRAW_OP *)Priv;
+            ULONG    i, bytes = h->Size;
+
+            size = (FIELD_OFFSET(DRAW_OP, D) + bytes + 15) & ~15u;
+            if (bytes < sizeof(o->D) || bytes > sizeof(o->D) + T550_TEXTURES * sizeof(T550_TEXTURE) || left < size)
+                return STATUS_ILLEGAL_INSTRUCTION;
+            RtlZeroMemory(o, FIELD_OFFSET(DRAW_OP, D));
+            o->Kind = OP_DRAW;
+            o->Size = size;
+            if (!Take(&o->D, A, at, bytes))
+                return STATUS_INVALID_USER_BUFFER;
+            if (!MakeDraw(A, o, bytes, *Items, items))
+                return STATUS_ILLEGAL_INSTRUCTION;
+            USE(o->D.Index);
+            for (i = 0; i < o->D.Textures; i++)
+                USE(((const T550_TEXTURE *)(&o->D + 1))[i].Index);
+        } else {
+            OP *o = (OP *)Priv;
+
+            size = (sizeof(OP) + 15) & ~15u;
+            if (left < size || !MakeOrder(A, cmd, min(h->Size, (ULONG)sizeof(cmd)), o))
+                return STATUS_ILLEGAL_INSTRUCTION;
+            o->Size = size;
+            USE(o->Rect.DstIndex);
+            USE(o->Rect.SrcIndex);
+        }
+        at += h->Size;
+        Priv += size;
+        left -= size;
+    }
+#undef USE
+    *End = Priv;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY RRender(const HANDLE Context, DXGKARG_RENDER *A)
+{
+    ULONG      used[LIST_MAX / 32] = {0}, i, patches = A->PatchLocationListOutSize;
+    UCHAR     *end = A->pDmaBufferPrivateData;
+    DRAW_ITEM *items = NULL;
+    NTSTATUS   st;
 
     UNREFERENCED_PARAMETER(Context);
-    C_ASSERT(sizeof(T550_CMD_COPY_DATA) >= sizeof(T550_CMD_FILL_DATA));
-    if (A->DmaSize < DMA_USED || (ULONGLONG)T550_CMDS_MAX * sizeof(OP) > PRIV_BYTES)
-        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-    while (at < A->CommandLength) {
-        T550_CMD *h = (T550_CMD *)cmd;
-        ULONG k;
-
-        if (A->CommandLength - at < sizeof(T550_CMD))
-            return STATUS_ILLEGAL_INSTRUCTION;
-        __try {                         /* the program's memory: once into our own, then only that counts */
-            n = min(A->CommandLength - at, (ULONG)sizeof(cmd));
-            RtlCopyMemory(cmd, (const UCHAR *)A->pCommand + at, n);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return STATUS_INVALID_USER_BUFFER;
-        }
-        if (h->Size < sizeof(T550_CMD) || h->Size > n || (h->Size & 7) != 0)
-            return STATUS_ILLEGAL_INSTRUCTION;
-        if (left < sizeof(OP) || patches < 2)
+    if (A->DmaSize < DMA_USED || A->DmaBufferPrivateDataSize < PRIV_BYTES)
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;         /* Windows comes again with an empty one */
+    if (A->AllocationListSize > LIST_MAX || A->CommandLength > DMA_BYTES)
+        return STATUS_ILLEGAL_INSTRUCTION;
+    st = RenderJobs(A, end, &end, &items, used);
+    if (items)
+        ExFreePoolWithTag(items, R_TAG);
+    if (!NT_SUCCESS(st))
+        return st;
+    /* one entry for every allocation that is used: RPatch finds the places in the orders themselves */
+    for (i = 0; i < A->AllocationListSize; i++) {
+        if (!(used[i / 32] >> (i % 32) & 1))
+            continue;
+        if (patches-- == 0)
             return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-        if (!MakeOrder(A, cmd, h->Size, (OP *)priv))
-            return STATUS_ILLEGAL_INSTRUCTION;
-        for (k = ((OP *)priv)->Kind == OP_COPY ? 0 : 1; k < 2; k++) {
-            RtlZeroMemory(A->pPatchLocationListOut, sizeof(*A->pPatchLocationListOut));
-            A->pPatchLocationListOut->AllocationIndex = k == 0 ? ((OP *)priv)->Rect.SrcIndex : ((OP *)priv)->Rect.DstIndex;
-            A->pPatchLocationListOut++;
-            patches--;
-        }
-        priv += sizeof(OP);
-        left -= sizeof(OP);
-        at += h->Size;
+        RtlZeroMemory(A->pPatchLocationListOut, sizeof(*A->pPatchLocationListOut));
+        A->pPatchLocationListOut->AllocationIndex = i;
+        A->pPatchLocationListOut++;
     }
-    A->pDmaBufferPrivateData = priv;
+    A->pDmaBufferPrivateData = end;
     A->pDmaBuffer = (UCHAR *)A->pDmaBuffer + DMA_USED;
     return STATUS_SUCCESS;
 }
@@ -1464,7 +1747,7 @@ static VOID RenderStop(SCREEN *s)
     if (R->Chip.LeftOn)
         return;                         /* the chip did not stop and may still write: nothing is given back */
     if (R->Mem && !R->Reserved)
-        MmFreeContiguousMemorySpecifyCache(R->Mem, R->Size, MmWriteCombined);
+        MmFreeContiguousMemorySpecifyCache(R->Mem, R->Size + (R->Upload ? UPLOAD_BYTES : 0), MmWriteCombined);
     ExFreePoolWithTag(R, R_TAG);
 }
 
@@ -1620,6 +1903,9 @@ static NTSTATUS RenderStart(SCREEN *s)
         if (!R->Reserved)
             R->Pa = MmGetPhysicalAddress(R->Mem);
         RtlZeroMemory(R->Mem, R->Size);                 /* nothing of other programs may show up in it */
+        R->Size -= UPLOAD_BYTES;
+        R->Upload = R->Mem + R->Size;
+        R->UploadPa = (ULONG)R->Pa.QuadPart + (ULONG)R->Size;
     }
     R->Mdl = IoAllocateMdl(NULL, CHUNK, FALSE, FALSE, NULL);
     R->MapVa = MmAllocateMappingAddress(CHUNK, R_TAG);

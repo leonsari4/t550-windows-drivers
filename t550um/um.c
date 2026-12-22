@@ -8,7 +8,7 @@
  * Textures and pictures live in graphics memory, one allocation each. Jobs are collected and sent together; whatever
  * the chip cannot do yet, the processor does in the same memory after the chip is done with it.
  *
- * So far: clearing, copying and showing pictures. No programs (shaders) yet, so draw calls do nothing.
+ * This file: resources, copies, clearing, showing. um3d.c: drawing. sm2.c: the translator.
  */
 #define D3D_UMD_INTERFACE_VERSION D3D_UMD_INTERFACE_VERSION_WIN8
 #include <windows.h>
@@ -23,7 +23,7 @@
 /* ---- trace: what Windows calls (test builds only) ---- */
 
 #ifdef UM_TRACE
-static VOID Trace(PCSTR Format, ...)
+VOID UmTrace(PCSTR Format, ...)
 {
     static HANDLE f;
     static LONG lines;
@@ -45,16 +45,14 @@ static const char *const g_Name[] = {
 #include "names.h"
 #undef X
 };
-#else
-#define Trace(...) ((void)0)
 #endif
 
-static PVOID Zero(SIZE_T Bytes)
+PVOID UmZero(SIZE_T Bytes)
 {
     return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, Bytes);
 }
 
-static VOID Drop(PVOID P)
+VOID UmDrop(PVOID P)
 {
     if (P)
         (VOID)HeapFree(GetProcessHeap(), 0, P);
@@ -229,7 +227,7 @@ static HRESULT APIENTRY GetCaps(HANDLE Adapter, CONST D3DDDIARG_GETCAPS *A)
 
 /* ---- sending jobs ---- */
 
-static HRESULT Send(UM_DEVICE *D)
+HRESULT UmSend(UM_DEVICE *D)
 {
     D3DDDICB_RENDER c;
     HRESULT hr;
@@ -242,7 +240,9 @@ static HRESULT Send(UM_DEVICE *D)
     c.hContext = D->Context;
     hr = D->Cb.pfnRenderCb(D->Runtime, &c);
     Trace("send: %u jobs, %u bytes, %u allocations -> %08lx\r\n", D->Cmds, D->CmdUsed, D->ListUsed, hr);
-    D->CmdUsed = D->Cmds = D->ListUsed = 0;
+    D->CmdUsed = D->Cmds = D->Items = D->ListUsed = 0;
+    if (++D->Buffer == 0)
+        D->Buffer = 1;
     if (SUCCEEDED(hr)) {                /* Windows gives new buffers for the next jobs */
         D->Cmd = c.pNewCommandBuffer;
         D->CmdSize = c.NewCommandBufferSize;
@@ -254,16 +254,20 @@ static HRESULT Send(UM_DEVICE *D)
     return hr;
 }
 
-/* room for one more job with up to two allocations */
-static PVOID Job(UM_DEVICE *D, UINT Kind, UINT Bytes)
+BOOL UmRoom(UM_DEVICE *D, UINT Bytes, UINT Jobs, UINT Items, UINT Allocations)
 {
-    T550_CMD *c;
+#define FITS (D->Cmds + Jobs <= T550_CMDS_MAX && D->Items + Items <= T550_ITEMS_MAX && D->CmdUsed + Bytes <= D->CmdSize && D->ListUsed + Allocations <= D->ListSize)
+    if (!FITS)
+        (VOID)UmSend(D);
+    return FITS;
+#undef FITS
+}
 
-    if (D->Cmds >= T550_CMDS_MAX || D->CmdUsed + Bytes > D->CmdSize || D->ListUsed + 2 > D->ListSize)
-        (VOID)Send(D);
-    if (D->CmdUsed + Bytes > D->CmdSize)
-        return NULL;
-    c = (T550_CMD *)(D->Cmd + D->CmdUsed);
+/* the next job; there has to be room for it */
+PVOID UmJob(UM_DEVICE *D, UINT Kind, UINT Bytes)
+{
+    T550_CMD *c = (T550_CMD *)(D->Cmd + D->CmdUsed);
+
     ZeroMemory(c, Bytes);
     c->Kind = Kind;
     c->Size = Bytes;
@@ -272,8 +276,13 @@ static PVOID Job(UM_DEVICE *D, UINT Kind, UINT Bytes)
     return c;
 }
 
+static PVOID Job(UM_DEVICE *D, UINT Kind, UINT Bytes)
+{
+    return UmRoom(D, Bytes, 1, 0, 2) ? UmJob(D, Kind, Bytes) : NULL;
+}
+
 /* the place of an allocation in the list of the current buffer */
-static UINT Listed(UM_DEVICE *D, const UM_RESOURCE *R, BOOL Write)
+UINT UmListed(UM_DEVICE *D, const UM_RESOURCE *R, BOOL Write)
 {
     UINT i;
 
@@ -319,7 +328,7 @@ static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *
           A->pSurfList[0].Width, A->pSurfList[0].Height, A->pSurfList[0].Depth, A->pSurfList[0].pSysMem, A->pSurfList[0].SysMemPitch, A->VidPnSourceId);
     if (!FormatSize(A->Format, &bits, &block) || A->SurfCount == 0 || A->SurfCount > 4096)
         return E_INVALIDARG;
-    r = Zero(FIELD_OFFSET(UM_RESOURCE, Surf) + (SIZE_T)A->SurfCount * sizeof(UM_SURFACE));
+    r = UmZero(FIELD_OFFSET(UM_RESOURCE, Surf) + (SIZE_T)A->SurfCount * sizeof(UM_SURFACE));
     if (!r)
         return E_OUTOFMEMORY;
     r->Runtime = A->hResource;
@@ -328,6 +337,7 @@ static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *
     r->Count = A->SurfCount;
     r->Block = block;
     r->Bits = bits;
+    r->Levels = A->Flags.CubeMap ? max(A->SurfCount / 6, 1) : A->SurfCount;
     for (i = 0; i < A->SurfCount; i++) {
         const D3DDDI_SURFACEINFO *in = &A->pSurfList[i];
         UM_SURFACE *s = &r->Surf[i];
@@ -340,21 +350,31 @@ static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *
             s->Mem = (UCHAR *)in->pSysMem;
             s->Pitch = in->SysMemPitch;
             s->Slice = in->SysMemSlicePitch;
-            continue;
         }
-        s->Pitch = T550_PITCH(LineBytes(r, s->Width));
+    }
+    /* the order in memory: level by level, because the chip finds the sides of a cube by itself inside each one */
+    for (i = 0; i < A->SurfCount; i++) {
+        const UINT sides = A->SurfCount / r->Levels, level = i / sides, side = i % sides, unit = block * block * bits / 8;
+        UM_SURFACE *s = &r->Surf[side * r->Levels + level];
+
+        if (s->Mem)
+            continue;
+        s->Pitch = level == 0 ? T550_PITCH(LineBytes(r, s->Width), unit) : T550_LEVEL_PITCH(r->Surf[0].Mem ? LineBytes(r, r->Surf[0].Width) : r->Surf[0].Pitch, level, unit);
         s->Offset = (UINT)total;
-        total = T550_SURF(total + (UINT64)s->Pitch * s->Rows * s->Depth);
+        total += (UINT64)s->Pitch * s->Rows * s->Depth;
+        if (side + 1 == sides)
+            total = T550_SURF(total);
         if (total > 0x7FFFFFFF) {
-            Drop(r);
+            UmDrop(r);
             return E_OUTOFMEMORY;
         }
     }
     r->Bytes = (UINT)total;
-    if (total != 0 && A->Pool == D3DDDIPOOL_SYSTEMMEM) {
-        r->Own = Zero((SIZE_T)total);
+    /* corners and indices stay in ordinary memory: every drawing job brings along what it needs (um3d.c) */
+    if (total != 0 && (A->Pool == D3DDDIPOOL_SYSTEMMEM || A->Flags.VertexBuffer || A->Flags.IndexBuffer)) {
+        r->Own = UmZero((SIZE_T)total);
         if (!r->Own) {
-            Drop(r);
+            UmDrop(r);
             return E_OUTOFMEMORY;
         }
         for (i = 0; i < r->Count; i++) {
@@ -387,7 +407,7 @@ static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *
         hr = d->Cb.pfnAllocateCb(d->Runtime, &c);
         Trace("  allocate %u bytes -> %08lx, handle %x\r\n", (UINT)info.Bytes, hr, a.hAllocation);
         if (FAILED(hr)) {
-            Drop(r);
+            UmDrop(r);
             return hr;
         }
         r->Alloc = a.hAllocation;
@@ -410,14 +430,14 @@ static HRESULT APIENTRY OpenResource(HANDLE Device, D3DDDIARG_OPENRESOURCE *A)
     CopyMemory(&info, A->pOpenAllocationInfo[0].pPrivateDriverData, sizeof(info));
     if (info.Magic != T550_ALLOC_MAGIC || !FormatSize(info.Format, &bits, &block))
         return E_INVALIDARG;
-    r = Zero(sizeof(*r));
+    r = UmZero(sizeof(*r));
     if (!r)
         return E_OUTOFMEMORY;
     r->Runtime = A->hResource;
     r->Format = info.Format;
     r->Bits = bits;
     r->Block = block;
-    r->Count = 1;
+    r->Count = r->Levels = 1;
     r->Bytes = (UINT)info.Bytes;
     r->Alloc = A->pOpenAllocationInfo[0].hAllocation;
     r->Opened = TRUE;
@@ -435,10 +455,9 @@ static HRESULT APIENTRY DestroyResource(HANDLE Device, HANDLE Resource)
     UM_DEVICE *d = Device;
     UM_RESOURCE *r = Resource;
 
-    if (d->Target == r)
-        d->Target = NULL;
+    UmForget(d, r);
     if (r->Alloc && Waiting(d, r))
-        (VOID)Send(d);
+        (VOID)UmSend(d);
     if (r->Alloc && !r->Opened) {
         D3DDDICB_DEALLOCATE c;
 
@@ -446,8 +465,8 @@ static HRESULT APIENTRY DestroyResource(HANDLE Device, HANDLE Resource)
         c.hResource = r->Runtime;
         (VOID)d->Cb.pfnDeallocateCb(d->Runtime, &c);
     }
-    Drop(r->Own);
-    Drop(r);
+    UmDrop(r->Own);
+    UmDrop(r);
     return S_OK;
 }
 
@@ -462,7 +481,7 @@ static HRESULT Map(UM_DEVICE *D, UM_RESOURCE *R, D3DDDI_LOCKFLAGS F)
         return S_OK;
     }
     if (!F.NoOverwrite && Waiting(D, R)) {
-        hr = Send(D);
+        hr = UmSend(D);
         if (FAILED(hr))
             return hr;
     }
@@ -538,10 +557,10 @@ static VOID Pic(UM_DEVICE *D, const UM_RESOURCE *R, UINT Sub, BOOL Write, T550_P
 {
     const UM_SURFACE *s = &R->Surf[Sub];
 
-    P->Index = Listed(D, R, Write);
+    P->Index = UmListed(D, R, Write);
     P->Offset = s->Offset;
     P->Pitch = s->Pitch;
-    P->Width = s->Pitch / 4;
+    P->Width = s->Pitch / 4;        /* the kernel part wants a multiple of 128 bytes; every unit gives one */
     P->Height = s->Rows;
 }
 
@@ -619,8 +638,11 @@ static HRESULT APIENTRY Blt(HANDLE Device, CONST D3DDDIARG_BLT *A)
     if (A->SrcSubResourceIndex >= s->Count || A->DstSubResourceIndex >= t->Count)
         return E_INVALIDARG;
     if (a->right - a->left == b->right - b->left && a->bottom - a->top == b->bottom - b->top) {
-        hr = CopyArea(d, t, A->DstSubResourceIndex, b->left, b->top, s, A->SrcSubResourceIndex, a);
-    } else if (s->Alloc && t->Alloc && s->Bits == 32 && t->Bits == 32 && !Turned(s->Format, t->Format)) {
+        if (s->Format == t->Format || (s->Bits == 32 && t->Bits == 32 && s->Block == 1 && t->Block == 1 && !Turned(s->Format, t->Format)))
+            hr = CopyArea(d, t, A->DstSubResourceIndex, b->left, b->top, s, A->SrcSubResourceIndex, a);
+        else
+            hr = UmQuad(d, t, A->DstSubResourceIndex, b, s, A->SrcSubResourceIndex, a, FALSE, NULL);
+    } else if (s->Alloc && t->Alloc && s->Bits == 32 && t->Bits == 32 && !Turned(s->Format, t->Format) && !A->Flags.Linear) {
         T550_CMD_COPY_DATA *c = Job(d, T550_CMD_COPY, sizeof(*c));
 
         if (!c)
@@ -631,7 +653,7 @@ static HRESULT APIENTRY Blt(HANDLE Device, CONST D3DDDIARG_BLT *A)
         CopyMemory(&c->DstRect, b, sizeof(*b));
         hr = S_OK;
     } else {
-        hr = E_NOTIMPL;                 /* comes with the shaders */
+        hr = UmQuad(d, t, A->DstSubResourceIndex, b, s, A->SrcSubResourceIndex, a, A->Flags.Linear, NULL);
     }
     Trace("Blt sub %u (%ld,%ld,%ld,%ld) -> sub %u (%ld,%ld,%ld,%ld) flags %08x -> %08lx\r\n", A->SrcSubResourceIndex, a->left, a->top, a->right, a->bottom,
           A->DstSubResourceIndex, b->left, b->top, b->right, b->bottom, A->Flags.Value, hr);
@@ -645,14 +667,15 @@ static HRESULT APIENTRY TexBlt(HANDLE Device, CONST D3DDDIARG_TEXBLT *A)
     UINT i;
 
     Trace("TexBlt %u -> %u levels, (%ld,%ld,%ld,%ld) to %ld,%ld\r\n", s->Count, d->Count, A->SrcRect.left, A->SrcRect.top, A->SrcRect.right, A->SrcRect.bottom, A->DstPoint.x, A->DstPoint.y);
-    for (i = 0; i < min(d->Count, s->Count) && SUCCEEDED(hr); i++) {
+    for (i = 0; i < min(d->Levels, s->Levels) && SUCCEEDED(hr); i++) {
+        const UINT face = A->CubeMapFace < 6 && d->Count == 6 * d->Levels && s->Count == 6 * s->Levels ? A->CubeMapFace : 0;
         RECT r;
 
         r.left = A->SrcRect.left >> i;
         r.top = A->SrcRect.top >> i;
         r.right = max(A->SrcRect.right >> i, r.left + 1);
         r.bottom = max(A->SrcRect.bottom >> i, r.top + 1);
-        hr = CopyArea(Device, d, i, A->DstPoint.x >> i, A->DstPoint.y >> i, s, i, &r);
+        hr = CopyArea(Device, d, face * d->Levels + i, A->DstPoint.x >> i, A->DstPoint.y >> i, s, face * s->Levels + i, &r);
     }
     return hr;
 }
@@ -700,8 +723,10 @@ static HRESULT Fill(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, const RECT *Rect, UI
     r.bottom = min(Rect->bottom, (LONG)s->Height);
     if (r.left >= r.right || r.top >= r.bottom)
         return S_OK;
-    if (!R->Alloc || R->Bits != 32)
-        return E_NOTIMPL;               /* comes with the shaders */
+    if (R->Bits != 32 || (R->Format != D3DDDIFMT_A8R8G8B8 && R->Format != D3DDDIFMT_X8R8G8B8 && R->Format != D3DDDIFMT_A8B8G8R8 && R->Format != D3DDDIFMT_X8B8G8R8))
+        return UmQuad(D, R, Sub, &r, NULL, 0, NULL, FALSE, &Color);
+    if (!R->Alloc)
+        return E_NOTIMPL;
     if (R->Format == D3DDDIFMT_A8B8G8R8 || R->Format == D3DDDIFMT_X8B8G8R8)
         Color = (Color & 0xFF00FF00) | (Color >> 16 & 0xFF) | (Color & 0xFF) << 16;
     c = Job(D, T550_CMD_FILL, sizeof(*c));
@@ -760,7 +785,7 @@ static HRESULT APIENTRY ColorFill(HANDLE Device, CONST D3DDDIARG_COLORFILL *A)
 
 static HRESULT APIENTRY Flush(HANDLE Device)
 {
-    return Send(Device);
+    return UmSend(Device);
 }
 
 static HRESULT APIENTRY Present(HANDLE Device, CONST D3DDDIARG_PRESENT *A)
@@ -768,7 +793,7 @@ static HRESULT APIENTRY Present(HANDLE Device, CONST D3DDDIARG_PRESENT *A)
     UM_DEVICE *d = Device;
     const UM_RESOURCE *s = A->hSrcResource, *t = A->hDstResource;
     D3DDDICB_PRESENT c;
-    HRESULT hr = Send(d);
+    HRESULT hr = UmSend(d);
 
     if (FAILED(hr))
         return hr;
@@ -800,64 +825,63 @@ static HRESULT APIENTRY QueryResidency(HANDLE Device, CONST D3DDDIARG_QUERYRESOU
     return S_OK;                        /* Windows brings everything back by itself */
 }
 
-/* ---- programs ---- */
-
-static HRESULT Keep(CONST UINT *Code, UINT Bytes, HANDLE *Out)
+/* a black texture of one pixel, for programs that read where nothing is set */
+UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube)
 {
-    UM_SHADER *s = Zero(FIELD_OFFSET(UM_SHADER, Code) + (SIZE_T)Bytes);
-
-    if (!s)
-        return E_OUTOFMEMORY;
-    s->Bytes = Bytes;
-    CopyMemory(s->Code, Code, Bytes);
-    *Out = s;
-#ifdef UM_TRACE
-    {
-        UINT i;
-
-        Trace("  shader %u bytes:", Bytes);
-        for (i = 0; i < Bytes / 4 && i < 220; i++)
-            Trace(" %08x", Code[i]);
-        Trace("\r\n");
-    }
-#endif
-    return S_OK;
-}
-
-static HRESULT APIENTRY CreateVertexShaderFunc(HANDLE Device, D3DDDIARG_CREATEVERTEXSHADERFUNC *A, CONST UINT *Code)
-{
-    (VOID)Device;
-    return Keep(Code, A->Size, &A->ShaderHandle);
-}
-
-static HRESULT APIENTRY CreatePixelShader(HANDLE Device, D3DDDIARG_CREATEPIXELSHADER *A, CONST UINT *Code)
-{
-    (VOID)Device;
-    return Keep(Code, A->CodeSize, &A->ShaderHandle);
-}
-
-static HRESULT APIENTRY CreateVertexShaderDecl(HANDLE Device, D3DDDIARG_CREATEVERTEXSHADERDECL *A, CONST D3DDDIVERTEXELEMENT *E)
-{
+    T550_ALLOC_INFO info;
+    D3DDDI_ALLOCATIONINFO a;
+    D3DDDICB_ALLOCATE c;
+    D3DDDI_LOCKFLAGS f;
+    UM_RESOURCE *r;
     UINT i;
 
-    (VOID)Device;
-    for (i = 0; i < A->NumVertexElements; i++)
-        Trace("  element stream %u offset %u type %u usage %u.%u\r\n", E[i].Stream, E[i].Offset, E[i].Type, E[i].Usage, E[i].UsageIndex);
-    return Keep((CONST UINT *)E, A->NumVertexElements * sizeof(*E), &A->ShaderHandle);
-}
-
-static HRESULT APIENTRY DropShader(HANDLE Device, HANDLE Shader)
-{
-    (VOID)Device;
-    Drop(Shader);
-    return S_OK;
+    if (D->Empty[Cube])
+        return D->Empty[Cube];
+    r = UmZero(FIELD_OFFSET(UM_RESOURCE, Surf) + 6 * sizeof(UM_SURFACE));
+    if (!r)
+        return NULL;
+    r->Format = D3DDDIFMT_X8R8G8B8;
+    r->Bits = 32;
+    r->Block = r->Levels = 1;
+    r->Count = Cube ? 6 : 1;
+    r->Bytes = 4096;
+    for (i = 0; i < r->Count; i++) {
+        r->Surf[i].Width = r->Surf[i].Height = r->Surf[i].Depth = r->Surf[i].Rows = 1;
+        r->Surf[i].Pitch = 128;
+        r->Surf[i].Offset = i * 128;
+    }
+    ZeroMemory(&info, sizeof(info));
+    info.Magic = T550_ALLOC_MAGIC;
+    info.Kind = T550_ALLOC_OWN;
+    info.Width = info.Height = 1;
+    info.Pitch = 128;
+    info.Format = r->Format;
+    info.Bytes = r->Bytes;
+    ZeroMemory(&a, sizeof(a));
+    a.pPrivateDriverData = &info;
+    a.PrivateDriverDataSize = sizeof(info);
+    ZeroMemory(&c, sizeof(c));
+    c.NumAllocations = 1;
+    c.pAllocationInfo = &a;
+    if (FAILED(D->Cb.pfnAllocateCb(D->Runtime, &c))) {
+        UmDrop(r);
+        return NULL;
+    }
+    r->Alloc = a.hAllocation;
+    D->Empty[Cube] = r;
+    f.Value = 0;
+    if (SUCCEEDED(Map(D, r, f))) {
+        ZeroMemory(r->Map, r->Bytes);
+        Unmap(D, r);
+    }
+    return r;
 }
 
 /* ---- questions about the progress ---- */
 
 static HRESULT APIENTRY CreateQuery(HANDLE Device, D3DDDIARG_CREATEQUERY *A)
 {
-    UINT *q = Zero(sizeof(UINT));
+    UINT *q = UmZero(sizeof(UINT));
 
     (VOID)Device;
     if (!q)
@@ -871,7 +895,7 @@ static HRESULT APIENTRY CreateQuery(HANDLE Device, D3DDDIARG_CREATEQUERY *A)
 static HRESULT APIENTRY DestroyQuery(HANDLE Device, HANDLE Query)
 {
     (VOID)Device;
-    Drop(Query);
+    UmDrop(Query);
     return S_OK;
 }
 
@@ -883,7 +907,7 @@ static HRESULT APIENTRY GetQueryData(HANDLE Device, CONST D3DDDIARG_GETQUERYDATA
         return S_OK;
     switch (*(UINT *)A->hQuery) {
     case D3DDDIQUERYTYPE_EVENT:         /* a lock waits for the chip by itself, so "all sent" is enough here */
-        (VOID)Send(Device);
+        (VOID)UmSend(Device);
         *(BOOL *)A->pData = TRUE;
         break;
     case D3DDDIQUERYTYPE_TIMESTAMP:
@@ -929,14 +953,28 @@ static HRESULT APIENTRY DestroyDevice(HANDLE Device)
 {
     UM_DEVICE *d = Device;
 
+    UINT i;
+
     Trace("DestroyDevice\r\n");
+    UmDrawEnd(d);
+    for (i = 0; i < 2; i++) {
+        if (d->Empty[i]) {
+            D3DDDICB_DEALLOCATE f;
+
+            ZeroMemory(&f, sizeof(f));
+            f.NumAllocations = 1;
+            f.HandleList = &d->Empty[i]->Alloc;
+            (VOID)d->Cb.pfnDeallocateCb(d->Runtime, &f);
+            UmDrop(d->Empty[i]);
+        }
+    }
     if (d->Context) {
         D3DDDICB_DESTROYCONTEXT c;
 
         c.hContext = d->Context;
         (VOID)d->Cb.pfnDestroyContextCb(d->Runtime, &c);
     }
-    Drop(d);
+    UmDrop(d);
     return S_OK;
 }
 
@@ -944,7 +982,7 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
 {
     D3DDDICB_CREATECONTEXT c;
     D3DDDI_DEVICEFUNCS *f = A->pDeviceFuncs;
-    UM_DEVICE *d = Zero(sizeof(*d));
+    UM_DEVICE *d = UmZero(sizeof(*d));
     HRESULT hr;
     UINT i;
 
@@ -953,12 +991,14 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
         return E_OUTOFMEMORY;
     d->Runtime = A->hDevice;
     d->Cb = *A->pCallbacks;
+    d->Buffer = 1;
+    UmDrawInit(d);
     ZeroMemory(&c, sizeof(c));
     hr = d->Cb.pfnCreateContextCb(d->Runtime, &c);
     Trace("CreateDevice interface %x version %x flags %x -> context %08lx, command buffer %p %u, lists %u %u\r\n", A->Interface, A->Version, A->Flags.Value, hr,
           c.pCommandBuffer, c.CommandBufferSize, c.AllocationListSize, c.PatchLocationListSize);
     if (FAILED(hr)) {
-        Drop(d);
+        UmDrop(d);
         return hr;
     }
     d->Context = c.hContext;
@@ -998,12 +1038,7 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
     f->pfnTexBlt = TexBlt;
     f->pfnBufBlt = BufBlt;
     f->pfnVolBlt = VolBlt;
-    f->pfnCreateVertexShaderFunc = CreateVertexShaderFunc;
-    f->pfnDeleteVertexShaderFunc = DropShader;
-    f->pfnCreateVertexShaderDecl = CreateVertexShaderDecl;
-    f->pfnDeleteVertexShaderDecl = DropShader;
-    f->pfnCreatePixelShader = CreatePixelShader;
-    f->pfnDeletePixelShader = DropShader;
+    UmDrawFuncs(f);
     f->pfnCreateQuery = CreateQuery;
     f->pfnDestroyQuery = DestroyQuery;
     f->pfnGetQueryData = GetQueryData;
@@ -1015,13 +1050,13 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
 static HRESULT APIENTRY CloseAdapter(HANDLE Adapter)
 {
     Trace("CloseAdapter\r\n");
-    Drop(Adapter);
+    UmDrop(Adapter);
     return S_OK;
 }
 
 HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *A)
 {
-    UM_ADAPTER *a = Zero(sizeof(*a));
+    UM_ADAPTER *a = UmZero(sizeof(*a));
 
     Trace("OpenAdapter interface %x version %x\r\n", A->Interface, A->Version);
     if (!a)

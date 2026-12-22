@@ -19,8 +19,13 @@ typedef struct _T550_ALLOC_INFO {
     unsigned long long Bytes;
 } T550_ALLOC_INFO;
 
-/* pictures always start at a multiple of 256 bytes, their lines are a multiple of 128 bytes long */
-#define T550_PITCH(Bytes)   (((Bytes) + 127) & ~127u)
+/*
+ * Pictures start at a multiple of 256 bytes (the sides of a cube after the first one: 128). Lines: a multiple of 32 pixels (blocks), as the chip wants it, and
+ * of 128 bytes. Unit = bytes per pixel or block. Of smaller levels the chip works the length out itself:
+ */
+#define T550_PITCH_UNIT(Unit)       ((Unit) * 32 < 128 ? 128u : (Unit) * 32u)
+#define T550_PITCH(Bytes, Unit)     (((Bytes) + T550_PITCH_UNIT(Unit) - 1) & ~(T550_PITCH_UNIT(Unit) - 1))
+#define T550_LEVEL_PITCH(P, L, U)   T550_PITCH((P) >> (L) ? (P) >> (L) : 1u, U)
 #define T550_SURF(Offset)   (((Offset) + 255) & ~255u)
 
 typedef struct _T550_BOX { int Left, Top, Right, Bottom; } T550_BOX;
@@ -34,6 +39,9 @@ typedef struct _T550_PIC {
 /* jobs, one after the other; Size = to the next one, a multiple of 8 */
 #define T550_CMD_COPY       1
 #define T550_CMD_FILL       2
+#define T550_CMD_DATA       3           /* numbers for the drawing jobs after it: corners, indices, constants */
+#define T550_CMD_CODE       4           /* a program of the chip (from sm2.c) for the drawing jobs after it */
+#define T550_CMD_DRAW       5
 
 typedef struct _T550_CMD {
     unsigned int Kind, Size;
@@ -52,8 +60,74 @@ typedef struct _T550_CMD_FILL_DATA {
     unsigned int Color, Reserved[2];
 } T550_CMD_FILL_DATA;
 
-typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T550_CMD_FILL_DATA) & 7) == 0 ? 1 : -1];
+/*
+ * Drawing. Everything that belongs to a drawing job comes with the buffer itself: the kernel part copies it before it
+ * looks at it, so no program can change it afterwards. DATA and CODE jobs are numbered together, from 0, in every
+ * buffer; a DRAW job names them by that number.
+ */
+#define T550_NO_ITEM        0xFFFFu
 
-#define T550_CMDS_MAX       100         /* most jobs in one buffer */
+typedef struct _T550_CMD_ITEM_DATA {    /* DATA and CODE; followed by Bytes bytes, filled up to a multiple of 8 */
+    T550_CMD Head;
+    unsigned int Bytes;
+    unsigned int Pixel;                 /* CODE: a pixel program */
+} T550_CMD_ITEM_DATA;
+
+#define T550_STREAMS        16
+#define T550_LINKS          10
+#define T550_TEXTURES       16
+#define T550_LEVELS         13
+#define T550_CONSTS         512         /* groups of 4 numbers, both programs together */
+#define T550_NO_REG         0xFFu       /* registers: 4 * number + component */
+
+typedef struct _T550_STREAM {           /* one input of the vertex program */
+    unsigned short Item, Stride;
+    unsigned int   Offset;              /* of the first corner's value */
+    unsigned char  Type;                /* D3DDECLTYPE */
+    unsigned char  Reg;
+    unsigned short Pad;
+} T550_STREAM;
+
+typedef struct _T550_LINK {             /* values that go from the corners to the pixels, in the pixel program's order */
+    unsigned char Reg, Mask, Flat, Pad;
+} T550_LINK;
+
+typedef struct _T550_TEXTURE {
+    unsigned int Unit, Index;           /* Index: in the allocation list */
+    unsigned int Format, Width, Height, Pitch, Levels;
+    unsigned int Cube;                  /* six sides, one after the other in every level */
+    unsigned int Srgb;
+    unsigned int Samp0, Samp1;          /* the chip's two sampler words */
+    unsigned int Offset[T550_LEVELS];
+} T550_TEXTURE;
+
+typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTURE */
+    T550_CMD Head;
+    unsigned int   Prim;                /* D3DPRIMITIVETYPE */
+    unsigned int   Count;               /* corners or indices */
+    unsigned int   Vertices;            /* how many corners the streams hold: every index is below it */
+    unsigned int   IndexOffset;
+    unsigned short IndexItem, IndexBytes;       /* 2 or 4 */
+    unsigned short VsCode, PsCode, VsConst, PsConst;
+    unsigned int   VsConsts, PsConsts;  /* groups of 4 numbers */
+    /* the target */
+    unsigned int   Index, Format, Offset, Pitch, Width, Height, Srgb;
+    T550_BOX       Clip;
+    /* words of the chip without any address; the kernel part lets only harmless bits through */
+    unsigned int   RenderControl, AlphaRef, SuMode, Blend, BlendControl, BlendColor[4], PolyOffset[2], PointSize;
+    unsigned int   View[6];             /* x, y, z: offset and factor (floating point) */
+    /* the programs */
+    unsigned char  Position, PointReg, Color, Pad1;
+    unsigned char  Streams, Links, Textures, Pad;
+    T550_STREAM    Stream[T550_STREAMS];
+    T550_LINK      Link[T550_LINKS];
+} T550_CMD_DRAW_DATA;
+
+typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T550_CMD_FILL_DATA) & 7) == 0 &&
+                            (sizeof(T550_CMD_ITEM_DATA) & 7) == 0 && (sizeof(T550_CMD_DRAW_DATA) & 7) == 0 &&
+                            (sizeof(T550_TEXTURE) & 7) == 0 ? 1 : -1];
+
+#define T550_CMDS_MAX       200         /* most jobs in one buffer */
+#define T550_ITEMS_MAX      200
 
 #endif

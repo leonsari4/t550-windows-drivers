@@ -16,8 +16,14 @@ jobs:
       - name: Build
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+          # first with a simulated chip, for the emulator; never released
+          $env:_CL_ = '/DT550_SIM'
+          & "$vs\MSBuild\Current\Bin\amd64\MSBuild.exe" "t550disp\t550disp.vcxproj" /nologo /v:minimal /p:Configuration=Release /p:Platform=ARM64 /t:Rebuild
+          if ($LASTEXITCODE -ne 0) { throw 'build failed: simulated chip' }
+          Copy-Item -Recurse out\t550disp out\t550sim
+          $env:_CL_ = ''
           foreach ($d in 't550disp', 't550pep') {
-            & "$vs\MSBuild\Current\Bin\amd64\MSBuild.exe" "$d\$d.vcxproj" /nologo /v:minimal /p:Configuration=Release /p:Platform=ARM64
+            & "$vs\MSBuild\Current\Bin\amd64\MSBuild.exe" "$d\$d.vcxproj" /nologo /v:minimal /p:Configuration=Release /p:Platform=ARM64 /t:Rebuild
             if ($LASTEXITCODE -ne 0) { throw "build failed: $d" }
           }
       - uses: actions/upload-artifact@v4
@@ -28,3 +34,7 @@ jobs:
         with:
           name: t550pep
           path: out/t550pep/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: t550sim
+          path: out/t550sim/
