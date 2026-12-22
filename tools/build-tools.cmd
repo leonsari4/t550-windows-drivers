@@ -24,6 +24,12 @@ if /i "%1"=="info" (
   cl %CF% tools\t550info.c out\t550info.res /Fo:out\ /Fe:out\t550info.exe /link /SUBSYSTEM:WINDOWS %ADMIN% %CC6% || exit /b 1
   exit /b 0
 )
+rem the Direct3D part of the GPU driver; needs the WDK headers (KITINC, KITVER from drivers.yml)
+if /i "%1"=="um" (
+  if not exist out\t550um mkdir out\t550um
+  cl /nologo /O2 /W3 /MT /GS /guard:cf /LD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 t550um\um.c t550um\um3d.c t550um\sm2.c /Fo:out\t550um\ /Fe:out\t550um\t550um.dll /link /DEF:t550um\um.def /SUBSYSTEM:WINDOWS,10.0 /DYNAMICBASE /NXCOMPAT /guard:cf || exit /b 1
+  exit /b 0
+)
 if /i "%1"=="setup" (
   pushd tools
   rc /nologo /fo ..\out\setup.res setup.rc

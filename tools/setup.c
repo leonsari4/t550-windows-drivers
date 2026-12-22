@@ -87,7 +87,7 @@ static const COMP g_Comp[] = {
     {L"t550accel", L"Rotation and light sensor", L"Turns the screen with the tablet; measures the light around it",
      L"ACPI\\T5500005", L"v0.57", L"t550plat"},
     {L"t550disp", L"GPU driver (work in progress)",
-     L"Replaces Microsoft's screen driver, not faster yet. Asks at the next start if you see the picture",
+     L"Replaces Microsoft's screen driver; GPU mode with Direct3D 9 to try. Asks if you see the picture",
      L"ACPI\\T5500006", L"v0.58", NULL},
     {L"t550pep", L"CPU speed in Task Manager", L"Tells Windows the real CPU speed",
      L"ACPI\\T5500011", L"v0.59", NULL},
@@ -1233,6 +1233,26 @@ typedef struct {
     DWORD Code;
 } REMOVAL;
 
+/* the driver's files outside of its package: pnputil leaves them behind */
+static void RemoveDispFiles(void)
+{
+    static const wchar_t *name[] = {L"t550um.dll", L"drivers\\t550pm4.bin", L"drivers\\t550pfp.bin"};
+    wchar_t dir[MAX_PATH], path[MAX_PATH + 32];
+    size_t  i;
+
+    if (GetSystemDirectoryW(dir, MAX_PATH) == 0) {
+        return;
+    }
+    for (i = 0; i < ARRAYSIZE(name); i++) {
+        swprintf(path, ARRAYSIZE(path), L"%s\\%s", dir, name[i]);
+        if (!DeleteFileW(path) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+            MoveFileExW(path, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);       /* Windows' desktop may have it open */
+            Log(L"%s: in use, removed at the next restart", path);
+            g_NeedRestart = TRUE;
+        }
+    }
+}
+
 static void RemovePackage(int C, const wchar_t *Oem, const wchar_t *Path, void *Ctx)
 {
     REMOVAL *r = (REMOVAL *)Ctx;
@@ -1297,6 +1317,7 @@ static DWORD WINAPI UninstallWorker(LPVOID Param)
                 (void)RegDeleteTreeW(HKEY_LOCAL_MACHINE,
                                      L"SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps\\dwm.exe");
                 RemoveDumps();
+                RemoveDispFiles();
             }
         }
     }

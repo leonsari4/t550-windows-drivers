@@ -67,6 +67,7 @@ typedef struct _UM_DEVICE {
     UINT                      PatchSize;
     /* state */
     UM_RESOURCE              *Target;
+    HANDLE                    Depth;            /* only for the numbers: no depth test yet */
     UINT                      TargetSub;
     D3DDDIARG_VIEWPORTINFO    View;
     FLOAT                     MinZ, MaxZ;
@@ -85,6 +86,8 @@ typedef struct _UM_DEVICE {
     UINT                      Order[2048];      /* room for Draw */
     /* of our own: for copies with another size or format, filling, texture levels; made when first needed */
     UM_SHADER                *QuadVs, *QuadCopy, *QuadFill;
+    T550_STAT                 Stat;
+    HANDLE                    Adapter;
     UM_RESOURCE              *Empty[2];         /* flat and cube: where a program reads and no texture is set */
 } UM_DEVICE;
 
@@ -95,6 +98,7 @@ HRESULT UmSend(UM_DEVICE *D);
 BOOL    UmRoom(UM_DEVICE *D, UINT Bytes, UINT Jobs, UINT Items, UINT Allocations);     /* sends if there is no room for all of it */
 PVOID   UmJob(UM_DEVICE *D, UINT Kind, UINT Bytes);
 UINT    UmListed(UM_DEVICE *D, const UM_RESOURCE *R, BOOL Write);
+VOID    UmTell(UM_DEVICE *D);           /* numbers for the report */
 UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube);
 #ifdef UM_TRACE
 VOID    UmTrace(PCSTR Format, ...);

@@ -17,6 +17,7 @@
 #define AD_FILES     11     /* the microcode files are missing or wrong */
 #define AD_TRIAL     12     /* the first copy was wrong */
 #define AD_HANG      13     /* a later job did not end */
+#define AD_DRAW      14     /* the first drawings were wrong (trial.c) */
 
 #define AD_BATCH     16     /* most copies per call of AdrenoCopy */
 

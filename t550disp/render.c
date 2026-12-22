@@ -19,6 +19,7 @@
 #include "disp.h"
 #include "adreno.h"
 #include "draw.h"
+#include "trial.h"
 #ifdef T550_SIM
 #include "sim.h"
 #endif
@@ -133,6 +134,7 @@ typedef struct _DRAW_OP {
     T550_CMD_DRAW_DATA D;               /* and its textures */
 } DRAW_OP;
 
+C_ASSERT(TRIAL_BYTES <= UPLOAD_BYTES && DRAW_BEGIN_MAX + DRAW_WORDS_MAX <= AD_WORDS);
 C_ASSERT(FIELD_OFFSET(ITEM_OP, Dst) == FIELD_OFFSET(OP, Dst) && FIELD_OFFSET(DRAW_OP, Dst) == FIELD_OFFSET(OP, Dst) && sizeof(DRAW_OP) >= sizeof(OP));
 C_ASSERT(FIELD_OFFSET(ITEM_OP, Data) - sizeof(T550_CMD_ITEM_DATA) + 16 <= 160 && FIELD_OFFSET(DRAW_OP, D) <= 160 && sizeof(OP) <= 160);
 
@@ -175,6 +177,8 @@ typedef struct _RENDER {
     OP               FirstBad;          /* the first order that could not be done */
     /* drawing; only for the worker thread */
     ULONG            Draws, NoDraws, Restarts, HangValue;
+    TRIAL_RESULT     Trial;
+    T550_STAT        Stat[T550_STATS];  /* Spin protects it */
     ULONG            Items, Uploaded, WordCount, LastTarget;
     DRAW_ITEM        Item[T550_ITEMS_MAX];
     ULONG            Words[AD_WORDS];
@@ -420,6 +424,33 @@ static VOID Restart(RENDER *R)
     (VOID)StartChip(R);
 }
 
+#ifdef T550_SIM
+static BOOLEAN SimList(RENDER *R, const ULONG *Words, ULONG N)
+{
+    static SIM  sim;
+    const char *why;
+
+    sim.Mem = SimMem;
+    sim.Context = R;
+    why = SimRun(&sim, (const unsigned int *)Words, N);
+    if (why)
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "t550sim: %s\n", why);
+    return why == NULL;
+}
+#endif
+
+/* for the trial at the start: nobody else uses the chip yet */
+static BOOLEAN TrialRun(PVOID Context, const ULONG *Words, ULONG N)
+{
+    RENDER *R = Context;
+
+#ifdef T550_SIM
+    if (!R->HasChip)
+        return SimList(R, Words, N);
+#endif
+    return AdrenoRun(&R->Chip, Words, N);
+}
+
 /* sends the collected drawing commands */
 static VOID DrawRun(RENDER *R)
 {
@@ -433,16 +464,8 @@ static VOID DrawRun(RENDER *R)
         Restart(R);
     UnlockChip(R);
 #ifdef T550_SIM
-    if (!R->HasChip) {
-        static SIM  sim;
-        const char *why;
-
-        sim.Mem = SimMem;
-        sim.Context = R;
-        why = SimRun(&sim, (const unsigned int *)R->Words, R->WordCount);
-        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "t550sim: %s, %u draws, %u pixels\n", why ? why : "ok", sim.Draws, sim.Pixels);
-        ok = why == NULL;
-    }
+    if (!R->HasChip)
+        ok = SimList(R, R->Words, R->WordCount);
 #endif
     if (!ok)
         R->NoDraws++;
@@ -758,6 +781,19 @@ static VOID FullReport(RENDER *R, HANDLE k)
     RegPut(k, L"FullRestarts", R->Restarts);
     RegPut(k, L"FullHangValue", R->HangValue);
     RegPut(k, L"GpuLists", R->Chip.Lists);
+    {
+        UNICODE_STRING     v;
+        KLOCK_QUEUE_HANDLE q;
+        T550_STAT          stat[T550_STATS];
+
+        RtlInitUnicodeString(&v, L"GpuTrial");
+        (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->Trial, sizeof(R->Trial));
+        KeAcquireInStackQueuedSpinLock(&R->Spin, &q);
+        RtlCopyMemory(stat, R->Stat, sizeof(stat));
+        KeReleaseInStackQueuedSpinLock(&q);
+        RtlInitUnicodeString(&v, L"GpuPrograms");
+        (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, stat, sizeof(stat));
+    }
     RegPut(k, L"FullFlips", R->Flips);
     RegPut(k, L"FullPreempts", R->Preempts);
     RegPut(k, L"FullResets", R->Resets);
@@ -1737,10 +1773,39 @@ static NTSTATUS APIENTRY RPalette(const HANDLE Adapter, const DXGKARG_SETPALETTE
     return STATUS_NOT_SUPPORTED;
 }
 
+/* only numbers of the Direct3D part for the report; the data is a copy that Windows has made */
 static NTSTATUS APIENTRY REscape(const HANDLE Adapter, const DXGKARG_ESCAPE *A)
 {
-    UNREFERENCED_PARAMETER(Adapter); UNREFERENCED_PARAMETER(A);
-    return STATUS_NOT_SUPPORTED;
+    RENDER *R = ((SCREEN *)Adapter)->Render;
+    KLOCK_QUEUE_HANDLE q;
+    T550_STAT in;
+    ULONG i, to = T550_STATS;
+
+    if (!R || !A->pPrivateDriverData || A->PrivateDriverDataSize != sizeof(in))
+        return STATUS_NOT_SUPPORTED;
+    RtlCopyMemory(&in, A->pPrivateDriverData, sizeof(in));
+    if (in.Magic != T550_STAT_MAGIC)
+        return STATUS_NOT_SUPPORTED;
+    for (i = 0; i < sizeof(in.Name); i++) {
+        if (i == sizeof(in.Name) - 1)
+            in.Name[i] = 0;
+        else if (in.Name[i] != 0 && (in.Name[i] < 33 || in.Name[i] > 126))
+            in.Name[i] = '?';
+    }
+    KeAcquireInStackQueuedSpinLock(&R->Spin, &q);
+    for (i = 0; i < T550_STATS; i++) {              /* its old line, else a free one, else the last one */
+        if (R->Stat[i].Magic != 0 && RtlEqualMemory(R->Stat[i].Name, in.Name, sizeof(in.Name))) {
+            to = i;
+            break;
+        }
+        if (R->Stat[i].Magic == 0 && to == T550_STATS)
+            to = i;
+    }
+    if (to == T550_STATS)
+        to = T550_STATS - 1;
+    R->Stat[to] = in;
+    KeReleaseInStackQueuedSpinLock(&q);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY RStopCapture(const HANDLE Adapter, const DXGKARG_STOPCAPTURE *A)
@@ -1952,6 +2017,13 @@ static NTSTATUS RenderStart(SCREEN *s)
     }
     if (IsTablet(s)) {
         R->HasChip = StartChip(R);
+        if (R->HasChip && !DrawTrial(R->Upload, R->UploadPa, R->Words, TrialRun, R, &R->Trial)) {
+            if (R->Chip.On) {           /* it draws, but wrong: not good enough for the desktop */
+                R->Chip.Why = AD_DRAW;
+                R->Chip.WhyValue = R->Trial.Bad;
+            }
+            R->HasChip = FALSE;
+        }
         if (!R->HasChip) {
             HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
 
@@ -1966,6 +2038,10 @@ static NTSTATUS RenderStart(SCREEN *s)
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
     }
+#ifdef T550_SIM
+    if (!R->HasChip)
+        (VOID)DrawTrial(R->Upload, R->UploadPa, R->Words, TrialRun, R, &R->Trial);
+#endif
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     for (i = 0; i < THREADS; i++) {
         HANDLE h;

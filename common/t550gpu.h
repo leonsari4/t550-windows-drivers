@@ -135,4 +135,16 @@ typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T55
 #define T550_CMDS_MAX       200         /* most jobs in one buffer */
 #define T550_ITEMS_MAX      200
 
+/* what the Direct3D part tells the driver about itself now and then, for the report (escape call) */
+#define T550_STAT_MAGIC     0x35355453u
+#define T550_STATS          6           /* programs that are remembered */
+
+typedef struct _T550_STAT {
+    unsigned int Magic;
+    char         Name[20];              /* of the program */
+    unsigned int Devices, Shows, Draws, Skipped;        /* Skipped: drawing calls without a picture */
+    unsigned int Programs, BadPrograms, LastProgram;    /* LastProgram: SH_* of the last one that could not be translated */
+    unsigned int SendErrors, LastError, Depth;          /* Depth: drawn as if the depth test were off */
+} T550_STAT;
+
 #endif

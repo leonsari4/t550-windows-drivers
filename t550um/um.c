@@ -173,6 +173,9 @@ static VOID Caps9(D3DCAPS9 *c)
     c->MaxVShaderInstructionsExecuted = c->MaxPShaderInstructionsExecuted = 65535;
 }
 
+static volatile LONG g_Devices;
+#define D_SHOWS(d) (++(d)->Stat.Shows)
+
 static const UINT g_Query[] = {D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_OCCLUSION, D3DDDIQUERYTYPE_TIMESTAMP, D3DDDIQUERYTYPE_TIMESTAMPDISJOINT, D3DDDIQUERYTYPE_TIMESTAMPFREQ};
 
 static HRESULT APIENTRY GetCaps(HANDLE Adapter, CONST D3DDDIARG_GETCAPS *A)
@@ -240,6 +243,10 @@ HRESULT UmSend(UM_DEVICE *D)
     c.hContext = D->Context;
     hr = D->Cb.pfnRenderCb(D->Runtime, &c);
     Trace("send: %u jobs, %u bytes, %u allocations -> %08lx\r\n", D->Cmds, D->CmdUsed, D->ListUsed, hr);
+    if (FAILED(hr)) {
+        D->Stat.SendErrors++;
+        D->Stat.LastError = (UINT)hr;
+    }
     D->CmdUsed = D->Cmds = D->Items = D->ListUsed = 0;
     if (++D->Buffer == 0)
         D->Buffer = 1;
@@ -252,6 +259,16 @@ HRESULT UmSend(UM_DEVICE *D)
         D->PatchSize = c.NewPatchLocationListSize;
     }
     return hr;
+}
+
+VOID UmTell(UM_DEVICE *D)
+{
+    D3DDDICB_ESCAPE e;
+
+    ZeroMemory(&e, sizeof(e));
+    e.pPrivateDriverData = &D->Stat;
+    e.PrivateDriverDataSize = sizeof(D->Stat);
+    (VOID)D->Cb.pfnEscapeCb(D->Adapter, &e);
 }
 
 BOOL UmRoom(UM_DEVICE *D, UINT Bytes, UINT Jobs, UINT Items, UINT Allocations)
@@ -799,6 +816,8 @@ static HRESULT APIENTRY Present(HANDLE Device, CONST D3DDDIARG_PRESENT *A)
     if (FAILED(hr))
         return hr;
     ZeroMemory(&c, sizeof(c));
+    if ((D_SHOWS(d) & 63) == 1)
+        UmTell(d);
     c.hSrcAllocation = s ? s->Alloc : 0;
     c.hDstAllocation = t ? t->Alloc : 0;
     c.hContext = d->Context;
@@ -957,6 +976,7 @@ static HRESULT APIENTRY DestroyDevice(HANDLE Device)
     UINT i;
 
     Trace("DestroyDevice\r\n");
+    UmTell(d);
     UmDrawEnd(d);
     for (i = 0; i < 2; i++) {
         if (d->Empty[i]) {
@@ -987,9 +1007,20 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
     HRESULT hr;
     UINT i;
 
-    (VOID)Adapter;
     if (!d)
         return E_OUTOFMEMORY;
+    d->Adapter = ((UM_ADAPTER *)Adapter)->Runtime;
+    d->Stat.Magic = T550_STAT_MAGIC;
+    d->Stat.Devices = (UINT)InterlockedIncrement(&g_Devices);
+    {
+        WCHAR path[MAX_PATH];
+        DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH), at;
+
+        for (at = n; at > 0 && path[at - 1] != L'\\'; at--) {
+        }
+        for (i = 0; i + 1 < sizeof(d->Stat.Name) && at + i < n; i++)
+            d->Stat.Name[i] = path[at + i] < 127 ? (char)path[at + i] : '?';
+    }
     d->Runtime = A->hDevice;
     d->Cb = *A->pCallbacks;
     d->Buffer = 1;

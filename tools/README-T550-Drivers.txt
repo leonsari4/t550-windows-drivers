@@ -50,8 +50,8 @@ t550accel  Rotation sensor: the screen turns with the tablet, unless the
            Also reads the light sensor for Windows (approximate lux). It
            does not change the brightness by itself yet.
 t550disp   GPU driver, WORK IN PROGRESS. Replaces Microsoft's
-           basic screen driver. In this first stage the processor still
-           draws, so nothing is faster yet; see "GPU driver".
+           basic screen driver; without it the screen does not turn with
+           the tablet. The GPU mode can be tried; see "GPU mode".
 t550pep    New, not yet tested on the tablet: tells Windows the real CPU
            speed, so that Task Manager can show it. It only reads the
            clock; t550plat still sets it. Needs firmware v0.59. If a
@@ -133,8 +133,9 @@ tick it. The GPU test in Settings > Help needs Microsoft's screen driver.
 GPU mode (experimental, off at first; needs firmware v0.61)
   In the normal mode of the GPU driver the processor copies the picture.
   In the GPU mode the graphics chip (Adreno 306) does it, and Windows sees
-  a full graphics driver. Programs do not get 3D from it yet: the Direct3D
-  and OpenGL parts come later.
+  a full graphics driver with Direct3D (level 9.1, no depth test yet; the
+  OpenGL part comes later). At every start the driver first tries seven
+  small drawings; if one is wrong, the GPU mode stays off by itself.
   - Switch it on with T550 Drivers > Settings > Graphics > "Try the GPU
     mode at the next start", then restart.
   - After the start a window asks if the picture looks right. Yes keeps

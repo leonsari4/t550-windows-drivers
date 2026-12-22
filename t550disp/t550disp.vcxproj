@@ -59,6 +59,7 @@
     <ClCompile Include="adreno.c" />
     <ClCompile Include="draw.c" />
     <ClCompile Include="sim.c" />
+    <ClCompile Include="trial.c" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

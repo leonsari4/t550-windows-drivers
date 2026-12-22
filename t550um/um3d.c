@@ -107,12 +107,17 @@ static UM_SHADER *Translate(CONST UINT *Tokens, UINT Bytes, BOOL Pixel)
     return s;
 }
 
-static HRESULT Make(CONST UINT *Code, UINT Bytes, BOOL Pixel, HANDLE *Out)
+static HRESULT Make(UM_DEVICE *D, CONST UINT *Code, UINT Bytes, BOOL Pixel, HANDLE *Out)
 {
     UM_SHADER *s = Translate(Code, Bytes, Pixel);
 
     if (!s)
         return E_OUTOFMEMORY;
+    D->Stat.Programs++;
+    if (s->Error) {
+        D->Stat.BadPrograms++;
+        D->Stat.LastProgram = (UINT)s->Error;
+    }
 #ifdef UM_TRACE
     {
         UINT i;
@@ -129,14 +134,12 @@ static HRESULT Make(CONST UINT *Code, UINT Bytes, BOOL Pixel, HANDLE *Out)
 
 static HRESULT APIENTRY CreateVertexShaderFunc(HANDLE Device, D3DDDIARG_CREATEVERTEXSHADERFUNC *A, CONST UINT *Code)
 {
-    (VOID)Device;
-    return Make(Code, A->Size, FALSE, &A->ShaderHandle);
+    return Make(Device, Code, A->Size, FALSE, &A->ShaderHandle);
 }
 
 static HRESULT APIENTRY CreatePixelShader(HANDLE Device, D3DDDIARG_CREATEPIXELSHADER *A, CONST UINT *Code)
 {
-    (VOID)Device;
-    return Make(Code, A->CodeSize, TRUE, &A->ShaderHandle);
+    return Make(Device, Code, A->CodeSize, TRUE, &A->ShaderHandle);
 }
 
 static HRESULT APIENTRY CreateVertexShaderDecl(HANDLE Device, D3DDDIARG_CREATEVERTEXSHADERDECL *A, CONST D3DDDIVERTEXELEMENT *E)
@@ -294,6 +297,12 @@ static HRESULT APIENTRY SetIndicesUm(HANDLE Device, UINT Bytes, CONST VOID *Data
     d->Index = NULL;
     d->IndexUser = Data;
     d->IndexBytes = Bytes;
+    return S_OK;
+}
+
+static HRESULT APIENTRY SetDepthStencil(HANDLE Device, CONST D3DDDIARG_SETDEPTHSTENCIL *A)
+{
+    ((UM_DEVICE *)Device)->Depth = A->hZBuffer;
     return S_OK;
 }
 
@@ -727,7 +736,11 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
     if (C->Count == 0 || corners == 0 || C->Count > 0x100000)
         return S_OK;
     ZeroMemory(&p, sizeof(p));
+    D->Stat.Draws++;
+    if (D->Rs[D3DDDIRS_ZENABLE] && D->Depth)
+        D->Stat.Depth++;
     if (!PlanState(D, &p)) {
+        D->Stat.Skipped++;
         Trace("draw: nothing (vs %p error %d, ps %p error %d, target %p)\r\n", D->Vs, D->Vs ? D->Vs->Error : 0, D->Ps, D->Ps ? D->Ps->Error : 0, D->Target);
         return S_OK;
     }
@@ -1031,6 +1044,7 @@ VOID UmDrawFuncs(D3DDDI_DEVICEFUNCS *F)
     F->pfnSetIndices = SetIndices;
     F->pfnSetIndicesUm = SetIndicesUm;
     F->pfnSetZRange = SetZRange;
+    F->pfnSetDepthStencil = SetDepthStencil;
     F->pfnSetScissorRect = SetScissorRect;
     F->pfnDrawPrimitive = DrawPrimitive;
     F->pfnDrawPrimitive2 = DrawPrimitive2;

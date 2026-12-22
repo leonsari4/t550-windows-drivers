@@ -152,7 +152,7 @@ VOID LiveReport(SCREEN *s, NTSTATUS Status)
 }
 
 /*
- * Windows refuses a full driver without UserModeDriverName (the Direct3D part, which comes later). For the
+ * Windows refuses a full driver without UserModeDriverName (the Direct3D part, t550um.dll in System32). For the
  * display-only mode the entry goes again, so that nothing looks for that file.
  */
 VOID NameUserDriver(SCREEN *s, BOOLEAN Full)
