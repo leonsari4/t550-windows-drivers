@@ -870,6 +870,30 @@ static DWORD DispGet(const wchar_t *Name)
     return RegGetValueW(HKEY_LOCAL_MACHINE, DISP_REG, Name, RRF_RT_REG_DWORD, NULL, &v, &size) == ERROR_SUCCESS ? v : 0;
 }
 
+/* the crash files of Windows' desktop, kept in ProgramData\\T550\\dumps while the GPU mode was on */
+static void RemoveDumps(void)
+{
+    WIN32_FIND_DATAW fd;
+    wchar_t          dir[MAX_PATH], path[2 * MAX_PATH];
+    HANDLE           h;
+
+    if (ExpandEnvironmentStringsW(L"%ProgramData%\\T550\\dumps", dir, ARRAYSIZE(dir)) == 0) {
+        return;
+    }
+    swprintf(path, ARRAYSIZE(path), L"%s\\dwm*.dmp", dir);
+    h = FindFirstFileW(path, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            swprintf(path, ARRAYSIZE(path), L"%s\\%s", dir, fd.cFileName);
+            (void)DeleteFileW(path);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    (void)RemoveDirectoryW(dir);
+    *wcsrchr(dir, L'\\') = 0;
+    (void)RemoveDirectoryW(dir);        /* only when it is empty */
+}
+
 /*
  * The screen driver goes over Microsoft's own one, which pnputil never does: Windows ranks a driver signed by
  * Microsoft higher.  The driver keeps a way back in the registry (t550disp/disp.c): it starts from zero here.
@@ -1269,6 +1293,10 @@ static DWORD WINAPI UninstallWorker(LPVOID Param)
             removed++;
             if (wcscmp(g_Comp[i].Id, COMP_DISP) == 0) {
                 Log(L"screen driver settings removed: %ld", RegDeleteTreeW(HKEY_LOCAL_MACHINE, DISP_REG));
+                /* the app lets Windows keep crash files of its desktop while the GPU mode is on (t550info.c) */
+                (void)RegDeleteTreeW(HKEY_LOCAL_MACHINE,
+                                     L"SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps\\dwm.exe");
+                RemoveDumps();
             }
         }
     }
