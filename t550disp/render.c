@@ -24,6 +24,35 @@
 #define ALLOC_MAGIC     0x35354C41
 #define VSYNC_100NS     166667
 
+/* ---- the first and the last calls from Windows, for the search of faults (registry Live\Trace) ---- */
+
+#define TRACE_FIRST 48
+#define TRACE_ALL   96
+static struct { ULONG Call, Arg, Status; } g_Trace[TRACE_ALL];
+static volatile LONG g_Traces;
+
+/* Call: four letters */
+static NTSTATUS T(ULONG Call, ULONG Arg, NTSTATUS Status)
+{
+    ULONG n = (ULONG)InterlockedIncrement(&g_Traces) - 1;
+
+    if (n >= TRACE_ALL)
+        n = TRACE_FIRST + (n - TRACE_FIRST) % (TRACE_ALL - TRACE_FIRST);
+    g_Trace[n].Call = Call;
+    g_Trace[n].Arg = Arg;
+    g_Trace[n].Status = (ULONG)Status;
+    return Status;
+}
+
+static VOID TracePut(HANDLE Key)
+{
+    UNICODE_STRING n;
+
+    RtlInitUnicodeString(&n, L"Trace");
+    RegPut(Key, L"Traces", (ULONG)g_Traces);
+    (VOID)ZwSetValueKey(Key, &n, 0, REG_BINARY, g_Trace, sizeof(g_Trace));
+}
+
 /* ---- what Windows keeps for us ---- */
 
 /* private data of an allocation, the same for the user-mode driver later */
@@ -474,6 +503,7 @@ static VOID Beat(PVOID Context)
                 RegPut(k, L"FullPreempts", R->Preempts);
                 RegPut(k, L"FullResets", R->Resets);
                 RegPut(k, L"FullPagedKB", (ULONG)(R->PagedBytes >> 10));
+                TracePut(k);
                 ZwClose(k);
             }
         }
@@ -638,7 +668,7 @@ static NTSTATUS APIENTRY RCreateAllocation(const HANDLE Adapter, DXGKARG_CREATEA
 
     for (i = 0; i < A->NumAllocations; i++) {
         DXGK_ALLOCATIONINFO *a = &A->pAllocationInfo[i];
-        ALLOC_INFO in;
+        ALLOC_INFO in = {0};
         ALLOC *p = NULL;
 
         if (a->pPrivateDriverData && a->PrivateDriverDataSize >= sizeof(in)) {
@@ -1142,6 +1172,13 @@ static NTSTATUS RStartDevice(const PVOID Context, PDXGK_START_INFO Info, PDXGKRN
 
 static NTSTATUS RStopDevice(const PVOID Context)
 {
+    HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
+
+    (VOID)T('STOP', 0, 0);
+    if (k) {
+        TracePut(k);
+        ZwClose(k);
+    }
     RenderStop(Context);
     return DispStopDevice(Context);
 }
@@ -1159,37 +1196,104 @@ static NTSTATUS RStopAndRelease(PVOID Context, D3DDDI_VIDEO_PRESENT_TARGET_ID Ta
     return DispStopAndRelease(Context, Target, Info);
 }
 
+/* ---- the same calls, recorded ---- */
+
+static NTSTATUS APIENTRY TQueryAdapterInfo(const HANDLE A, const DXGKARG_QUERYADAPTERINFO *B)
+{
+    return T('QINF', (ULONG)B->Type, RQueryAdapterInfo(A, B));
+}
+
+static NTSTATUS APIENTRY TCreateAllocation(const HANDLE A, DXGKARG_CREATEALLOCATION *B)
+{
+    return T('ALLO', B->NumAllocations, RCreateAllocation(A, B));
+}
+
+static NTSTATUS APIENTRY TStandardAllocation(const HANDLE A, DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *B)
+{
+    return T('STDA', (ULONG)B->StandardAllocationType, RStandardAllocation(A, B));
+}
+
+static NTSTATUS APIENTRY TOpenAllocation(const HANDLE A, const DXGKARG_OPENALLOCATION *B)
+{
+    return T('OPEN', B->NumAllocations, ROpenAllocation(A, B));
+}
+
+static NTSTATUS APIENTRY TCreateDevice(const HANDLE A, DXGKARG_CREATEDEVICE *B)
+{
+    return T('CDEV', 0, RCreateDevice(A, B));
+}
+
+static NTSTATUS APIENTRY TCreateContext(const HANDLE A, DXGKARG_CREATECONTEXT *B)
+{
+    return T('CCTX', B->NodeOrdinal, RCreateContext(A, B));
+}
+
+static NTSTATUS APIENTRY TPaging(const HANDLE A, DXGKARG_BUILDPAGINGBUFFER *B)
+{
+    return T('PAGE', (ULONG)B->Operation, RPaging(A, B));
+}
+
+static NTSTATUS APIENTRY TPresent(const HANDLE A, DXGKARG_PRESENT *B)
+{
+    return T('PRES', B->Flags.Value, RPresent(A, B));
+}
+
+static NTSTATUS APIENTRY TSubmit(const HANDLE A, const DXGKARG_SUBMITCOMMAND *B)
+{
+    return T('SUBM', B->SubmissionFenceId, RSubmit(A, B));
+}
+
+static NTSTATUS APIENTRY TPreempt(const HANDLE A, const DXGKARG_PREEMPTCOMMAND *B)
+{
+    return T('PREE', B->PreemptionFenceId, RPreempt(A, B));
+}
+
+static NTSTATUS APIENTRY TReset(const HANDLE A)
+{
+    return T('RSET', 0, RReset(A));
+}
+
+static NTSTATUS APIENTRY TSetAddress(const HANDLE A, const DXGKARG_SETVIDPNSOURCEADDRESS *B)
+{
+    return T('SADR', (ULONG)B->PrimaryAddress.QuadPart, RSetAddress(A, B));
+}
+
+static NTSTATUS APIENTRY TControlInterrupt(const HANDLE A, const DXGK_INTERRUPT_TYPE B, BOOLEAN C)
+{
+    return T('CINT', (ULONG)B | (ULONG)C << 8, RControlInterrupt(A, B, C));
+}
+
 VOID RenderFill(DRIVER_INITIALIZATION_DATA *d)
 {
     d->DxgkDdiStartDevice = RStartDevice;
     d->DxgkDdiStopDevice = RStopDevice;
     d->DxgkDdiRemoveDevice = RRemoveDevice;
     d->DxgkDdiStopDeviceAndReleasePostDisplayOwnership = RStopAndRelease;
-    d->DxgkDdiQueryAdapterInfo = RQueryAdapterInfo;
-    d->DxgkDdiCreateDevice = RCreateDevice;
+    d->DxgkDdiQueryAdapterInfo = TQueryAdapterInfo;
+    d->DxgkDdiCreateDevice = TCreateDevice;
     d->DxgkDdiDestroyDevice = RDestroyDevice;
-    d->DxgkDdiCreateContext = RCreateContext;
+    d->DxgkDdiCreateContext = TCreateContext;
     d->DxgkDdiDestroyContext = RDestroyContext;
-    d->DxgkDdiCreateAllocation = RCreateAllocation;
+    d->DxgkDdiCreateAllocation = TCreateAllocation;
     d->DxgkDdiDestroyAllocation = RDestroyAllocation;
     d->DxgkDdiDescribeAllocation = RDescribeAllocation;
-    d->DxgkDdiGetStandardAllocationDriverData = RStandardAllocation;
-    d->DxgkDdiOpenAllocation = ROpenAllocation;
+    d->DxgkDdiGetStandardAllocationDriverData = TStandardAllocation;
+    d->DxgkDdiOpenAllocation = TOpenAllocation;
     d->DxgkDdiCloseAllocation = RCloseAllocation;
     d->DxgkDdiAcquireSwizzlingRange = RSwizzleGet;
     d->DxgkDdiReleaseSwizzlingRange = RSwizzlePut;
-    d->DxgkDdiBuildPagingBuffer = RPaging;
-    d->DxgkDdiPresent = RPresent;
+    d->DxgkDdiBuildPagingBuffer = TPaging;
+    d->DxgkDdiPresent = TPresent;
     d->DxgkDdiRender = RRender;
     d->DxgkDdiPatch = RPatch;
-    d->DxgkDdiSubmitCommand = RSubmit;
-    d->DxgkDdiPreemptCommand = RPreempt;
+    d->DxgkDdiSubmitCommand = TSubmit;
+    d->DxgkDdiPreemptCommand = TPreempt;
     d->DxgkDdiQueryCurrentFence = RCurrentFence;
-    d->DxgkDdiResetFromTimeout = RReset;
+    d->DxgkDdiResetFromTimeout = TReset;
     d->DxgkDdiRestartFromTimeout = RRestart;
     d->DxgkDdiCollectDbgInfo = RDebugInfo;
-    d->DxgkDdiSetVidPnSourceAddress = RSetAddress;
-    d->DxgkDdiControlInterrupt = RControlInterrupt;
+    d->DxgkDdiSetVidPnSourceAddress = TSetAddress;
+    d->DxgkDdiControlInterrupt = TControlInterrupt;
     d->DxgkDdiGetScanLine = RScanLine;
     d->DxgkDdiSetPalette = RPalette;
     d->DxgkDdiEscape = REscape;
