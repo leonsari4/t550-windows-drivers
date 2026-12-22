@@ -86,7 +86,7 @@ static const COMP g_Comp[] = {
      L"ACPI\\T5500004", L"v0.57", NULL},
     {L"t550accel", L"Rotation and light sensor", L"Turns the screen with the tablet; measures the light around it",
      L"ACPI\\T5500005", L"v0.57", L"t550plat"},
-    {L"t550disp", L"GPU and screen driver (work in progress)",
+    {L"t550disp", L"GPU driver (work in progress)",
      L"Replaces Microsoft's screen driver, not faster yet. Asks at the next start if you see the picture",
      L"ACPI\\T5500006", L"v0.58", NULL},
     {L"t550pep", L"CPU speed in Task Manager", L"Tells Windows the real CPU speed",
@@ -1515,6 +1515,10 @@ static COLORREF CompState(int C, wchar_t *Out, size_t Len)
     if (g_Sel[C] && need >= 0 && !g_Sel[need] && !g_Have[need]) {
         swprintf(Out, Len, L"needs %s", g_Comp[need].Name);
         return COL_WARN;
+    }
+    if (g_Have[C] && wcscmp(g_Comp[C].Id, COMP_DISP) == 0 && !DispGet(L"Confirmed")) {
+        wcscpy_s(Out, Len, L"not in use");      /* the spare copy up to 1.0.38, or switched off */
+        return COL_TEXT2;
     }
     if (g_Have[C]) {
         swprintf(Out, Len, L"installed: %s", g_HaveVer[C][0] ? g_HaveVer[C] : L"older version");

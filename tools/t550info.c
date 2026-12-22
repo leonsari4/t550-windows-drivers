@@ -2888,9 +2888,9 @@ static BOOL DispState(wchar_t *Out, size_t Len)
         wcscpy_s(Out, Len, L"No screen device: the firmware is older than v0.58, or Volume Up was held at the start.");
         return FALSE;
     }
-    if (d->Other) {
+    if (d->Other || d->Problem == 1 || d->Problem == 28) {      /* 1, 28 = no driver installed for the device */
         wcscpy_s(Out, Len, L"Now: Microsoft's basic screen driver. To try the T550 screen driver, run the installer and "
-                           L"tick \"GPU and screen driver\".");
+                           L"tick \"GPU driver (work in progress)\".");
         return FALSE;
     }
     if (d->Running) {

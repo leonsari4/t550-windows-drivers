@@ -49,9 +49,9 @@ t550accel  Rotation sensor: the screen turns with the tablet, unless the
            rotation lock in the action center is on.
            Also reads the light sensor for Windows (approximate lux). It
            does not change the brightness by itself yet.
-t550disp   GPU and screen driver, WORK IN PROGRESS. Replaces Microsoft's
+t550disp   GPU driver, WORK IN PROGRESS. Replaces Microsoft's
            basic screen driver. In this first stage the processor still
-           draws, so nothing is faster yet; see "GPU and screen driver".
+           draws, so nothing is faster yet; see "GPU driver".
 t550pep    New, not yet tested on the tablet: tells Windows the real CPU
            speed, so that Task Manager can show it. It only reads the
            clock; t550plat still sets it. Needs firmware v0.59. If a
@@ -108,8 +108,8 @@ page..." opens what you enter, without administrator rights.
     Drivers app to be installed (its helper runs them).
 
 
-GPU and screen driver (work in progress)
-----------------------------------------
+GPU driver (work in progress)
+-----------------------------
 The first part of the graphics driver: it shows the Windows picture in
 place of Microsoft's basic screen driver. The processor still copies the
 picture, so do not expect more speed yet. It is only installed when you
@@ -122,7 +122,7 @@ tick it.
   - If even that does not help: hold Volume Up while Windows starts (from
     the Windows logo on); then no T550 driver loads.
   - While it is switched off this way, Windows may not turn the screen
-    with the tablet. Removing "GPU and screen driver" with the uninstaller
+    with the tablet. Removing "GPU driver" with the uninstaller
     brings Microsoft's driver back completely.
   - T550 Drivers > Settings > Graphics shows which driver is in use and
     switches between them (from the next start on).
