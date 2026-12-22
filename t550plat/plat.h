@@ -333,6 +333,7 @@ typedef struct _PLAT {
     BOOLEAN          OcHot;
     /* fast memory (mem.c) */
     BOOLEAN          MemWant, MemArmed, MemClosing;
+    ULONG            MemKhz;        /* chosen memory clock, 0 = highest */
     volatile ULONG   MemState;      /* MEM_* */
     ULONGLONG        MemAtUs;
     const CHAR      *MemWhy;
@@ -452,6 +453,7 @@ VOID     MemStart(_Inout_ PPLAT P);
 VOID     MemTick(_Inout_ PPLAT P);
 VOID     MemClose(_Inout_ PPLAT P);
 VOID     MemSet(_Inout_ PPLAT P, BOOLEAN On);
+VOID     MemSetKhz(_Inout_ PPLAT P, ULONG Khz);
 VOID     MemStatus(_Inout_ PPLAT P, _Inout_ T550_TEXT *T);
 VOID     GpuReserve(_Inout_ PPLAT P);
 VOID     GpuRelease(_Inout_ PPLAT P);

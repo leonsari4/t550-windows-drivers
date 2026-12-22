@@ -105,6 +105,7 @@
 #define IDC_GPUOC       118     /* placeholder: GPU overclock comes later */
 #define IDC_SDTEST      125
 #define IDC_MEMFAST     128
+#define IDC_MEMKHZ      129
 #define IDC_CPURESET    126
 #define IDC_GPURESET    127     /* placeholder like the GPU settings */
 #define IDC_GPUMODE     119     /* placeholder: GPU speed mode comes with the GPU driver */
@@ -228,9 +229,9 @@ enum { C_CPU, C_BATT, C_USB, C_ROT, C_TOUCH, C_SYS, C_DRV, NCARD };
 static RECT g_CardRc[NCARD];
 
 static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BackKey,
-            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset, g_MemFast;
+            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset, g_MemFast, g_MemKhz;
 static char g_SdResult[256];         /* last SD card measurement, for the report */
-#define NLBL 11
+#define NLBL 12
 static HWND g_Lbl[NLBL];
 static BOOL g_OcCrashOff;   /* registry: overclock was switched off after a bad shut down */
 #define NSEC 6     /* 0-4 as laid out; 5 = graphics, placed between rotation and help */
@@ -262,6 +263,8 @@ static const LONG     g_FixedValues[] = {400000, 533333, 800000, 998400, 1094400
 static const wchar_t *g_FixedNames[] = {L"400 MHz", L"533 MHz", L"800 MHz (default)", L"998 MHz", L"1094 MHz",
                                         L"1190 MHz (stock maximum)", L"1248 MHz (overclock)",
                                         L"1306 MHz (overclock)", L"1363 MHz (overclock)", L"1402 MHz (overclock)"};
+static const LONG     g_MemValues[] = {0, 400000, 200000};
+static const wchar_t *g_MemNames[] = {L"533 MHz: fastest (Samsung's maximum)", L"400 MHz", L"200 MHz: saves battery"};
 /* overclock speeds (stock A53 PLL table) and voltages (12.5 mV steps of the regulator) */
 static const LONG     g_OcSpeeds[] = {1248000, 1305600, 1363200, 1401600};
 #define OC_UV_MIN       T550_OC_MIN_UV
@@ -2099,7 +2102,7 @@ static void CreateSettings(HWND P)
 {
     static const wchar_t *labels[NLBL] = {L"Speed mode", L"Speed limit", L"Brightness", L"Back touch key",
                                           L"Charging", L"Rotation fix", L"Fixed speed", L"Overclock speed",
-                                          L"Overclock voltage", L"GPU overclock", L"GPU speed mode"};
+                                          L"Overclock voltage", L"GPU overclock", L"GPU speed mode", L"Memory speed"};
     int i;
 
     for (i = 0; i < NLBL; i++) {
@@ -2116,6 +2119,7 @@ static void CreateSettings(HWND P)
     g_OcUv = Track(P, IDC_OCUV, 0, OC_UV_STEPS, 2, TRUE);
     g_OcUvVal = Ctl(P, L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, -1);
     g_OcWarn = Ctl(P, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1);
+    g_MemKhz = Combo(P, IDC_MEMKHZ, g_MemNames, ARRAYSIZE(g_MemNames));
     g_MemFast = Ctl(P, L"BUTTON", L"Fast memory: Windows, graphics and the SD card run faster (off: from the next "
                                   L"restart on; saves some battery)",
                     BS_AUTOCHECKBOX | BS_MULTILINE | WS_TABSTOP, IDC_MEMFAST);
@@ -2227,6 +2231,9 @@ static void LayoutSettings(void)
     y += S(50);
     dw = Place(dw, g_MemFast, cx + pad, y, cardW - 2 * pad, S(44));
     y += S(52);
+    dw = Place(dw, g_Lbl[11], cx + pad, y, lblW, ctlH);
+    dw = Place(dw, g_MemKhz, ctlX, y, ctlW, S(200));
+    y += rowH;
     dw = Place(dw, g_OcOn, cx + pad, y, cardW - 2 * pad, S(30));
     y += S(40);
     {
@@ -2426,6 +2433,8 @@ static void LoadSettings(void)
         OcLabels();
         OcText();
     }
+    v = RegValue(L"t550plat", L"MemKhz", 0);
+    SendMessageW(g_MemKhz, CB_SETCURSEL, v == 400000 ? 1 : v == 200000 ? 2 : 0, 0);
     SendMessageW(g_MemFast, BM_SETCHECK, RegValue(L"t550plat", L"MemFast", 1) && !RegValue(L"t550plat", L"MemCrashOff", 0) ?
                  BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_UsbFs, BM_SETCHECK, RegValue(L"t550plat", L"UsbFullOnly", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -2663,7 +2672,8 @@ static void ResetCpu(void)
 {
     static const T550_SET_VALUE d[] = {{T550_KEY_PLAT_OC_KHZ, 0}, {T550_KEY_PLAT_OC_UV, OC_UV_DEFAULT},
                                        {T550_KEY_PLAT_MODE, T550_PLAT_MODE_AUTO}, {T550_KEY_PLAT_MAXKHZ, 0},
-                                       {T550_KEY_PLAT_FIXED_KHZ, 800000}, {T550_KEY_PLAT_MEMFAST, 1}};
+                                       {T550_KEY_PLAT_FIXED_KHZ, 800000}, {T550_KEY_PLAT_MEMFAST, 1},
+                                       {T550_KEY_PLAT_MEMKHZ, 0}};
     DWORD first = (DWORD)g_OcSpeeds[0];
     int   i;
 
@@ -2732,6 +2742,14 @@ static void OnCommand(int Id, int Code)
             (void)SetCpu(T550_KEY_PLAT_OC_KHZ, 0);
         }
         OcText();
+        break;
+    case IDC_MEMKHZ:
+        if (Code == CBN_SELCHANGE) {
+            i = SendMessageW(g_MemKhz, CB_GETCURSEL, 0, 0);
+            if (i >= 0 && i < (LRESULT)ARRAYSIZE(g_MemValues)) {
+                (void)SetCpu(T550_KEY_PLAT_MEMKHZ, g_MemValues[i]);
+            }
+        }
         break;
     case IDC_MEMFAST:
         (void)SetCpu(T550_KEY_PLAT_MEMFAST, SendMessageW(g_MemFast, BM_GETCHECK, 0, 0) == BST_CHECKED);

@@ -155,6 +155,7 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         memFast = RegDword(key, L"MemFast", 1);
         memArmed = RegDword(key, L"MemArmed", 0);
         memCrash = RegDword(key, L"MemCrashOff", 0);
+        P->MemKhz = RegDword(key, L"MemKhz", 0);
         usbFull = RegDword(key, L"UsbFullOnly", 0);     /* up to 1.0.9: UsbForceFs, default on */
         usbTable = RegDword(key, L"UsbHsTable", 0);
         usbFailed = RegDword(key, L"UsbHsFailed", 0);
@@ -174,6 +175,9 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         ocKhz = 0;
     }
     P->OcCrashOff = (crashOff != 0);
+    if (P->MemKhz != 200000 && P->MemKhz != 400000) {
+        P->MemKhz = 0;
+    }
     MemInit(P, memFast, memArmed, memCrash);
     if (ocKhz != 0 && armed != 0) {
         /* the last session ended without a shut down or restart while overclocked */
@@ -530,6 +534,14 @@ static VOID PlatIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                 }
                 MemSet(P, in->Value != 0);
                 T550Log(&P->Log, "fast memory switched %s", in->Value ? "on" : "off (from the next start on)");
+                break;
+            case T550_KEY_PLAT_MEMKHZ:
+                if (in->Value != 0 && in->Value != 200000 && in->Value != 400000) {
+                    s = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                MemSetKhz(P, (ULONG)in->Value);
+                T550Log(&P->Log, "memory speed set to %d kHz (0 = highest)", in->Value);
                 break;
             case T550_KEY_PLAT_GPUTEST:
                 if (in->Value != 1 || g_Disabled) {

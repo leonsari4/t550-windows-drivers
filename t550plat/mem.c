@@ -30,6 +30,14 @@ static BOOLEAN MemOne(PPLAT P, ULONG Set, ULONG Type, ULONG Id, ULONG Key, ULONG
     return NT_SUCCESS(s);
 }
 
+/* the chosen memory clock; only once scaling is on, P->Lock held.  The two system buses stay at their maximum. */
+static BOOLEAN MemClock(PPLAT P)
+{
+    ULONG khz = P->MemKhz != 0 ? P->MemKhz : KHZ_MAX;
+
+    return MemOne(P, 0, RPM_TYPE_MEM_CLK, 0, RPM_KEY_KHZ, khz) && MemOne(P, 1, RPM_TYPE_MEM_CLK, 0, RPM_KEY_KHZ, khz);
+}
+
 /* all requests; NULL = the memory is fast now, else what went wrong.  Not with P->Lock held. */
 const CHAR *MemRequest(PPLAT P)
 {
@@ -50,6 +58,9 @@ const CHAR *MemRequest(PPLAT P)
     if (bad == NULL && (!MemOne(P, 1, RPM_TYPE_MISC_CLK, RPM_SCALING_ID, RPM_KEY_ENABLE, 1) ||
                         !MemOne(P, 0, RPM_TYPE_MISC_CLK, RPM_SCALING_ID, RPM_KEY_ENABLE, 1))) {
         bad = "the power controller refused to switch scaling on";
+    }
+    if (bad == NULL) {
+        MemClock(P);
     }
     P->MemState = bad == NULL ? MEM_FAST : MEM_FAILED;
     P->MemWhy = bad;
@@ -128,12 +139,32 @@ VOID MemSet(PPLAT P, BOOLEAN On)
     P->MemState = On ? MEM_WAITING : MEM_OFF;
 }
 
+/* the speed list in the app: 0 = highest, else kHz.  Works at once if the memory is fast already. */
+VOID MemSetKhz(PPLAT P, ULONG Khz)
+{
+    PlatRegSetFlush(L"MemArmed", 1);        /* a new speed has to prove itself for 90 s as well */
+    P->MemArmed = TRUE;
+    P->MemAtUs = P->MemState == MEM_WAITING ? P->MemAtUs : T550NowUs() + MEM_PROVEN_US;
+    PlatRegSet(L"MemKhz", Khz);
+    KeAcquireGuardedMutex(&P->Lock);
+    P->MemKhz = Khz;
+    if (P->MemState == MEM_FAST) {
+        (VOID)MemClock(P);
+    }
+    KeReleaseGuardedMutex(&P->Lock);
+}
+
 VOID MemStatus(PPLAT P, T550_TEXT *T)
 {
     static const CHAR *names[] = {"slow (switched off in the settings)", "slow, gets fast 10 seconds after the start",
                                   "FAST", "slow: ", "slow (SWITCHED OFF: Windows stopped working right after it got fast)"};
 
-    T550Text(T, "Memory speed   : %s%s%s\r\n", names[P->MemState],
+    CHAR khz[24] = "";
+
+    if (P->MemState == MEM_FAST && P->MemKhz != 0) {
+        (VOID)RtlStringCbPrintfA(khz, sizeof(khz), " (%u MHz chosen)", P->MemKhz / 1000);
+    }
+    T550Text(T, "Memory speed   : %s%s%s%s\r\n", names[P->MemState], khz,
              P->MemState == MEM_FAILED && P->MemWhy != NULL ? P->MemWhy : "",
              P->MemState == MEM_FAST && !P->MemWant ? ", slow after the next restart" : "");
 }

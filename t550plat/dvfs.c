@@ -78,6 +78,7 @@
 #define REG_VSET            0x41
 #define REG_EN_CTL          0x46
 #define REG_STEP_CTRL       0x61
+#define S2_READ_ROUNDS      200     /* x 5 ms */
 #define ULT_HF_TYPE         0x22
 #define ULT_HF_SUBTYPE      0x0D
 
@@ -222,8 +223,8 @@ static NTSTATUS ApcSetUv(PPLAT P, ULONG Uv)
     if (actual == old) {
         return STATUS_SUCCESS;
     }
-    /* write and read back, up to three times (one bad SPMI transfer must not end voltage control) */
-    for (tryN = 0; tryN < 3; tryN++) {
+    /* write and read back, up to 12 times over some ms (a busy PMIC bus must not end voltage control) */
+    for (tryN = 0; tryN < 12; tryN++) {
         s = T550SpmiWrite(&P->S2, REG_VSET, vset);
         if (NT_SUCCESS(s)) {
             s = T550SpmiRead(&P->S2, REG_VSET, &rb);
@@ -235,14 +236,14 @@ static NTSTATUS ApcSetUv(PPLAT P, ULONG Uv)
             break;
         }
         P->LastSpmiStatus = P->S2.LastStatus;
-        KeStallExecutionProcessor(20);
+        KeStallExecutionProcessor(20 << min(tryN, 5u));
     }
     if (!NT_SUCCESS(s)) {
         /* find out what the regulator is really at */
         now = DvfsReadApcUv(P);
         P->VoltFails++;
         P->VoltFailRun++;
-        T550Log(&P->Log, "APC: setting %u uV failed 3x (0x%08x, spmi status %02x, read %02x), reads %u uV (run %u)",
+        T550Log(&P->Log, "APC: setting %u uV failed 12x (0x%08x, spmi status %02x, read %02x), reads %u uV (run %u)",
                 actual, s, P->LastSpmiStatus, rb, now, P->VoltFailRun);
         if (now != 0) {
             P->CurApcUv = now;
@@ -858,10 +859,23 @@ NTSTATUS DvfsInit(PPLAT P)
     P->BootMemAcc = T550Rd(&P->MemAcc, 0) & MEMACC_MASK;
 
     /* rails */
-    s = T550SpmiRead(&P->S2, REG_TYPE, &P->ApcType);
-    if (NT_SUCCESS(s)) s = T550SpmiRead(&P->S2, REG_SUBTYPE, &P->ApcSubtype);
-    if (NT_SUCCESS(s)) s = T550SpmiRead(&P->S2, REG_STEP_CTRL, &P->ApcStepCtrl);
-    if (NT_SUCCESS(s)) s = T550SpmiRead(&P->S2, REG_VSET, &b);
+    /*
+     * While Windows starts the PMIC bus can drop every request for a while (1.0.35 on the tablet: 16 tries, status 09,
+     * no voltage control and 800 MHz until the next restart): go on for some seconds.
+     */
+    for (i = 0; ; i++) {
+        s = T550SpmiRead(&P->S2, REG_TYPE, &P->ApcType);
+        if (NT_SUCCESS(s)) s = T550SpmiRead(&P->S2, REG_SUBTYPE, &P->ApcSubtype);
+        if (NT_SUCCESS(s)) s = T550SpmiRead(&P->S2, REG_STEP_CTRL, &P->ApcStepCtrl);
+        if (NT_SUCCESS(s)) s = T550SpmiRead(&P->S2, REG_VSET, &b);
+        if (NT_SUCCESS(s) || i >= S2_READ_ROUNDS) {
+            break;
+        }
+        T550SleepMs(5);
+    }
+    if (i != 0) {
+        T550Log(&P->Log, "S2: the PMIC bus was busy, read in round %u", i + 1);
+    }
     if (!NT_SUCCESS(s)) {
         T550Log(&P->Log, "S2 cannot be read (0x%08x, spmi status %02x)", s, P->S2.LastStatus);
         P->ApcType = 0;                                         /* voltage control stays off below */

@@ -62,6 +62,7 @@ typedef struct _T550_GPU_FW {
                                      fails (setting 0 also starts the high-speed test again) */
 
 #define T550_KEY_PLAT_MEMFAST   9   /* 1 = memory and system buses fast (default), 0 = as the boot loader left them */
+#define T550_KEY_PLAT_MEMKHZ    50  /* memory clock in kHz while fast: 200000, 400000 (stock steps), 0 = highest (533 MHz) */
 #define T550_KEY_PLAT_GPUTEST   8   /* 1 = run the GPU test now (gpu.c); the result is in the status text */
 
 /* overclock limits (also checked by the driver) */
