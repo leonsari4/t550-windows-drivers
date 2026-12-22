@@ -49,8 +49,10 @@ typedef struct _T550_CMD_FILL_DATA {
     T550_CMD Head;
     T550_PIC Dst;
     T550_BOX Rect;
-    unsigned int Color, Reserved;
+    unsigned int Color, Reserved[2];
 } T550_CMD_FILL_DATA;
+
+typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T550_CMD_FILL_DATA) & 7) == 0 ? 1 : -1];
 
 #define T550_CMDS_MAX       100         /* most jobs in one buffer */
 
