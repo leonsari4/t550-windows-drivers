@@ -93,7 +93,7 @@ static BOOLEAN GuardStart(SCREEN *s)
     return TRUE;
 }
 
-static VOID GuardGood(SCREEN *s)
+VOID GuardGood(SCREEN *s)
 {
     HANDLE k;
 
@@ -105,7 +105,7 @@ static VOID GuardGood(SCREEN *s)
     }
 }
 
-static VOID LiveReport(SCREEN *s, NTSTATUS Status)
+VOID LiveReport(SCREEN *s, NTSTATUS Status)
 {
     HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
     LARGE_INTEGER f;
@@ -142,6 +142,26 @@ static VOID LiveReport(SCREEN *s, NTSTATUS Status)
             RegPut(k, name, s->Flip.Reg[i]);
         }
     }
+    ZwClose(k);
+}
+
+/*
+ * Windows refuses a full driver without UserModeDriverName (the Direct3D part, which comes later). For the
+ * display-only mode the entry goes again, so that nothing looks for that file.
+ */
+VOID NameUserDriver(SCREEN *s, BOOLEAN Full)
+{
+    static const WCHAR name[] = L"t550um.dll\0";       /* a list of strings: two zeros at the end */
+    UNICODE_STRING n;
+    HANDLE k;
+
+    if (!NT_SUCCESS(IoOpenDeviceRegistryKey(s->Pdo, PLUGPLAY_REGKEY_DRIVER, KEY_READ | KEY_WRITE, &k)))
+        return;
+    RtlInitUnicodeString(&n, L"UserModeDriverName");
+    if (Full)
+        (VOID)ZwSetValueKey(k, &n, 0, REG_MULTI_SZ, (PVOID)name, sizeof(name));
+    else
+        (VOID)ZwDeleteValueKey(k, &n);
     ZwClose(k);
 }
 
@@ -186,12 +206,12 @@ static NTSTATUS MapScreen(SCREEN *s)
     if (!s->Fb)
         return STATUS_INSUFFICIENT_RESOURCES;
     k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
-    off = RegGet(k, L"NoFlip") != 0 || s->Render != NULL;   /* the full mode shows its own memory */
+    off = RegGet(k, L"NoFlip") != 0;
     if (k)
         ZwClose(k);
 #pragma warning(suppress: 4996)
-    s->Shadow = off ? NULL : ExAllocatePoolWithTag(NonPagedPoolNx, s->FbSize, T550_TAG);
-    if (s->Shadow) {
+    s->Shadow = off || s->Render ? NULL : ExAllocatePoolWithTag(NonPagedPoolNx, s->FbSize, T550_TAG);
+    if (s->Shadow || (!off && RenderHasChip(s))) {      /* the chip copies into the hidden buffer itself */
         FlipStart(&s->Flip, s->Fb, (ULONGLONG)s->Info.PhysicAddress.QuadPart, s->Info.Width, s->Info.Height,
                   s->Info.Pitch);
     } else {
@@ -217,7 +237,8 @@ static VOID Black(SCREEN *s)
     if (!s->Fb)
         return;
     if (s->Flip.On) {
-        RtlZeroMemory(s->Shadow, s->FbSize);
+        if (s->Shadow)
+            RtlZeroMemory(s->Shadow, s->FbSize);
         RtlZeroMemory(s->Flip.Buf[1], s->FbSize);
     }
     RtlZeroMemory(s->Fb, s->FbSize);
@@ -278,6 +299,14 @@ static VOID ShowFirst(SCREEN *s)
 
     if (!s->Flip.On || s->Flip.Front == 0)
         return;
+    if (!s->Shadow) {                   /* the full mode: the picture is only in the buffer that is shown */
+        if (FlipWait(&s->Flip)) {
+            RtlCopyMemory(s->Flip.Buf[0], s->Flip.Buf[1], s->FbSize);
+            FlipShow(&s->Flip);
+            (VOID)FlipWait(&s->Flip);
+        }
+        return;
+    }
     all.N = 1;
     all.R[0].left = all.R[0].top = 0;
     all.R[0].right = (LONG)s->Info.Width;
@@ -443,6 +472,7 @@ NTSTATUS DispStartDevice(const PVOID Context, PDXGK_START_INFO StartInfo, PDXGKR
     s->StartTime = KeQueryInterruptTime();
     s->NextReport = 0;
     s->Started = TRUE;
+    NameUserDriver(s, FALSE);           /* RStartDevice in render.c sets it again */
     LiveReport(s, st);
     *Views = VIEWS;
     *Children = CHILDREN;

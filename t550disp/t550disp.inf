@@ -15,12 +15,15 @@ PnpLockdown = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
+Dev_CopyCode   = 12       ; System32\drivers: read by the driver when it starts the graphics chip
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
 
 [SourceDisksFiles]
 t550disp.sys = 1,,
+t550pm4.bin  = 1,,
+t550pfp.bin  = 1,,
 
 [Manufacturer]
 %ProviderName% = T550,NTarm64
@@ -29,10 +32,14 @@ t550disp.sys = 1,,
 %DeviceDesc% = Dev_Install, ACPI\T5500006
 
 [Dev_Install.NT]
-CopyFiles = Dev_CopyFiles
+CopyFiles = Dev_CopyFiles, Dev_CopyCode
 
 [Dev_CopyFiles]
 t550disp.sys
+
+[Dev_CopyCode]                  ; microcode of the Adreno 306 (Qualcomm, licence: gpu\LICENSE.qcom.txt)
+t550pm4.bin
+t550pfp.bin
 
 [Dev_Install.NT.Services]
 AddService = t550disp, 0x00000002, Dev_Service

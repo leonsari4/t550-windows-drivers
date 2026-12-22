@@ -56,12 +56,20 @@ VOID   RegPut(HANDLE Key, PCWSTR Name, ULONG Value);
 VOID   LockScreen(SCREEN *s);
 VOID   UnlockScreen(SCREEN *s);
 
+/* the registry entry that a full driver must have and a display-only one should not (disp.c) */
+VOID   NameUserDriver(SCREEN *s, BOOLEAN Full);
+
 /* used by both modes */
 DXGKDDI_START_DEVICE                                DispStartDevice;
 DXGKDDI_STOP_DEVICE                                 DispStopDevice;
 DXGKDDI_REMOVE_DEVICE                               DispRemoveDevice;
 DXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP DispStopAndRelease;
 
+VOID   LiveReport(SCREEN *s, NTSTATUS Status);
+VOID   GuardGood(SCREEN *s);
+
+/* render.c: is the graphics chip at work in the full mode? */
+BOOLEAN RenderHasChip(SCREEN *s);
 /* render.c: puts the full driver's own functions in place of the display-only ones */
 VOID RenderFill(DRIVER_INITIALIZATION_DATA *d);
 

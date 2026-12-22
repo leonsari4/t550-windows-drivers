@@ -2,8 +2,12 @@
  * render.c - the full driver mode of t550disp (WDDM 1.2 with memory, jobs and flips)
  *
  * WORK IN PROGRESS, off unless "Full" is set in the registry. Windows' graphics kernel hands out memory and sends
- * jobs; here the jobs are done by the processor, in the same order and with the same messages as the graphics chip
- * will need. The chip takes over the jobs in a later version.
+ * jobs. Copies, also turned and stretched ones, are done by the graphics chip (adreno.c), everything else by the
+ * processor. In the emulator, where there is no such chip, the processor does it all; on the tablet this mode does
+ * not start without the chip.
+ *
+ * The screen: Windows draws into its own picture memory (the "primary"). At the next beat after a change the chip
+ * copies it into the buffer that is not shown and flip.c swaps the two, so the pictures are tear-free here too.
  *
  * Memory: one block of contiguous physical memory is the only segment, because the Adreno 306 is used without its
  * page tables so far. Everything else stays in ordinary memory until Windows moves it in (paging jobs).
@@ -13,6 +17,7 @@
  * messages only from a device with an interrupt (firmware v0.61): without one this mode does not start.
  */
 #include "disp.h"
+#include "adreno.h"
 
 #define R_TAG           'rD5T'
 #define SEGMENT_ID      1
@@ -129,9 +134,18 @@ typedef struct _RENDER {
     PVOID            MapVa;             /* reserved addresses to map them at */
     /* the screen */
     volatile LONGLONG Primary;          /* physical address that is shown */
+    ULONGLONG        ShownBytes;        /* of one whole screen */
+    volatile LONG    Dirty;             /* the primary has changed since it was last shown */
+    /* the graphics chip; Chip.On says if it takes orders */
+    BOOLEAN          HasChip;           /* this is the tablet: the chip was started */
+    KEVENT           ChipLock;          /* one thread at a time */
+    ULONG           *Pm4, *Pfp;         /* the microcode, kept for the way back from sleep */
+    ADRENO           Chip;
+    ULONG            ChipOps, CpuOps, Shows, LongestShowUs;
     /* counters for the report */
     ULONG            Jobs, Ops, Bad, Vsyncs, Flips, Preempts, Resets, Lost;
     ULONGLONG        PagedBytes;
+    AD_COPY          Batch[AD_BATCH];   /* only for the worker thread */
     OP               FirstBad;          /* the first order that could not be done */
 } RENDER;
 
@@ -282,22 +296,102 @@ static BOOLEAN DoOp(RENDER *R, const OP *o)
     }
 }
 
+static VOID LockChip(RENDER *R)
+{
+    KeEnterCriticalRegion();
+    (VOID)KeWaitForSingleObject(&R->ChipLock, Executive, KernelMode, FALSE, NULL);
+}
+
+static VOID UnlockChip(RENDER *R)
+{
+    (VOID)KeSetEvent(&R->ChipLock, IO_NO_INCREMENT, FALSE);
+    KeLeaveCriticalRegion();
+}
+
+/* an order in the chip's terms; FALSE = the processor has to do it */
+static BOOLEAN ForChip(RENDER *R, const OP *o, AD_COPY *c)
+{
+    if (o->Kind != OP_COPY || !R->Chip.On || o->Rect.Rotation < 1 || o->Rect.Rotation > 4 ||
+        !Seg(R, o->Dst, (ULONGLONG)o->Rect.DstPitch * o->Rect.DstH) || !Seg(R, o->Src, (ULONGLONG)o->Rect.SrcPitch * o->Rect.SrcH))
+        return FALSE;
+    c->Dst = (ULONG)o->Dst;
+    c->DstPitch = o->Rect.DstPitch;
+    c->DstW = o->Rect.DstW;
+    c->DstH = o->Rect.DstH;
+    c->Src = (ULONG)o->Src;
+    c->SrcPitch = o->Rect.SrcPitch;
+    c->SrcW = o->Rect.SrcW;
+    c->SrcH = o->Rect.SrcH;
+    c->DstRect = o->Rect.DstRect;
+    c->SrcRect = o->Rect.SrcRect;
+    c->Clip = o->Rect.Clip;
+    c->Turn = o->Rect.Rotation;
+    return AdrenoCan(c);
+}
+C_ASSERT(D3DKMDT_VPPR_IDENTITY == 1 && D3DKMDT_VPPR_ROTATE90 == 2 && D3DKMDT_VPPR_ROTATE180 == 3 && D3DKMDT_VPPR_ROTATE270 == 4);
+
+/* the collected copies; if the chip fails, the processor repeats them: they only read their sources */
+static VOID ChipRun(RENDER *R, const AD_COPY *c, const OP *const *o, ULONG n)
+{
+    BOOLEAN ok;
+    ULONG   i;
+
+    if (n == 0)
+        return;
+    LockChip(R);
+    ok = AdrenoCopy(&R->Chip, c, n);
+    UnlockChip(R);
+    if (ok) {
+        R->ChipOps += n;
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        R->CpuOps++;
+        if (!DoOp(R, o[i]) && R->Bad++ == 0)
+            R->FirstBad = *o[i];
+    }
+}
+
 static VOID DoJob(RENDER *R, const JOB *j)
 {
-    ULONG at = 0;
+    AD_COPY   *batch = R->Batch;
+    const OP  *from[AD_BATCH];
+    ULONG at = 0, n = 0;
+    const ULONGLONG shown = (ULONGLONG)R->Primary;
+    BOOLEAN dirty = FALSE;
 
     while (j->Bytes - at >= sizeof(OP)) {
         const OP *o = (const OP *)(j->Ops + at);
 
         if (o->Size < sizeof(OP) || o->Size > j->Bytes - at) {
             R->Bad++;
-            return;
+            break;
         }
-        if (!DoOp(R, o) && R->Bad++ == 0)
-            R->FirstBad = *o;
+        if (o->Kind != OP_PAGEOUT && shown != 0) {
+            const ULONGLONG bytes = o->Kind == OP_COPY || o->Kind == OP_FILL ? (ULONGLONG)o->Rect.DstPitch * o->Rect.DstH : o->Page.Bytes;
+
+            if (o->Dst < shown + R->ShownBytes && o->Dst + bytes > shown)
+                dirty = TRUE;
+        }
+        if (ForChip(R, o, &batch[n])) {
+            from[n++] = o;
+            if (n == AD_BATCH) {
+                ChipRun(R, batch, from, n);
+                n = 0;
+            }
+        } else {
+            ChipRun(R, batch, from, n); /* in the order given */
+            n = 0;
+            R->CpuOps++;
+            if (!DoOp(R, o) && R->Bad++ == 0)
+                R->FirstBad = *o;
+        }
         R->Ops++;
         at += o->Size;
     }
+    ChipRun(R, batch, from, n);
+    if (dirty)
+        (VOID)InterlockedExchange(&R->Dirty, 1);
 }
 
 /* ---- the queue ---- */
@@ -446,6 +540,48 @@ static NTSTATUS APIENTRY RDebugInfo(const HANDLE Adapter, const DXGKARG_COLLECTD
 
 /* ---- the screen ---- */
 
+/* the primary -> the hidden buffer -> the screen; FALSE = the chip is out of use */
+static BOOLEAN ShowByChip(SCREEN *s, ULONG Pa)
+{
+    RENDER *R = s->Render;
+    LARGE_INTEGER f, t0 = KeQueryPerformanceCounter(&f), t1;
+    AD_COPY c;
+    BOOLEAN ok, flip = s->Flip.On && FlipWait(&s->Flip);
+
+    RtlZeroMemory(&c, sizeof(c));
+    c.Src = Pa;
+    c.Dst = flip ? s->Flip.Pa[s->Flip.Front ^ 1] : s->Info.PhysicAddress.LowPart;
+    c.SrcPitch = c.DstPitch = s->Info.Pitch;
+    c.SrcW = c.DstW = s->Info.Width;
+    c.SrcH = c.DstH = s->Info.Height;
+    c.DstRect.right = (LONG)c.DstW;
+    c.DstRect.bottom = (LONG)c.DstH;
+    c.SrcRect = c.Clip = c.DstRect;
+    c.Turn = 1;
+    LockChip(R);
+    ok = AdrenoCan(&c) && AdrenoCopy(&R->Chip, &c, 1);
+    UnlockChip(R);
+    if (!ok)
+        return FALSE;
+    if (flip)
+        FlipShow(&s->Flip);
+    t1 = KeQueryPerformanceCounter(NULL);
+    R->Shows++;
+    R->LongestShowUs = max(R->LongestShowUs, (ULONG)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart));
+    return TRUE;
+}
+
+/* the same by the processor: slow on the tablet, only for the emulator and after a failure of the chip */
+static VOID ShowByCpu(SCREEN *s, const UCHAR *From)
+{
+    if (s->Flip.On && FlipWait(&s->Flip)) {
+        RtlCopyMemory(s->Flip.Buf[s->Flip.Front ^ 1], From, s->FbSize);
+        FlipShow(&s->Flip);
+    } else {
+        RtlCopyMemory(s->Fb, From, s->FbSize);
+    }
+}
+
 /* 60 times a second: the shown picture goes to the panel's memory, then Windows gets its beat */
 static VOID Beat(PVOID Context)
 {
@@ -477,8 +613,11 @@ static VOID Beat(PVOID Context)
         LockScreen(s);
         if (s->Active && s->Fb && s->Visible && pa != 0) {
             from = Seg(R, (ULONGLONG)pa, s->FbSize);
-            if (from)
-                RtlCopyMemory(s->Fb, from, s->FbSize);
+            /* the emulator's small checks also catch what Windows writes without a job: always there */
+            if (from && (InterlockedExchange(&R->Dirty, 0) || !R->HasChip)) {
+                if (!R->Chip.On || !ShowByChip(s, (ULONG)pa))
+                    ShowByCpu(s, from);
+            }
         }
         UnlockScreen(s);
         if (R->VsyncOn) {
@@ -490,6 +629,9 @@ static VOID Beat(PVOID Context)
             R->Vsyncs++;
         }
         if (++count % 300 == 0) {
+            LiveReport(s, STATUS_SUCCESS);
+            if (s->Armed && s->Visible && KeQueryInterruptTime() - s->StartTime > 60 * 10000000ULL)
+                GuardGood(s);
             HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
 
             if (k) {
@@ -502,6 +644,19 @@ static VOID Beat(PVOID Context)
                 RegPut(k, L"FullFlips", R->Flips);
                 RegPut(k, L"FullPreempts", R->Preempts);
                 RegPut(k, L"FullResets", R->Resets);
+                RegPut(k, L"GpuOn", R->Chip.On != 0);
+                RegPut(k, L"GpuWhy", R->Chip.Why);
+                RegPut(k, L"GpuWhyValue", R->Chip.WhyValue);
+                RegPut(k, L"GpuVersion", R->Chip.Version);
+                RegPut(k, L"GpuOps", R->ChipOps);
+                RegPut(k, L"CpuOps", R->CpuOps);
+                RegPut(k, L"GpuBatches", R->Chip.Batches);
+                RegPut(k, L"GpuMs", (ULONG)(R->Chip.SumUs / 1000));
+                RegPut(k, L"GpuLongestUs", R->Chip.LongestUs);
+                RegPut(k, L"GpuIrqs", R->Chip.Irqs);
+                RegPut(k, L"GpuIrqErrors", R->Chip.IrqErrors);
+                RegPut(k, L"GpuShows", R->Shows);
+                RegPut(k, L"GpuLongestShowUs", R->LongestShowUs);
                 RegPut(k, L"FullPagedKB", (ULONG)(R->PagedBytes >> 10));
                 TracePut(k);
                 if (R->Bad != 0) {
@@ -527,6 +682,7 @@ static NTSTATUS APIENTRY RSetAddress(const HANDLE Adapter, const DXGKARG_SETVIDP
     if (A->VidPnSourceId != 0)
         return STATUS_INVALID_PARAMETER;
     (VOID)InterlockedExchange64(&R->Primary, A->PrimaryAddress.QuadPart);
+    (VOID)InterlockedExchange(&R->Dirty, 1);
     R->Flips++;
     return STATUS_SUCCESS;
 }
@@ -565,6 +721,8 @@ static NTSTATUS APIENTRY RQueryAdapterInfo(const HANDLE Adapter, const DXGKARG_Q
         c->MaxAllocationListSlotId = 0xFFFF;
         c->MaxQueuedFlipOnVSync = 1;
         c->FlipCaps.FlipOnVSyncMmIo = 1;
+        c->PresentationCaps.NoScreenToScreenBlt = 1;    /* a copy never reads the picture it writes */
+        c->PresentationCaps.NoOverlapScreenBlt = 1;
         c->SchedulingCaps.MultiEngineAware = 1;
         c->SchedulingCaps.PreemptionAware = 1;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
@@ -1107,13 +1265,96 @@ static VOID RenderStop(SCREEN *s)
         }
     }
     s->Render = NULL;
+    AdrenoStop(&R->Chip);
+    KeFlushQueuedDpcs();                /* a late interrupt message may still be on its way (RDpc) */
+    if (R->Pm4)
+        ExFreePoolWithTag(R->Pm4, R_TAG);
+    if (R->Pfp)
+        ExFreePoolWithTag(R->Pfp, R_TAG);
     if (R->MapVa)
         MmFreeMappingAddress(R->MapVa, R_TAG);
     if (R->Mdl)
         IoFreeMdl(R->Mdl);
+    if (R->Chip.LeftOn)
+        return;                         /* the chip did not stop and may still write: nothing is given back */
     if (R->Mem)
         MmFreeContiguousMemorySpecifyCache(R->Mem, R->Size, MmWriteCombined);
     ExFreePoolWithTag(R, R_TAG);
+}
+
+static DRIVER_INITIALIZATION_DATA g_Shared;     /* the functions of the display-only mode */
+
+/* one microcode file from System32\\drivers, whole and with the right check sum */
+static ULONG *ReadCode(PCWSTR Path, ULONG Bytes, ULONG Crc)
+{
+    UNICODE_STRING n;
+    OBJECT_ATTRIBUTES a;
+    IO_STATUS_BLOCK io;
+    HANDLE h;
+    ULONG *p;
+
+    RtlInitUnicodeString(&n, Path);
+    InitializeObjectAttributes(&a, &n, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &a, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
+                                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0)))
+        return NULL;
+#pragma warning(suppress: 4996)
+    p = ExAllocatePoolWithTag(NonPagedPoolNx, Bytes, R_TAG);
+    if (p && (!NT_SUCCESS(ZwReadFile(h, NULL, NULL, NULL, &io, p, Bytes, NULL, NULL)) || io.Information != Bytes ||
+              AdrenoCrc32((const UCHAR *)p, Bytes) != Crc)) {
+        ExFreePoolWithTag(p, R_TAG);
+        p = NULL;
+    }
+    ZwClose(h);
+    return p;
+}
+
+/* the T550's own screen, as in flip.c: only there may the chip's addresses be touched */
+static BOOLEAN IsTablet(const SCREEN *s)
+{
+    return s->Info.PhysicAddress.QuadPart == 0x8E000000 && s->Info.Width == 768 && s->Info.Height == 1024 && s->Info.Pitch == 3072;
+}
+
+static BOOLEAN StartChip(RENDER *R)
+{
+    if (!R->Pm4)
+        R->Pm4 = ReadCode(L"\\SystemRoot\\System32\\drivers\\t550pm4.bin", AD_PM4_BYTES, AD_PM4_CRC);
+    if (!R->Pfp)
+        R->Pfp = ReadCode(L"\\SystemRoot\\System32\\drivers\\t550pfp.bin", AD_PFP_BYTES, AD_PFP_CRC);
+    if (!R->Pm4 || !R->Pfp) {
+        R->Chip.Why = AD_FILES;
+        return FALSE;
+    }
+    return AdrenoStart(&R->Chip, R->Pm4, R->Pfp);
+}
+
+/* sleep: the chip loses its power and its registers; afterwards it starts anew */
+static NTSTATUS RSetPower(const PVOID Context, ULONG Uid, DEVICE_POWER_STATE State, POWER_ACTION Action)
+{
+    SCREEN *s = Context;
+    RENDER *R = s->Render;
+    NTSTATUS st;
+
+    if (Uid == DISPLAY_ADAPTER_HW_ID && State != PowerDeviceD0 && R && R->HasChip) {
+        st = g_Shared.DxgkDdiSetPowerState(Context, Uid, State, Action);    /* back to buffer 0 */
+        LockChip(R);
+        AdrenoStop(&R->Chip);
+        UnlockChip(R);
+        return st;
+    }
+    if (Uid == DISPLAY_ADAPTER_HW_ID && State == PowerDeviceD0 && R && R->HasChip) {
+        LockChip(R);
+        if (!R->Chip.On && !R->Chip.LeftOn)
+            (VOID)StartChip(R);         /* without it the processor goes on, slowly */
+        UnlockChip(R);
+        (VOID)InterlockedExchange(&R->Dirty, 1);
+    }
+    return g_Shared.DxgkDdiSetPowerState(Context, Uid, State, Action);
+}
+
+BOOLEAN RenderHasChip(SCREEN *s)
+{
+    return s->Render && s->Render->HasChip;
 }
 
 static BOOLEAN HasInterrupt(SCREEN *s)
@@ -1155,6 +1396,7 @@ static NTSTATUS RenderStart(SCREEN *s)
     KeInitializeEvent(&R->Work, SynchronizationEvent, FALSE);
     KeInitializeEvent(&R->Quit, NotificationEvent, FALSE);
     KeInitializeEvent(&R->Idle, NotificationEvent, TRUE);
+    KeInitializeEvent(&R->ChipLock, SynchronizationEvent, TRUE);
     s->Render = R;
     lo.QuadPart = 0;
     hi.QuadPart = 0xFFFFFFFF;
@@ -1172,6 +1414,22 @@ static NTSTATUS RenderStart(SCREEN *s)
     if (!R->Mem || !R->Mdl || !R->MapVa) {
         RenderStop(s);
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    R->ShownBytes = (ULONGLONG)s->Info.Pitch * s->Info.Height;
+    if (IsTablet(s)) {
+        R->HasChip = StartChip(R);
+        if (!R->HasChip) {
+            HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
+
+            if (k) {
+                RegPut(k, L"GpuOn", 0);
+                RegPut(k, L"GpuWhy", R->Chip.Why);
+                RegPut(k, L"GpuWhyValue", R->Chip.WhyValue);
+                ZwClose(k);
+            }
+            RenderStop(s);
+            return STATUS_DEVICE_HARDWARE_ERROR;
+        }
     }
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     for (i = 0; i < 2; i++) {
@@ -1197,6 +1455,7 @@ static NTSTATUS RStartDevice(const PVOID Context, PDXGK_START_INFO Info, PDXGKRN
 
     if (!NT_SUCCESS(st))
         return st;
+    NameUserDriver(s, TRUE);
     st = RenderStart(s);
     {
         HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
@@ -1311,8 +1570,6 @@ static NTSTATUS APIENTRY TControlInterrupt(const HANDLE A, const DXGK_INTERRUPT_
     return T('CINT', (ULONG)B | (ULONG)C << 8, RControlInterrupt(A, B, C));
 }
 
-static DRIVER_INITIALIZATION_DATA g_Shared;     /* the functions of the display-only mode */
-
 static NTSTATUS APIENTRY TCommitVidPn(const HANDLE A, const DXGKARG_COMMITVIDPN *const B)
 {
     return T('CVPN', 0, g_Shared.DxgkDdiCommitVidPn(A, B));
@@ -1343,6 +1600,30 @@ static NTSTATUS APIENTRY TRecommendFunctionalVidPn(const HANDLE A, const DXGKARG
     return T('RFVP', 0, g_Shared.DxgkDdiRecommendFunctionalVidPn(A, B));
 }
 
+/* the chip's interrupt; a line that is not ours stays unanswered */
+static BOOLEAN RInterrupt(const PVOID Context, ULONG Message)
+{
+    SCREEN *s = Context;
+    RENDER *R = s->Render;
+
+    UNREFERENCED_PARAMETER(Message);
+    if (!R || !R->Chip.On || !AdrenoIsr(&R->Chip))
+        return FALSE;
+    (VOID)s->Dxgk.DxgkCbQueueDpc(s->Dxgk.DeviceHandle);
+    return TRUE;
+}
+
+static VOID RDpc(const PVOID Context)
+{
+    SCREEN *s = Context;
+    RENDER *R = s->Render;
+
+    if (R && R->HasChip)
+        AdrenoDpc(&R->Chip);
+    if (s->Started)
+        s->Dxgk.DxgkCbNotifyDpc(s->Dxgk.DeviceHandle);
+}
+
 VOID RenderFill(DRIVER_INITIALIZATION_DATA *d)
 {
     g_Shared = *d;
@@ -1353,6 +1634,9 @@ VOID RenderFill(DRIVER_INITIALIZATION_DATA *d)
     d->DxgkDdiRecommendMonitorModes = TRecommendMonitorModes;
     d->DxgkDdiRecommendFunctionalVidPn = TRecommendFunctionalVidPn;
     d->DxgkDdiStartDevice = RStartDevice;
+    d->DxgkDdiInterruptRoutine = RInterrupt;
+    d->DxgkDdiSetPowerState = RSetPower;
+    d->DxgkDdiDpcRoutine = RDpc;
     d->DxgkDdiStopDevice = RStopDevice;
     d->DxgkDdiRemoveDevice = RRemoveDevice;
     d->DxgkDdiStopDeviceAndReleasePostDisplayOwnership = RStopAndRelease;

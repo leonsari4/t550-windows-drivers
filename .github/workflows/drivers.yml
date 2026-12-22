@@ -80,6 +80,10 @@ jobs:
             $p = "pkg\$d"
             New-Item -ItemType Directory -Force $p | Out-Null
             Copy-Item "out\$d\$d.sys" $p
+            if ($d -eq 't550disp') {     # the graphics chip's microcode belongs to the driver package
+              Copy-Item gpu\a300_pm4.fw "$p\t550pm4.bin"
+              Copy-Item gpu\a300_pfp.fw "$p\t550pfp.bin"
+            }
             $inf = Get-Content "$d\$d.inf" -Raw
             $inf = $inf -replace 'DriverVer\s*=\s*[^\r\n]*', "DriverVer   = $env:DRVDATE,$env:DRVVER"
             $inf = $inf -replace 'KmdfLibraryVersion\s*=\s*[^\r\n]*', "KmdfLibraryVersion = 1.$env:KMDFMINOR"
