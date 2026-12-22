@@ -64,6 +64,8 @@ VOID RegPut(HANDLE Key, PCWSTR Name, ULONG Value)
         (VOID)ZwSetValueKey(Key, &n, 0, REG_DWORD, &Value, sizeof(Value));
 }
 
+BOOLEAN g_Full;
+
 /* FALSE = do not start: Windows' basic display driver has to show the picture */
 static BOOLEAN GuardStart(SCREEN *s)
 {
@@ -83,8 +85,12 @@ static BOOLEAN GuardStart(SCREEN *s)
         ZwClose(k);
         return FALSE;
     }
+    if (g_Full) {                       /* has its own confirmation; a bad start only ends this mode (WantFull) */
+        RegPut(k, L"ArmedBoot", boot);
+        (VOID)ZwFlushKey(k);
+        s->Armed = RegGet(k, L"FullConfirmed") != 0;
     /* right after the installation the change is live: the real test is the next start of Windows */
-    if (RegGet(k, L"InstallBoot") != boot || RegGet(k, L"Confirmed") != 0) {
+    } else if (RegGet(k, L"InstallBoot") != boot || RegGet(k, L"Confirmed") != 0) {
         RegPut(k, L"ArmedBoot", boot);
         (VOID)ZwFlushKey(k);
         s->Armed = RegGet(k, L"Confirmed") != 0;
@@ -1040,10 +1046,12 @@ static BOOLEAN WantFull(VOID)
     BOOLEAN full;
     ULONG armed;
 
-    full = RegGet(k, L"Full") == 1;
+    full = RegGet(k, L"Full") == T550_FULL_ON;
     armed = RegGet(k, L"ArmedBoot");
     if (full && armed != 0 && armed != SharedUserData->BootId) {
-        RegPut(k, L"Full", 2);          /* 2 = switched off after a bad start */
+        RegPut(k, L"Full", T550_FULL_BADSTART);
+        RegPut(k, L"FullConfirmed", 0);
+        RegPut(k, L"FullTold", 0);
         RegPut(k, L"ArmedBoot", 0);
         (VOID)ZwFlushKey(k);
         full = FALSE;
@@ -1057,7 +1065,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     KMDDOD_INITIALIZATION_DATA d;
 
-    if (WantFull()) {
+    g_Full = WantFull();
+    if (g_Full) {
         static DRIVER_INITIALIZATION_DATA f;
 
         f.Version = DXGKDDI_INTERFACE_VERSION;

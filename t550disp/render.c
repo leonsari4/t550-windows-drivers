@@ -25,6 +25,7 @@
 #define DMA_USED        16              /* a buffer without a single byte would not be submitted */
 #define PRIV_BYTES      0x4000
 #define QUEUE           64
+#define THREADS         3
 #define CHUNK           0x10000         /* most bytes per paging order: 16 pages */
 #define ALLOC_MAGIC     0x35354C41
 #define VSYNC_100NS     166667
@@ -129,7 +130,7 @@ typedef struct _RENDER {
     ULONG            LastSubmitted, LastDone, PreemptFence;
     BOOLEAN          PreemptWanted, Busy, Stop, VsyncOn, Halted;
     KEVENT           Work, Quit, Idle;
-    PVOID            Thread[2];
+    PVOID            Thread[THREADS];
     PMDL             Mdl;               /* describes the ordinary pages of one paging order */
     PVOID            MapVa;             /* reserved addresses to map them at */
     /* the screen */
@@ -582,6 +583,98 @@ static VOID ShowByCpu(SCREEN *s, const UCHAR *From)
     }
 }
 
+/* the numbers of this mode for the report */
+static VOID FullReport(RENDER *R, HANDLE k)
+{
+    RegPut(k, L"FullMB", (ULONG)(R->Size >> 20));
+    RegPut(k, L"FullJobs", R->Jobs);
+    RegPut(k, L"FullOps", R->Ops);
+    RegPut(k, L"FullBad", R->Bad);
+    RegPut(k, L"FullLost", R->Lost);
+    RegPut(k, L"FullVsyncs", R->Vsyncs);
+    RegPut(k, L"FullFlips", R->Flips);
+    RegPut(k, L"FullPreempts", R->Preempts);
+    RegPut(k, L"FullResets", R->Resets);
+    RegPut(k, L"GpuOn", R->Chip.On != 0);
+    RegPut(k, L"GpuWhy", R->Chip.Why);
+    RegPut(k, L"GpuWhyValue", R->Chip.WhyValue);
+    RegPut(k, L"GpuVersion", R->Chip.Version);
+    RegPut(k, L"GpuOps", R->ChipOps);
+    RegPut(k, L"CpuOps", R->CpuOps);
+    RegPut(k, L"GpuBatches", R->Chip.Batches);
+    RegPut(k, L"GpuMs", (ULONG)(R->Chip.SumUs / 1000));
+    RegPut(k, L"GpuLongestUs", R->Chip.LongestUs);
+    RegPut(k, L"GpuIrqs", R->Chip.Irqs);
+    RegPut(k, L"GpuIrqErrors", R->Chip.IrqErrors);
+    RegPut(k, L"GpuShows", R->Shows);
+    RegPut(k, L"GpuLongestShowUs", R->LongestShowUs);
+    RegPut(k, L"FullPagedKB", (ULONG)(R->PagedBytes >> 10));
+    TracePut(k);
+    if (R->Bad != 0) {
+        UNICODE_STRING v;
+
+        RtlInitUnicodeString(&v, L"FullFirstBad");
+        (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->FirstBad, sizeof(R->FirstBad));
+    }
+}
+
+/*
+ * The same on the SD card: after a start with a black picture the report is only made in the next start of Windows.
+ * Not often, and written out at once.
+ */
+static VOID SaveLast(SCREEN *s, NTSTATUS Status, ULONG Seconds)
+{
+    HANDLE k = RegOpen(REG_BASE L"\\" T550_DISP_LAST, REG_OPTION_NON_VOLATILE);
+
+    if (!k)
+        return;
+    RegPut(k, L"Boot", SharedUserData->BootId);
+    RegPut(k, L"Seconds", Seconds);
+    RegPut(k, L"Status", (ULONG)Status);
+    RegPut(k, L"Active", s->Active);
+    RegPut(k, L"Visible", s->Visible);
+    RegPut(k, L"Rotation", (ULONG)s->Rotation);
+    RegPut(k, L"FlipOn", s->Flip.On);
+    RegPut(k, L"FlipWhy", s->Flip.Why);
+    RegPut(k, L"Flips", s->Flip.Flips);
+    if (s->Render)
+        FullReport(s->Render, k);
+    (VOID)ZwFlushKey(k);
+    ZwClose(k);
+}
+
+/* every 5 seconds the numbers for the app; a thread of its own, because the SD card can be slow */
+static VOID Saver(PVOID Context)
+{
+    SCREEN *s = Context;
+    RENDER *R = s->Render;
+    LARGE_INTEGER t;
+    ULONG five = 0;
+    HANDLE k;
+
+    t.QuadPart = -5 * 10000000LL;
+    while (KeWaitForSingleObject(&R->Quit, Executive, KernelMode, FALSE, &t) == STATUS_TIMEOUT) {
+        five++;
+        LiveReport(s, STATUS_SUCCESS);
+        k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
+        if (k) {
+            FullReport(R, k);
+            ZwClose(k);
+        }
+        if (s->Armed && s->Visible && KeQueryInterruptTime() - s->StartTime > 60 * 10000000ULL)
+            GuardGood(s);
+        if (five == 1 || five == 3 || five == 6 || five == 12 || five == 24 || five == 48 || five % 360 == 0)
+            SaveLast(s, STATUS_SUCCESS, five * 5);
+    }
+    SaveLast(s, STATUS_SUCCESS, five * 5);
+    k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
+    if (k) {
+        RegPut(k, L"FullOn", 0);
+        ZwClose(k);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
 /* 60 times a second: the shown picture goes to the panel's memory, then Windows gets its beat */
 static VOID Beat(PVOID Context)
 {
@@ -589,7 +682,6 @@ static VOID Beat(PVOID Context)
     RENDER *R = s->Render;
     EXT_SET_PARAMETERS sp;
     PEX_TIMER timer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
-    ULONG count = 0;
 
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 1);
     if (timer) {
@@ -627,46 +719,6 @@ static VOID Beat(PVOID Context)
             n.d.CrtcVsync.PhysicalAddress.QuadPart = pa;
             Notify(&n);
             R->Vsyncs++;
-        }
-        if (++count % 300 == 0) {
-            LiveReport(s, STATUS_SUCCESS);
-            if (s->Armed && s->Visible && KeQueryInterruptTime() - s->StartTime > 60 * 10000000ULL)
-                GuardGood(s);
-            HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
-
-            if (k) {
-                RegPut(k, L"FullMB", (ULONG)(R->Size >> 20));
-                RegPut(k, L"FullJobs", R->Jobs);
-                RegPut(k, L"FullOps", R->Ops);
-                RegPut(k, L"FullBad", R->Bad);
-                RegPut(k, L"FullLost", R->Lost);
-                RegPut(k, L"FullVsyncs", R->Vsyncs);
-                RegPut(k, L"FullFlips", R->Flips);
-                RegPut(k, L"FullPreempts", R->Preempts);
-                RegPut(k, L"FullResets", R->Resets);
-                RegPut(k, L"GpuOn", R->Chip.On != 0);
-                RegPut(k, L"GpuWhy", R->Chip.Why);
-                RegPut(k, L"GpuWhyValue", R->Chip.WhyValue);
-                RegPut(k, L"GpuVersion", R->Chip.Version);
-                RegPut(k, L"GpuOps", R->ChipOps);
-                RegPut(k, L"CpuOps", R->CpuOps);
-                RegPut(k, L"GpuBatches", R->Chip.Batches);
-                RegPut(k, L"GpuMs", (ULONG)(R->Chip.SumUs / 1000));
-                RegPut(k, L"GpuLongestUs", R->Chip.LongestUs);
-                RegPut(k, L"GpuIrqs", R->Chip.Irqs);
-                RegPut(k, L"GpuIrqErrors", R->Chip.IrqErrors);
-                RegPut(k, L"GpuShows", R->Shows);
-                RegPut(k, L"GpuLongestShowUs", R->LongestShowUs);
-                RegPut(k, L"FullPagedKB", (ULONG)(R->PagedBytes >> 10));
-                TracePut(k);
-                if (R->Bad != 0) {
-                    UNICODE_STRING v;
-
-                    RtlInitUnicodeString(&v, L"FullFirstBad");
-                    (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->FirstBad, sizeof(R->FirstBad));
-                }
-                ZwClose(k);
-            }
         }
     }
     if (timer)
@@ -1258,7 +1310,7 @@ static VOID RenderStop(SCREEN *s)
     KeReleaseInStackQueuedSpinLock(&q);
     (VOID)KeSetEvent(&R->Work, IO_NO_INCREMENT, FALSE);
     (VOID)KeSetEvent(&R->Quit, IO_NO_INCREMENT, FALSE);
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < THREADS; i++) {
         if (R->Thread[i]) {
             (VOID)KeWaitForSingleObject(R->Thread[i], Executive, KernelMode, FALSE, NULL);
             ObDereferenceObject(R->Thread[i]);
@@ -1379,7 +1431,7 @@ static BOOLEAN HasInterrupt(SCREEN *s)
 static NTSTATUS RenderStart(SCREEN *s)
 {
     static const ULONG mb[] = {128, 96, 64, 48, 32};
-    KSTART_ROUTINE *const run[2] = {Worker, Beat};
+    KSTART_ROUTINE *const run[THREADS] = {Worker, Beat, Saver};
     PHYSICAL_ADDRESS lo, hi, any;
     OBJECT_ATTRIBUTES oa;
     RENDER *R;
@@ -1427,12 +1479,13 @@ static NTSTATUS RenderStart(SCREEN *s)
                 RegPut(k, L"GpuWhyValue", R->Chip.WhyValue);
                 ZwClose(k);
             }
+            SaveLast(s, STATUS_DEVICE_HARDWARE_ERROR, 0);
             RenderStop(s);
             return STATUS_DEVICE_HARDWARE_ERROR;
         }
     }
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < THREADS; i++) {
         HANDLE h;
         NTSTATUS st = PsCreateSystemThread(&h, THREAD_ALL_ACCESS, &oa, NULL, NULL, run[i], s);
 
@@ -1462,11 +1515,26 @@ static NTSTATUS RStartDevice(const PVOID Context, PDXGK_START_INFO Info, PDXGKRN
 
         if (k) {
             RegPut(k, L"FullStatus", (ULONG)st);
+            RegPut(k, L"FullOn", NT_SUCCESS(st));
             ZwClose(k);
         }
     }
-    if (!NT_SUCCESS(st))
+    if (NT_SUCCESS(st)) {
+        SaveLast(s, st, 0);
+    } else {
+        /* the next start is a normal one again: this one has no picture of ours, so there is nothing to confirm */
+        HANDLE k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
+
+        if (k) {
+            RegPut(k, L"Full", T550_FULL_NOSTART);
+            RegPut(k, L"FullConfirmed", 0);
+            RegPut(k, L"FullTold", 0);
+            RegPut(k, L"ArmedBoot", 0);
+            (VOID)ZwFlushKey(k);
+            ZwClose(k);
+        }
         (VOID)DispStopDevice(Context);
+    }
     return st;
 }
 

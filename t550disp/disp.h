@@ -59,6 +59,9 @@ VOID   UnlockScreen(SCREEN *s);
 /* the registry entry that a full driver must have and a display-only one should not (disp.c) */
 VOID   NameUserDriver(SCREEN *s, BOOLEAN Full);
 
+/* TRUE = this start of Windows runs the full mode */
+extern BOOLEAN g_Full;
+
 /* used by both modes */
 DXGKDDI_START_DEVICE                                DispStartDevice;
 DXGKDDI_STOP_DEVICE                                 DispStopDevice;

@@ -877,7 +877,7 @@ static DWORD DispGet(const wchar_t *Name)
 static DWORD InstallDisp(const wchar_t *Inf)
 {
     typedef BOOL (WINAPI *PFN_UPDATE)(HWND, LPCWSTR, LPCWSTR, DWORD, PBOOL);
-    static const wchar_t *zero[] = {L"ArmedBoot", L"Confirmed", L"Blocked"};
+    static const wchar_t *zero[] = {L"ArmedBoot", L"Confirmed", L"Blocked", L"Full", L"FullConfirmed"};
     HMODULE    nd = LoadLibraryExW(L"newdev.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     PFN_UPDATE update = nd != NULL ? (PFN_UPDATE)(void *)GetProcAddress(nd, "UpdateDriverForPlugAndPlayDevicesW") : NULL;
     DWORD      boot = *(volatile const DWORD *)(ULONG_PTR)0x7FFE02C4;     /* KUSER_SHARED_DATA.BootId */
