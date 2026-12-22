@@ -19,10 +19,10 @@
  * touch then wakes it like any other input.  When the driver stops, the
  * screen is always turned back on.
  *
- * The power chip restarts the tablet by itself when the power key is held
- * for its "S1 + S2" time.  That forced restart is the way out of a frozen
- * Windows: the driver only reads its time (shown in the status) and never
- * changes it.  A short press acts when the key is let go, so that a hold
+ * The power chip can restart the tablet by itself when the power key, or
+ * Power and Volume Down together, are held for its "S1 + S2" time.  That is
+ * the way out of a frozen Windows: the driver only reads both settings
+ * (shown in the status) and never changes them.  A short press acts when the key is let go, so that a hold
  * can do something else.  While the user has the screen off, the power key
  * and Home always turn it on first, whatever they are set to.
  */
@@ -48,8 +48,8 @@ DEFINE_GUID(T550_GUID_CONSOLE_DISPLAY_STATE, 0x6fe69556, 0x704a, 0x47a0, 0x8f, 0
 #define PON_RESIN       0x02
 #define PON_S1_TIMER    0x40        /* KPDPWR_N_RESET_S1_TIMER, read only here */
 #define PON_S2_TIMER    0x41
-#define PON_S2_CNTL     0x42
 #define PON_S2_CNTL2    0x43        /* bit 7: forced restart on */
+#define PON_COMBO       8           /* the same four registers for Power + Volume Down held together */
 
 #define POLL_US         20000
 #define COVER_STABLE    4           /* samples (about 100 ms) */
@@ -163,6 +163,8 @@ typedef struct _KEYS {
     ULONG            PkHoldMs, PkLongMs;
     ULONG            ResetMs;                   /* power chip's forced restart: S1 + S2, 0 = off or unknown */
     BOOLEAN          ResetKnown;
+    ULONG            ComboMs;                   /* the same for Power + Volume Down */
+    BOOLEAN          ComboKnown;
 } KEYS, *PKEYS;
 
 #define BIT_VOLUP   0x01
@@ -487,21 +489,30 @@ static VOID PkTick(PKEYS K, BOOLEAN Pressed, BOOLEAN Released, BOOLEAN Held)
 }
 
 /* reads (never writes) the power chip's forced-restart setting */
-static VOID PkReadReset(PKEYS K)
+static BOOLEAN PkReadOne(PKEYS K, UCHAR Off, const CHAR *Name, ULONG *Ms)
 {
     static const USHORT s1[16] = {0, 32, 56, 80, 138, 184, 272, 408, 608, 904, 1352, 2048, 3072, 4480, 6720, 10256};
     static const USHORT s2[8] = {0, 10, 50, 100, 250, 500, 1000, 2000};
     UCHAR t1 = 0, t2 = 0, c2 = 0;
+    ULONG ms;
 
-    if (!K->PonOk || !NT_SUCCESS(T550SpmiRead(&K->Pon, PON_S1_TIMER, &t1)) ||
-        !NT_SUCCESS(T550SpmiRead(&K->Pon, PON_S2_TIMER, &t2)) || !NT_SUCCESS(T550SpmiRead(&K->Pon, PON_S2_CNTL2, &c2))) {
-        T550Log(&K->Log, "power key: forced restart time not readable");
-        return;
+    if (!K->PonOk || !NT_SUCCESS(T550SpmiRead(&K->Pon, (UCHAR)(PON_S1_TIMER + Off), &t1)) ||
+        !NT_SUCCESS(T550SpmiRead(&K->Pon, (UCHAR)(PON_S2_TIMER + Off), &t2)) ||
+        !NT_SUCCESS(T550SpmiRead(&K->Pon, (UCHAR)(PON_S2_CNTL2 + Off), &c2))) {
+        T550Log(&K->Log, "%s: forced restart time not readable", Name);
+        return FALSE;
     }
-    K->ResetKnown = TRUE;
-    K->ResetMs = (c2 & 0x80) ? (ULONG)s1[t1 & 0x0F] + s2[t2 & 0x07] : 0;
-    T550Log(&K->Log, "power key: forced restart %s, S1 %02x S2 %02x ctl2 %02x = %u ms", (c2 & 0x80) ? "on" : "OFF", t1, t2,
-            c2, (ULONG)s1[t1 & 0x0F] + s2[t2 & 0x07]);
+    ms = (ULONG)s1[t1 & 0x0F] + s2[t2 & 0x07];
+    *Ms = (c2 & 0x80) ? ms : 0;
+    T550Log(&K->Log, "%s: forced restart %s, S1 %02x S2 %02x ctl2 %02x = %u ms", Name, (c2 & 0x80) ? "on" : "OFF", t1, t2,
+            c2, ms);
+    return TRUE;
+}
+
+static VOID PkReadReset(PKEYS K)
+{
+    K->ResetKnown = PkReadOne(K, 0, "power key", &K->ResetMs);
+    K->ComboKnown = PkReadOne(K, PON_COMBO, "power + volume down", &K->ComboMs);
 }
 
 static VOID KeysTick(PVOID Context)
@@ -874,6 +885,11 @@ static VOID KeysIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                          K->ResetMs ? "after holding the power key " : "OFF in the power chip, ", K->ResetMs);
             } else {
                 T550Text(&t, "Forced restart : unknown (power chip not readable)\r\n");
+            }
+            if (K->ComboKnown) {
+                T550Text(&t, "Restart keys   : Power + Volume Down %s%u ms\r\n", K->ComboMs ? "after " : "OFF, ", K->ComboMs);
+            } else {
+                T550Text(&t, "Restart keys   : unknown (power chip not readable)\r\n");
             }
             KeReleaseGuardedMutex(&K->Lock);
             T550Text(&t, "\r\nLog:\r\n");

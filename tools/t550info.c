@@ -1350,7 +1350,8 @@ static BOOL DispState(wchar_t *Out, size_t Len);
 static void ApDispButtons(void)
 {
     static const wchar_t *live[] = {L"Boot", L"Status", L"Running", L"Width", L"Height", L"Pitch", L"Format", L"Address",
-                                    L"Rotation", L"Presents", L"CopyMs", L"CopyKPixels", L"LongestUs"};
+                                    L"Rotation", L"Presents", L"CopyMs", L"CopyKPixels", L"LongestUs", L"FlipOn",
+                                    L"FlipWhy", L"RefreshUs", L"Flips", L"WaitMs", L"LongestWaitUs"};
     wchar_t t[600];
     ULONG   i;
 
@@ -1362,6 +1363,13 @@ static void ApDispButtons(void)
     Ap("Screen numbers :");
     for (i = 0; i < ARRAYSIZE(live); i++) {
         Ap(" %s=%lu", Narrow(live[i]), DispGet(live[i], TRUE));
+    }
+    Ap("\r\nDisplay unit   :");
+    for (i = 0; i < 12; i++) {
+        wchar_t name[8];
+
+        swprintf(name, ARRAYSIZE(name), L"Reg%02lu", i);
+        Ap(" %08lx", DispGet(name, TRUE));
     }
     Ap("\r\n");
     for (i = 0; i < T550_BTN_COUNT; i++) {
@@ -2894,7 +2902,18 @@ static BOOL DispState(wchar_t *Out, size_t Len)
         return FALSE;
     }
     if (d->Running) {
-        swprintf(Out, Len, L"Now: the T550 screen driver, %lu pictures so far.%s", DispGet(L"Presents", TRUE),
+        static const wchar_t *why[] = {L"", L"other screen", L"no free memory", L"no access", L"display clocks off",
+                                       L"display set up differently", L"the test swap failed", L"a swap failed later",
+                                       L"switched off"};
+        DWORD   w = DispGet(L"FlipWhy", TRUE), us = DispGet(L"RefreshUs", TRUE);
+        wchar_t tear[96];
+
+        if (DispGet(L"FlipOn", TRUE) && us != 0) {
+            swprintf(tear, ARRAYSIZE(tear), L"tear-free at %lu.%lu Hz", 1000000 / us, 10000000 / us % 10);
+        } else {
+            swprintf(tear, ARRAYSIZE(tear), L"not tear-free: %s", w < ARRAYSIZE(why) ? why[w] : L"?");
+        }
+        swprintf(Out, Len, L"Now: the T550 screen driver, %s, %lu pictures so far.%s", tear, DispGet(L"Presents", TRUE),
                  blocked ? L" From the next start on: Microsoft's basic screen driver." :
                  DispGet(L"Confirmed", FALSE) ? L"" : L" You have not confirmed yet that it works.");
     } else if (blocked == T550_DISP_BLK_GUARD) {
@@ -2911,8 +2930,7 @@ static BOOL DispState(wchar_t *Out, size_t Len)
 
 static void LiveTexts(void)
 {
-    wchar_t     t[512];
-    const char *v;
+    wchar_t t[512];
 
     if (g_DispNow == NULL) {
         return;
@@ -2921,17 +2939,22 @@ static void LiveTexts(void)
     SetText(g_DispNow, t);
     SetText(g_DispSw, DispGet(L"Blocked", FALSE) ? L"Use the T550 screen driver from the next start on"
                                                  : L"Use Microsoft's screen driver from the next start on");
-    v = g_Drv[D_KEYS].Running ? Val(g_Rep[D_KEYS], "Forced restart") : NULL;
-    if (v != NULL && strncmp(v, "after holding the power key ", 28) == 0) {
-        ULONG ms = strtoul(v + 28, NULL, 10);
+    {
+        const char *one = g_Drv[D_KEYS].Running ? Val(g_Rep[D_KEYS], "Forced restart") : NULL;
+        const char *two = g_Drv[D_KEYS].Running ? Val(g_Rep[D_KEYS], "Restart keys") : NULL;
+        wchar_t     how[96];
 
-        swprintf(t, ARRAYSIZE(t), L"Holding the power key for about %lu seconds always restarts the tablet: the power chip "
-                                  L"does that by itself, it is the way out of a freeze and cannot be changed here. While the "
-                                  L"screen is off, Power and Home always turn it on first.", (ms + 500) / 1000);
-    } else {
-        wcscpy_s(t, ARRAYSIZE(t), L"Holding the power key much longer restarts the tablet: the power chip does that by itself, "
-                                  L"it is the way out of a freeze and cannot be changed here. While the screen is off, Power "
-                                  L"and Home always turn it on first.");
+        if (one != NULL && strncmp(one, "after holding the power key ", 28) == 0) {
+            swprintf(how, ARRAYSIZE(how), L"hold the power key for about %lu seconds", strtoul(one + 28, NULL, 10) / 1000 + 1);
+        } else if (two != NULL && strncmp(two, "Power + Volume Down after ", 26) == 0) {
+            swprintf(how, ARRAYSIZE(how), L"hold Power and Volume Down together for about %lu seconds",
+                     strtoul(two + 26, NULL, 10) / 1000 + 1);
+        } else {
+            wcscpy_s(how, ARRAYSIZE(how), L"hold Power and Volume Down together for at least 10 seconds");
+        }
+        swprintf(t, ARRAYSIZE(t), L"If Windows is frozen: %s. The power chip then restarts the tablet by itself; these "
+                                  L"drivers never change that. While the screen is off, Power and Home always turn it on "
+                                  L"first.", how);
     }
     SetText(g_BtnNote, t);
 }
@@ -3378,7 +3401,7 @@ static void SwitchDisp(void)
     MessageBoxW(g_Wnd, !ok ? L"The setting could not be stored." :
                 DispGet(L"Blocked", FALSE) ? L"From the next start on, Windows uses Microsoft's basic screen driver." :
                 L"The next start uses the T550 screen driver and asks if you see the picture. If the screen stays black: "
-                L"hold the power button until the tablet restarts. That start uses Microsoft's driver again.",
+                L"hold Power and Volume Down together until the tablet restarts. That start uses Microsoft's driver again.",
                 L"T550 Drivers - screen driver", ok ? MB_ICONINFORMATION : MB_ICONWARNING);
 }
 
@@ -3486,10 +3509,14 @@ static void OnCommand(int Id, int Code)
         }
         break;
     case IDC_GPUTEST:
-        if (MessageBoxW(g_Wnd, L"This switches the graphics chip on for a moment, loads its microcode and lets it run a "
+        if (g_Drv[D_DISP].Running && !g_Drv[D_DISP].Other) {
+            MessageBoxW(g_Wnd, L"The GPU test draws on the screen by itself, which does not go together with the T550 screen "
+                        L"driver yet.\n\nTo run it: Settings > Graphics > \"Use Microsoft's screen driver from the next "
+                        L"start on\", restart, and run the test.", L"T550 Drivers - GPU test", MB_ICONINFORMATION);
+        } else if (MessageBoxW(g_Wnd, L"This switches the graphics chip on for a moment, loads its microcode and lets it run a "
                         L"few commands. At the end your screen moves for 4 seconds: that is the graphics chip "
-                        L"drawing. It does not make anything faster yet.\n\nThe tablet may freeze. Save your work first. If it freezes, hold the "
-                        L"power button until it restarts, then save a report here: it shows where the test "
+                        L"drawing. It does not make anything faster yet.\n\nThe tablet may freeze. Save your work first. If it freezes, hold "
+                        L"Power and Volume Down until it restarts, then save a report here: it shows where the test "
                         L"stopped.\n\nRun the test now?", L"T550 Drivers - GPU test",
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES &&
             RunGpuTest()) {

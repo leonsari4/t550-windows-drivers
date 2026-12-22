@@ -75,7 +75,7 @@ administrator rights).
 "Test the GPU" (Settings > Help) switches the graphics chip on for a moment,
 loads its microcode (folder "gpu", by Qualcomm, see LICENSE.qcom.txt there)
 and lets it run a few commands. It makes nothing faster yet. The tablet may freeze: save
-your work first. If it freezes, hold the power button until it restarts and
+your work first. If it freezes, hold Power and Volume Down until it restarts and
 save a report; it shows where the test stopped.
 
 If the screen rotates the wrong way, pick another "Rotation fix" entry
@@ -100,9 +100,9 @@ page..." opens what you enter, without administrator rights.
   - The hold time of the power key is 1 to 4 seconds (1.5 at first), the
     long hold 5 to 7 seconds (it does nothing at first).
   - While the screen is off, Power and Home always turn it on first.
-  - Holding the power key much longer restarts the tablet. The power chip
-    does that by itself; no setting changes it. It is the way out when
-    Windows is frozen.
+  - If Windows is frozen: hold Power and Volume Down together for about 10
+    seconds. The power chip then restarts the tablet by itself; no setting
+    changes that. The app shows the time that is set in your tablet.
   - "Reset buttons to defaults" puts everything back.
   - Programs, shut down, restart and "slide to shut down" need the T550
     Drivers app to be installed (its helper runs them).
@@ -112,13 +112,16 @@ GPU driver (work in progress)
 -----------------------------
 The first part of the graphics driver: it shows the Windows picture in
 place of Microsoft's basic screen driver. The processor still copies the
-picture, so do not expect more speed yet. It is only installed when you
-tick it.
+picture, so do not expect more speed yet. New: tear-free pictures. The
+driver prepares every new picture out of sight, and the display unit
+swaps it in between two refreshes. If a check at the start finds anything
+unexpected, the driver goes on without this. It is only installed when you
+tick it. The GPU test in Settings > Help needs Microsoft's screen driver.
   - At the first start with it, a window asks if the picture looks right.
     Yes keeps it. No, or no answer, and the next start uses Microsoft's
     screen driver again.
-  - If the screen stays black: hold the power button until the tablet
-    restarts. That start uses Microsoft's driver.
+  - If the screen stays black: hold Power and Volume Down together until
+    the tablet restarts. That start uses Microsoft's driver.
   - If even that does not help: hold Volume Up while Windows starts (from
     the Windows logo on); then no T550 driver loads.
   - While it is switched off this way, Windows may not turn the screen

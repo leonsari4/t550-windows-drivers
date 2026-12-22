@@ -1192,8 +1192,8 @@ static DWORD WINAPI InstallWorker(LPVOID Param)
              g_Sel[COMP_APP] ? L" Then open \"T550 Drivers\" from the Start menu or the desktop: it shows what every "
                                L"driver is doing and has their settings." : L"",
              (i >= 0 && g_Sel[i] && g_Dev[i])
-                 ? L"\n\nNew screen driver: after the restart Windows asks if you see the picture. If the screen stays "
-                   L"black, hold the power button until the tablet restarts; that start uses Microsoft's driver again."
+                 ? L"\n\nGPU driver: after the restart Windows asks if you see the picture. If the screen stays "
+                   L"black, hold Power and Volume Down together until the tablet restarts; that start uses Microsoft's driver again."
                  : L"",
              g_LogPath);
     swprintf(inf, MAX_PATH, L"%s\\t550info.exe", g_Dir);

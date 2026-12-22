@@ -11,7 +11,10 @@
  * driver does not load and Windows keeps its basic display driver.
  *
  * WORK IN PROGRESS: this is the first stage of the GPU driver. The processor still copies the
- * picture, as Microsoft's basic driver does; the graphics chip joins in later versions.
+ * picture, as Microsoft's basic driver does; the graphics chip joins in later versions. The
+ * pictures are tear-free where flip.c can swap two buffers: every new picture is put together in
+ * ordinary memory (Shadow), copied to the buffer that is not shown and swapped in at the next
+ * refresh of the panel.
  *
  * Way back (T550_DISP_REG): every start is marked in the registry until it is known to be good.
  * If a mark of an earlier start is still there, this driver refuses to start and Windows shows
@@ -25,10 +28,18 @@
 #include <d3dkmddi.h>
 #include <dispmprt.h>
 #include "../common/t550ioctl.h"
+#include "flip.h"
 
 #define T550_TAG   'sD5T'
 #define VIEWS      1
 #define CHILDREN   1
+#define MAX_RECTS  16
+
+/* parts of the screen; too many of them become the whole screen */
+typedef struct _PARTS {
+    ULONG N;
+    RECT  R[MAX_RECTS];
+} PARTS;
 
 typedef struct _SCREEN {
     PDEVICE_OBJECT           Pdo;
@@ -47,6 +58,10 @@ typedef struct _SCREEN {
     ULONGLONG                CopyTicks;     /* time spent in them and the pixels copied */
     ULONGLONG                CopyPixels;
     ULONG                    LongestUs;
+    KEVENT                   Lock;          /* pictures, mapping and swapping: one at a time */
+    FLIP                     Flip;
+    UCHAR                   *Shadow;        /* the whole screen in ordinary memory, only while swapping */
+    PARTS                    Stale;         /* what the hidden buffer still misses */
     BOOLEAN                  Armed;         /* confirmed driver: take the mark away after a minute */
 } SCREEN;
 
@@ -156,14 +171,48 @@ static VOID LiveReport(SCREEN *s, NTSTATUS Status)
     RegPut(k, L"CopyMs", (ULONG)(s->CopyTicks * 1000 / f.QuadPart));
     RegPut(k, L"CopyKPixels", (ULONG)(s->CopyPixels / 1000));
     RegPut(k, L"LongestUs", s->LongestUs);
+    RegPut(k, L"FlipOn", s->Flip.On);
+    RegPut(k, L"FlipWhy", s->Flip.Why);
+    RegPut(k, L"RefreshUs", s->Flip.RefreshUs);
+    RegPut(k, L"Flips", s->Flip.Flips);
+    RegPut(k, L"WaitMs", (ULONG)(s->Flip.WaitUs / 1000));
+    RegPut(k, L"LongestWaitUs", s->Flip.LongestWaitUs);
+    {
+        WCHAR name[] = L"Reg00";
+        ULONG i;
+
+        for (i = 0; i < FLIP_NREG; i++) {
+            name[3] = (WCHAR)(L'0' + i / 10);
+            name[4] = (WCHAR)(L'0' + i % 10);
+            RegPut(k, name, s->Flip.Reg[i]);
+        }
+    }
     ZwClose(k);
 }
 
 /* ---------- picture memory ---------- */
 
+static VOID LockScreen(SCREEN *s)
+{
+    KeEnterCriticalRegion();
+    (VOID)KeWaitForSingleObject(&s->Lock, Executive, KernelMode, FALSE, NULL);
+}
+
+static VOID UnlockScreen(SCREEN *s)
+{
+    (VOID)KeSetEvent(&s->Lock, IO_NO_INCREMENT, FALSE);
+    KeLeaveCriticalRegion();
+}
+
+/* the functions up to CopyRect32: with the lock held */
 static VOID UnmapScreen(SCREEN *s)
 {
     s->Active = FALSE;
+    FlipStop(&s->Flip);
+    if (s->Shadow) {
+        ExFreePoolWithTag(s->Shadow, T550_TAG);
+        s->Shadow = NULL;
+    }
     if (s->Fb) {
         MmUnmapIoSpace(s->Fb, s->FbSize);
         s->Fb = NULL;
@@ -172,21 +221,118 @@ static VOID UnmapScreen(SCREEN *s)
 
 static NTSTATUS MapScreen(SCREEN *s)
 {
+    HANDLE k;
+    ULONG off;
+
     if (s->Fb)
         return STATUS_SUCCESS;
     s->FbSize = (SIZE_T)s->Info.Pitch * s->Info.Height;
     s->Fb = MmMapIoSpaceEx(s->Info.PhysicAddress, s->FbSize, PAGE_READWRITE | PAGE_WRITECOMBINE);
     if (!s->Fb)
-        s->Fb = MmMapIoSpaceEx(s->Info.PhysicAddress, s->FbSize, PAGE_READWRITE | PAGE_NOCACHE);
-    return s->Fb ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
+    off = RegGet(k, L"NoFlip");
+    if (k)
+        ZwClose(k);
+#pragma warning(suppress: 4996)
+    s->Shadow = off ? NULL : ExAllocatePoolWithTag(NonPagedPoolNx, s->FbSize, T550_TAG);
+    if (s->Shadow) {
+        FlipStart(&s->Flip, s->Fb, (ULONGLONG)s->Info.PhysicAddress.QuadPart, s->Info.Width, s->Info.Height,
+                  s->Info.Pitch);
+    } else {
+        RtlZeroMemory(&s->Flip, sizeof(s->Flip));
+        s->Flip.Why = off ? FLIP_USER : FLIP_MAP;
+    }
+    if (!s->Flip.On && s->Shadow) {
+        ExFreePoolWithTag(s->Shadow, T550_TAG);
+        s->Shadow = NULL;
+    }
+    s->Stale.N = 0;
+    return STATUS_SUCCESS;
+}
+
+/* the picture memory that is on the screen */
+static UCHAR *Shown(SCREEN *s)
+{
+    return s->Flip.On ? s->Flip.Buf[s->Flip.Front] : s->Fb;
 }
 
 static VOID Black(SCREEN *s)
 {
-    if (s->Fb)
-        RtlZeroMemory(s->Fb, s->FbSize);
+    if (!s->Fb)
+        return;
+    if (s->Flip.On) {
+        RtlZeroMemory(s->Shadow, s->FbSize);
+        RtlZeroMemory(s->Flip.Buf[1], s->FbSize);
+    }
+    RtlZeroMemory(s->Fb, s->FbSize);
+    s->Stale.N = 0;
 }
 
+static VOID AddPart(SCREEN *s, PARTS *p, const RECT *r)
+{
+    if (p->N < MAX_RECTS) {
+        p->R[p->N++] = *r;
+    } else {
+        p->N = 1;
+        p->R[0].left = p->R[0].top = 0;
+        p->R[0].right = (LONG)s->Info.Width;
+        p->R[0].bottom = (LONG)s->Info.Height;
+    }
+}
+
+static VOID FromShadow(SCREEN *s, UCHAR *To, const PARTS *p)
+{
+    ULONG i;
+    LONG y;
+
+    for (i = 0; i < p->N; i++) {
+        const RECT *r = &p->R[i];
+
+        for (y = r->top; y < r->bottom; y++) {
+            SIZE_T at = (SIZE_T)y * s->Info.Pitch + (SIZE_T)r->left * 4;
+
+            RtlCopyMemory(To + at, s->Shadow + at, (SIZE_T)(r->right - r->left) * 4);
+        }
+    }
+}
+
+/* Shadow holds the new picture, New = what changed in it */
+static VOID ShowShadow(SCREEN *s, const PARTS *New)
+{
+    PARTS all;
+
+    if (New->N == 0)
+        return;
+    if (!FlipWait(&s->Flip)) {          /* the display unit did not follow: go on with one buffer */
+        all.N = MAX_RECTS;
+        AddPart(s, &all, &New->R[0]);   /* = the whole screen */
+        FromShadow(s, s->Fb, &all);
+        return;
+    }
+    FromShadow(s, s->Flip.Buf[s->Flip.Front ^ 1], &s->Stale);
+    FromShadow(s, s->Flip.Buf[s->Flip.Front ^ 1], New);
+    FlipShow(&s->Flip);
+    s->Stale = *New;
+}
+
+/* before sleep or hibernation: after it the firmware shows buffer 0 */
+static VOID ShowFirst(SCREEN *s)
+{
+    PARTS all;
+
+    if (!s->Flip.On || s->Flip.Front == 0)
+        return;
+    all.N = 1;
+    all.R[0].left = all.R[0].top = 0;
+    all.R[0].right = (LONG)s->Info.Width;
+    all.R[0].bottom = (LONG)s->Info.Height;
+    ShowShadow(s, &all);
+    if (s->Flip.On)
+        (VOID)FlipWait(&s->Flip);
+}
+
+/* end of the picture memory part */
 static BOOLEAN Sideways(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION r)
 {
     return r == D3DKMDT_VPPR_ROTATE90 || r == D3DKMDT_VPPR_ROTATE270;
@@ -200,8 +346,8 @@ static BOOLEAN Sideways(D3DKMDT_VIDPN_PRESENT_PATH_ROTATION r)
  * write-combined memory is slow with scattered writes. 90/270 go in 16x16 tiles so
  * that each loaded cache line of the desktop is used completely.
  */
-static VOID CopyRect32(SCREEN *s, const UCHAR *src, LONG pitch, const RECT *in,
-                       D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot)
+static VOID CopyRect32(SCREEN *s, UCHAR *to, const UCHAR *src, LONG pitch, const RECT *in,
+                       D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot, PARTS *Parts)     /* Parts: gets the screen part, or NULL */
 {
     const LONG W = (LONG)s->Info.Width, H = (LONG)s->Info.Height, dp = (LONG)s->Info.Pitch;
     const LONG sw = Sideways(rot) ? H : W, sh = Sideways(rot) ? W : H;
@@ -230,15 +376,19 @@ static VOID CopyRect32(SCREEN *s, const UCHAR *src, LONG pitch, const RECT *in,
         d.top = r.left;        d.bottom = r.right;
         break;
     default:
+        if (Parts)
+            AddPart(s, Parts, &r);
         for (y = r.top; y < r.bottom; y++)
-            RtlCopyMemory(s->Fb + (SIZE_T)y * dp + (SIZE_T)r.left * 4,
+            RtlCopyMemory(to + (SIZE_T)y * dp + (SIZE_T)r.left * 4,
                           src + (LONG_PTR)y * pitch + (LONG_PTR)r.left * 4, (SIZE_T)(r.right - r.left) * 4);
         return;
     }
 
+    if (Parts)
+        AddPart(s, Parts, &d);
     if (rot == D3DKMDT_VPPR_ROTATE180) {
         for (y = d.top; y < d.bottom; y++) {
-            volatile ULONG *o = (volatile ULONG *)(s->Fb + (SIZE_T)y * dp) + d.left;
+            volatile ULONG *o = (volatile ULONG *)(to + (SIZE_T)y * dp) + d.left;
             const ULONG *i = (const ULONG *)(src + (LONG_PTR)(H - 1 - y) * pitch) + (W - 1 - d.left);
             for (x = d.left; x < d.right; x++)
                 *o++ = *i--;
@@ -251,7 +401,7 @@ static VOID CopyRect32(SCREEN *s, const UCHAR *src, LONG pitch, const RECT *in,
         for (tx = d.left; tx < d.right; tx = ex) {
             ex = min((tx | 15) + 1, d.right);
             for (y = ty; y < ey; y++) {
-                volatile ULONG *o = (volatile ULONG *)(s->Fb + (SIZE_T)y * dp) + tx;
+                volatile ULONG *o = (volatile ULONG *)(to + (SIZE_T)y * dp) + tx;
                 if (rot == D3DKMDT_VPPR_ROTATE90) {
                     const UCHAR *i = src + (LONG_PTR)tx * pitch + (LONG_PTR)(H - 1 - y) * 4;
                     for (x = tx; x < ex; x++, i += pitch)
@@ -280,6 +430,7 @@ static NTSTATUS DispAddDevice(const PDEVICE_OBJECT Pdo, PVOID *Context)
         return STATUS_NO_MEMORY;
     RtlZeroMemory(s, sizeof(*s));
     s->Pdo = Pdo;
+    KeInitializeEvent(&s->Lock, SynchronizationEvent, TRUE);
     s->MonitorPower = PowerDeviceD0;
     s->Rotation = D3DKMDT_VPPR_IDENTITY;
     *Context = s;
@@ -291,7 +442,9 @@ static NTSTATUS DispRemoveDevice(const PVOID Context)
     SCREEN *s = Context;
 
     if (s) {
+        LockScreen(s);
         UnmapScreen(s);
+        UnlockScreen(s);
         ExFreePoolWithTag(s, T550_TAG);
     }
     return STATUS_SUCCESS;
@@ -345,7 +498,9 @@ static NTSTATUS DispStopDevice(const PVOID Context)
 {
     SCREEN *s = Context;
 
+    LockScreen(s);
     UnmapScreen(s);
+    UnlockScreen(s);
     s->Started = FALSE;
     LiveReport(s, STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -358,8 +513,10 @@ static NTSTATUS DispStopAndRelease(PVOID Context, D3DDDI_VIDEO_PRESENT_TARGET_ID
 
     UNREFERENCED_PARAMETER(Target);
     /* the next driver (normally Windows' basic one) continues on the same picture memory */
+    LockScreen(s);
     if (NT_SUCCESS(MapScreen(s)))
         Black(s);
+    UnlockScreen(s);
     *Info = s->Info;
     return DispStopDevice(Context);
 }
@@ -392,10 +549,15 @@ static NTSTATUS DispSetPower(const PVOID Context, ULONG Uid, DEVICE_POWER_STATE 
     SCREEN *s = Context;
 
     UNREFERENCED_PARAMETER(Action);
-    if (Uid != DISPLAY_ADAPTER_HW_ID)
+    if (Uid != DISPLAY_ADAPTER_HW_ID) {
         s->MonitorPower = State;        /* the backlight itself is switched by t550keys */
-    else if (State == PowerDeviceD0)
+    } else if (State == PowerDeviceD0) {
         s->Visible = FALSE;             /* Windows makes it visible again and sends the whole picture */
+    } else {
+        LockScreen(s);
+        ShowFirst(s);
+        UnlockScreen(s);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -746,7 +908,9 @@ static NTSTATUS APIENTRY DispCommitVidPn(const HANDLE Adapter, const DXGKARG_COM
             return st;
     }
     if (!wanted) {
+        LockScreen(s);
         UnmapScreen(s);
+        UnlockScreen(s);
         return STATUS_SUCCESS;
     }
     st = ti->pfnEnumPathTargetsFromSource(topo, A->AffectedVidPnSourceId, 0, &target);
@@ -756,12 +920,15 @@ static NTSTATUS APIENTRY DispCommitVidPn(const HANDLE Adapter, const DXGKARG_COM
         return st;
     st = CheckRotation(path->ContentTransformation.Rotation, &s->Rotation);
     (VOID)ti->pfnReleasePathInfo(topo, path);
-    if (NT_SUCCESS(st))
-        st = MapScreen(s);
+    if (!NT_SUCCESS(st))
+        return st;
+    LockScreen(s);
+    st = MapScreen(s);
     if (NT_SUCCESS(st)) {
         s->Active = TRUE;
         Black(s);
     }
+    UnlockScreen(s);
     return st;
 }
 
@@ -777,8 +944,11 @@ static NTSTATUS APIENTRY DispSetVisibility(const HANDLE Adapter, const DXGKARG_S
     SCREEN *s = Adapter;
 
     s->Visible = A->Visible;
-    if (!A->Visible)
+    if (!A->Visible) {
+        LockScreen(s);
         Black(s);
+        UnlockScreen(s);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -790,28 +960,41 @@ static NTSTATUS APIENTRY DispPresent(const HANDLE Adapter, const DXGKARG_PRESENT
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot = P->Flags.Rotate ? s->Rotation : D3DKMDT_VPPR_IDENTITY;
     LARGE_INTEGER t0, t1, f;
     ULONGLONG now;
+    NTSTATUS st = STATUS_SUCCESS;
+    PARTS parts;
+    UCHAR *to;
     ULONG i;
 
     if (!s->Started)
         return STATUS_UNSUCCESSFUL;
     if (P->BytesPerPixel != 4)
         return STATUS_INVALID_PARAMETER;
-    if (!s->Active || !s->Visible || s->MonitorPower > PowerDeviceD0)
+    LockScreen(s);
+    if (!s->Active || !s->Fb || !s->Visible || s->MonitorPower > PowerDeviceD0) {
+        UnlockScreen(s);
         return STATUS_SUCCESS;
+    }
+    parts.N = 0;
+    to = s->Flip.On ? s->Shadow : s->Fb;
     t0 = KeQueryPerformanceCounter(&f);
     /* runs in the caller's context at passive level; the source can be a user-mode address */
     __try {
         for (i = 0; i < P->NumMoves; i++)
-            CopyRect32(s, P->pSource, P->Pitch, &P->pMoves[i].DestRect, rot);
+            CopyRect32(s, to, P->pSource, P->Pitch, &P->pMoves[i].DestRect, rot, &parts);
         for (i = 0; i < P->NumDirtyRects; i++)
-            CopyRect32(s, P->pSource, P->Pitch, &P->pDirtyRect[i], rot);
+            CopyRect32(s, to, P->pSource, P->Pitch, &P->pDirtyRect[i], rot, &parts);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return GetExceptionCode();
+        st = GetExceptionCode();
     }
     KeMemoryBarrier();
     t1 = KeQueryPerformanceCounter(NULL);
     s->CopyTicks += (ULONGLONG)(t1.QuadPart - t0.QuadPart);
     s->LongestUs = max(s->LongestUs, (ULONG)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart));
+    if (s->Flip.On)
+        ShowShadow(s, &parts);
+    UnlockScreen(s);
+    if (!NT_SUCCESS(st))
+        return st;
     s->Presents++;
     now = KeQueryInterruptTime();
     if (now >= s->NextReport && KeGetCurrentIrql() == PASSIVE_LEVEL) {
@@ -852,7 +1035,7 @@ static VOID APIENTRY DispSystemWrite(PVOID Context, PVOID Source, UINT W, UINT H
     r.right = (LONG)(X + W);
     r.bottom = (LONG)(Y + H);
     /* move the start of the source back so that desktop coordinates can be used */
-    CopyRect32(s, (const UCHAR *)Source - (LONG_PTR)Y * Stride - (LONG_PTR)X * 4, (LONG)Stride, &r, s->Rotation);
+    CopyRect32(s, Shown(s), (const UCHAR *)Source - (LONG_PTR)Y * Stride - (LONG_PTR)X * 4, (LONG)Stride, &r, s->Rotation, NULL);
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
