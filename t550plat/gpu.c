@@ -101,14 +101,14 @@ C_ASSERT(DRAW_VARIANTS <= 8 && DRAW_CTRS <= 20);
 #define PKT3(op, n)         (0xC0000000u | (((ULONG)(n) - 1) << 16) | ((ULONG)(op) << 8))
 
 enum { GPU_NEVER, GPU_MAP, GPU_POWER, GPU_CLOCKS, GPU_READ, GPU_WRITE, GPU_UNDO, GPU_FINISHED,
-       GPU_UCODE, GPU_SMMU, GPU_INIT, GPU_RUN, GPU_HALT, GPU_DRAW, GPU_SPEED, GPU_MEMORY, GPU_STEPS };   /* order of the numbers: registry, keep */
+       GPU_UCODE, GPU_SMMU, GPU_INIT, GPU_RUN, GPU_HALT, GPU_DRAW, GPU_SPEED, GPU_MEMORY, GPU_SCREEN, GPU_STEPS };   /* order of the numbers: registry, keep */
 static const CHAR *const s_Step[] = {"not run yet", "mapping the registers", "switching the power on",
                                      "switching the clocks on", "reading the chip ID", "writing a test value",
                                      "switching everything off again", "finished",
                                      "loading the microcode", "switching the memory unit's clocks on",
                                      "starting the command processor", "running commands",
                                      "stopping the GPU's memory access", "drawing the first picture",
-                                     "changing the GPU speed", "changing the memory speed"};
+                                     "changing the GPU speed", "changing the memory speed", "drawing on the screen"};
 
 static BOOLEAN WaitBit(PT550_MMIO M, ULONG Off, ULONG Mask, ULONG Want, ULONG Us)
 {
@@ -481,6 +481,7 @@ static const struct { ULONG Khz; ULONG Div; ULONG Corner; } s_Speed[GPU_SPEEDS] 
 #define   GPLL0_STATUS      0x01C       /* bit 17: active */
 #define APCS_GPLL_ENA_VOTE  0x000       /* in the page at GCC_SMMU_PHYS (0x01845000); bit 0: GPLL0 */
 #define SRC_GPLL0_AUX       3           /* gpll0_aux_source_val */
+#define CX_HIGH_UV          1250000     /* measured with the 400 MHz vote: 1287500 */
 #define SPEED_SLOT          7           /* Draw* slot used for the drawings at each speed */
 C_ASSERT(DRAW_VARIANTS <= SPEED_SLOT);
 #define DRAW_PICTURE        2           /* variant "picture" */
@@ -493,7 +494,7 @@ C_ASSERT(DRAW_VARIANTS <= SPEED_SLOT);
 #define BIG_START           0x1000
 #define BIG_ONE             (BIG_START + BIG_BYTES + 0x1000)
 #define BIG_PIXEL(i)        (0xFF000000 | (((i) * 0x9E3779 + 0x1234) & 0xFFFFFF))
-C_ASSERT(BIG_W * BIG_H < (1 << 24) && ARRAYSIZE(s_BigVar) == GPU_BIGS);
+C_ASSERT(BIG_W * BIG_H < (1 << 24) && ARRAYSIZE(s_BigVar) == GPU_BIGS + 2);
 
 /* two pieces of 3 MB; reserved at the start of Windows, later there is rarely that much in one piece (1.0.32) */
 VOID GpuReserve(PPLAT P)
@@ -639,6 +640,151 @@ static BOOLEAN GpuMemory(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa,
     return GpuBig(P, Gpu, Mem, Pa, N, GPU_SPEEDS + 1);
 }
 
+/*
+ * part 6d: the first pictures on the real screen.  The GPU saves the screen, then shows it with a smaller copy of
+ * itself gliding over it, and puts it back.  Each frame is put together in our own memory (GpuBig[0]) and only then
+ * copied to the screen, so nothing flickers.  Microsoft's display driver knows nothing of this; what Windows draws
+ * in these seconds is repainted by the app afterwards.
+ * The screen: gt510wifi.dsc of our firmware, 768 x 1024, 4 bytes a pixel, no gaps.  Copies keep every byte, so the
+ * order of the colours does not matter.
+ */
+#define SCREEN_PA           0x8E000000
+#define SCREEN_PIXELS       (SCREEN_W * SCREEN_H)
+#define VBD_WORDS           24          /* 6 corners: x y u v */
+#ifndef DEMO_FRAMES
+#define DEMO_FRAMES         240         /* 4 s */
+#endif
+#define DEMO_FRAME_US       16667
+C_ASSERT(SCREEN_PIXELS * 4 == BIG_BYTES);
+
+/* V / 1024 as a float's bits; the kernel must not use floating point registers here */
+static ULONG FloatBits1024(LONG V)
+{
+    ULONG sign = V < 0 ? 0x80000000 : 0, m = (ULONG)(V < 0 ? -V : V), e = 127 + 23 - 10;
+
+    if (m == 0) {
+        return 0;
+    }
+    while (m >= (1u << 24)) {
+        m >>= 1;
+        e++;
+    }
+    while (m < (1u << 23)) {
+        m <<= 1;
+        e--;
+    }
+    return sign | (e << 23) | (m & 0x7FFFFF);
+}
+
+/* swings evenly between -Amp and Amp, once in Period frames */
+static LONG Swing(ULONG Frame, ULONG Period, LONG Amp)
+{
+    LONG p = (LONG)(Frame % Period), half = (LONG)Period / 2;
+
+    p = p < half ? p : (LONG)Period - p;                        /* 0 .. half .. 0 */
+    return (2 * p - half) * Amp / half;
+}
+
+/* one textured drawing Dst <- Src; the ring goes round (a power of two, as the command processor sees it) */
+static BOOLEAN GpuScreenDraw(GPU_TEST *G, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG *N, ULONG Var, ULONG Dst,
+                             ULONG Src, ULONG *Us)
+{
+    volatile ULONG *fence = Mem + FENCE_OFF / 4;
+    ULONG           n = *N, start = n, i, k, base;
+
+    fence[0x20] = VAL_GUARD;
+    for (i = 0; i < s_BigVar[Var].Len; i++) {
+        Mem[n++ & (RING_DWORDS - 1)] = s_BigVar[Var].Cmd[i];
+    }
+    for (k = 0; k < s_BigVar[Var].NPatch; k++) {
+        const DRAW_PATCH *pt = &s_BigVar[Var].Patch[k];
+
+        base = pt->Offset == DRAW_AT_DST ? Dst : pt->Offset == DRAW_AT_SRC ? Src : Pa + DRAW_OFF + pt->Offset;
+        Mem[(start + pt->Index) & (RING_DWORDS - 1)] = (base >> pt->Shr) | pt->Or;
+    }
+    Mem[n++ & (RING_DWORDS - 1)] = PKT3(0x46, 3);
+    Mem[n++ & (RING_DWORDS - 1)] = 4;
+    Mem[n++ & (RING_DWORDS - 1)] = Pa + FENCE_OFF + 0x80;
+    Mem[n++ & (RING_DWORDS - 1)] = VAL_FENCE2;
+    n &= RING_DWORDS - 1;
+    *N = n;
+    KeMemoryBarrier();
+    T550Wr(Gpu, REG(0x1C5), n);
+    if (!GpuIdle(G, Gpu, n, 4, 10, Us)) {
+        return FALSE;
+    }
+    for (i = 0; i < 1000 && fence[0x20] != VAL_FENCE2; i++) {
+        T550DelayUs(10);
+    }
+    return fence[0x20] == VAL_FENCE2;
+}
+
+/* TRUE = the GPU is still fine */
+static BOOLEAN GpuScreen(PPLAT P, PT550_MMIO Gpu, volatile ULONG *Mem, ULONG Pa, ULONG *N)
+{
+    static const signed char corner[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, -1}, {1, 1}, {-1, 1}};
+    GPU_TEST       *G = &P->Gpu;
+    volatile ULONG *vb = Mem + (DRAW_OFF + DRAW_VBD_OFF) / 4;
+    ULONG           back = P->GpuBig[0].Pa + BIG_START, save = P->GpuBig[1].Pa + BIG_START, i, f, us, sum;
+    ULONGLONG       next;
+    BOOLEAN         ok = TRUE;
+
+    Step(P, GPU_SCREEN);
+    G->ScreenTried = TRUE;
+    for (i = 0; i < BIG_BYTES / 4; i++) {
+        P->GpuBig[1].Va[BIG_START / 4 + i] = VAL_GUARD;
+    }
+    if (!GpuScreenDraw(G, Gpu, Mem, Pa, N, VAR_SCREEN_COPY, save, SCREEN_PA, &us)) {
+        return FALSE;
+    }
+    for (i = 0; i < SCREEN_PIXELS; i++) {
+        G->ScreenUnsaved += P->GpuBig[1].Va[BIG_START / 4 + i] == VAL_GUARD;
+    }
+    if (G->ScreenUnsaved > SCREEN_PIXELS / 2) {
+        return TRUE;                                            /* not saved: leave the screen alone */
+    }
+    next = T550NowUs();
+    for (f = 0; f < DEMO_FRAMES && ok; f++) {
+        LONG half = 480 + Swing(f, 120, 160);                   /* 31 .. 62 % of the screen */
+        LONG cx = Swing(f + 40, 160, 1024 - 640), cy = Swing(f, 100, 1024 - 640);
+
+        for (i = 0; i < 6; i++) {
+            vb[4 * i] = FloatBits1024(cx + corner[i][0] * half);
+            vb[4 * i + 1] = FloatBits1024(cy + corner[i][1] * half);
+        }
+        sum = 0;
+        ok = GpuScreenDraw(G, Gpu, Mem, Pa, N, VAR_SCREEN_COPY, back, save, &us);
+        sum += us;
+        ok = ok && GpuScreenDraw(G, Gpu, Mem, Pa, N, VAR_SCREEN_QUAD, back, save, &us);
+        sum += us;
+        ok = ok && GpuScreenDraw(G, Gpu, Mem, Pa, N, VAR_SCREEN_COPY, SCREEN_PA, back, &us);
+        sum += us;
+        if (ok) {
+            G->ScreenFrames++;
+            G->ScreenSumUs += sum;
+            G->ScreenMaxUs = sum > G->ScreenMaxUs ? sum : G->ScreenMaxUs;
+        }
+        next += DEMO_FRAME_US;
+        G->ScreenLate += T550NowUs() > next;
+        while (ok && T550NowUs() < next) {
+            T550DelayUs(20);
+        }
+    }
+    for (i = 0; i < 6; i++) {                                   /* as gpu_draw.h has it, for the check at the end */
+        vb[4 * i] = FloatBits1024(corner[i][0] * 1024);
+        vb[4 * i + 1] = FloatBits1024(corner[i][1] * 1024);
+    }
+    if (!ok || !GpuScreenDraw(G, Gpu, Mem, Pa, N, VAR_SCREEN_COPY, SCREEN_PA, save, &us) ||
+        !GpuScreenDraw(G, Gpu, Mem, Pa, N, VAR_SCREEN_COPY, back, SCREEN_PA, &us)) {
+        return FALSE;
+    }
+    for (i = 0; i < SCREEN_PIXELS; i++) {                       /* Windows may have drawn something meanwhile */
+        G->ScreenDiff += P->GpuBig[0].Va[BIG_START / 4 + i] != P->GpuBig[1].Va[BIG_START / 4 + i];
+    }
+    G->ScreenDone = TRUE;
+    return TRUE;
+}
+
 /* GPU core clock in kHz, from RBBM_PERFCTR_RBBM_0 (countable 0, always on) against Windows' clock over ~1 ms */
 static ULONG GpuMeasureKhz(PT550_MMIO Gpu)
 {
@@ -671,6 +817,7 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
 {
     GPU_TEST  *G = &P->Gpu;
     T550_MMIO  pll = {0};
+    ULONG      cxTry;
     ULONG      n = N, i, cfg0, vote = 0, cx = 0, stray;
     BOOLEAN    voted = FALSE, cxUp = FALSE;
     ULONG      var = (G->DrawGood & (1u << DRAW_PICTURE)) ? DRAW_PICTURE : 0;  /* the picture if it works, else the square */
@@ -713,12 +860,18 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
 
             KeAcquireGuardedMutex(&P->Lock);
             s = (P->Rpm.Ready && P->CxFloor != 0) ? DvfsVoteCx(P, s_Speed[i].Corner) : STATUS_NOT_SUPPORTED;
-            KeStallExecutionProcessor(200);
-            cx = PmicSmpsUv(&P->S1, NULL);
+            /* once the fast memory is on, the RPM takes longer than the 200 us of before (1.0.36 gave up too early) */
+            for (cxTry = 0; cxTry < 100; cxTry++) {
+                KeStallExecutionProcessor(200);
+                cx = PmicSmpsUv(&P->S1, NULL);
+                if (cx > G->SpeedCxUv[0] || cx >= CX_HIGH_UV) {
+                    break;
+                }
+            }
             KeReleaseGuardedMutex(&P->Lock);
             cxUp = TRUE;
             G->SpeedCxUv[i] = cx;
-            if (!NT_SUCCESS(s) || cx <= G->SpeedCxUv[0] || cx == 0) {
+            if (!NT_SUCCESS(s) || (cx <= G->SpeedCxUv[0] && cx < CX_HIGH_UV)) {
                 G->SpeedStop = "the CX voltage did not go up for this speed";
                 break;
             }
@@ -760,6 +913,12 @@ static VOID GpuSpeed(PPLAT P, PT550_MMIO Gcc, PT550_MMIO Smmu, PT550_MMIO Gpu, v
         if (i == GPU_SPEEDS - 1 && (G->BigGood & BIG_ALL) == BIG_ALL && !GpuMemory(P, Gpu, Mem, Pa, &n)) {
             GpuDebug(G, Gpu, n);
             G->SpeedStop = "the GPU did not finish a full-size picture after the memory speed changed";
+            break;
+        }
+        if (i == GPU_SPEEDS - 1 && P->MemState == MEM_FAST && (G->BigGood & BIG_ALL) == BIG_ALL &&
+            !GpuScreen(P, Gpu, Mem, Pa, &n)) {
+            GpuDebug(G, Gpu, n);
+            G->SpeedStop = "the GPU did not finish a picture on the screen";
             break;
         }
     }
@@ -982,7 +1141,7 @@ VOID GpuTest(PPLAT P, const ULONG *Pm4, const ULONG *Pfp)
     touched = TRUE;
     /* speed: crystal, 19.2 MHz; then keep the root clock on while the power comes up */
     T550Wr(&gcc, GFX3D_CFG, cfg & ~CFG_FIELDS);
-    T550Wr(&gcc, GFX3D_CMD, cmd | 1);
+    T550Wr(&gcc, GFX3D_CMD, cmd | 3);                           /* with the root on: a pending update can finish */
     if (!WaitBit(&gcc, GFX3D_CMD, 1, 0, 500)) {
         GpuFail(P, "the clock source did not accept its setting", T550Rd(&gcc, GFX3D_CMD));
         goto undo;
@@ -1079,12 +1238,11 @@ undo:
         if (gdsc & 1) {
             (VOID)WaitBit(&gcc, OXILI_GDSC, 0x80000000, 0, 2000);
         }
+        /* the update first, the root off only then: up to 1.0.36 it never finished and a second test failed */
         T550Wr(&gcc, GFX3D_CFG, cfg);
-        T550Wr(&gcc, GFX3D_CMD, (cmd & ~2u) | 1);
+        T550Wr(&gcc, GFX3D_CMD, cmd | 3);
         (VOID)WaitBit(&gcc, GFX3D_CMD, 1, 0, 500);
-        if (cmd & 2) {
-            T550Wr(&gcc, GFX3D_CMD, T550Rd(&gcc, GFX3D_CMD) | 2);
-        }
+        T550Wr(&gcc, GFX3D_CMD, cmd & ~1u);
         G->EndGdsc = T550Rd(&gcc, OXILI_GDSC);
     }
 unmap:
@@ -1237,6 +1395,13 @@ VOID GpuStatus(PPLAT P, T550_TEXT *T)
             T550Text(T, "GPU screen bad : first at x %u y %u: %08x, expected %08x\r\n", G->BigBadAt % BIG_W,
                      G->BigBadAt / BIG_W, G->BigBadGot, G->BigBadWant);
         }
+    }
+    if (G->ScreenTried) {
+        T550Text(T, "GPU test 8     : %s (%u frames, GPU %u us each, longest %u us, %u late; not saved %u, different after "
+                 "it %u pixels)\r\n", G->ScreenDone ? "PASSED, the GPU drew on the screen" : G->ScreenFrames == 0 ?
+                 "failed: the screen could not be saved" : "failed: stopped in the middle", G->ScreenFrames,
+                 G->ScreenFrames ? G->ScreenSumUs / G->ScreenFrames : 0, G->ScreenMaxUs, G->ScreenLate, G->ScreenUnsaved,
+                 G->ScreenDiff);
     }
     if (G->SpeedTried) {
         ULONG i;

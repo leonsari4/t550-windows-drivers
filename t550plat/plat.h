@@ -209,6 +209,8 @@ typedef struct _GPU_TEST {
     ULONG       DrawDiff[8], DrawBadAt[8], DrawBadGot[8], DrawBadWant[8];  /* against the expected picture */
     ULONG       BigPa[2], BigCpuUs[GPU_BIG_RUNS], BigGood, BigStray, BigBadAt, BigBadGot, BigBadWant, BigRan[GPU_BIG_RUNS];
     ULONG       BigUs[GPU_BIG_RUNS][GPU_BIGS], BigBad[GPU_BIG_RUNS][GPU_BIGS];
+    BOOLEAN     ScreenTried, ScreenDone;                        /* part 6d: on the real screen */
+    ULONG       ScreenFrames, ScreenSumUs, ScreenMaxUs, ScreenLate, ScreenUnsaved, ScreenDiff;
     BOOLEAN     MemTried;                                       /* part 6c: memory clock */
     const CHAR *MemStop;
     ULONG       SpeedVar;                                       /* variant drawn at each speed */

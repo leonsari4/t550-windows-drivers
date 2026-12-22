@@ -284,15 +284,15 @@ pic = [texel(x, y) if x < TW else 0xDEADBEEF for y in range(TH) for x in range(T
 assert len({texel(x, y) for x in range(TW) for y in range(TH)}) == TW * TH
 st = r.enums['adreno_state_type']['ST_SHADER']
 # where things lie, from the start of the drawing area (bytes); every piece is copied in and checked afterwards
-OFF = {'VS': 0x000, 'VST': 0x080, 'FS': 0x100, 'VBO': 0x200, 'VBT': 0x280, 'FSV': 0x300, 'FST': 0x400, 'FSK': 0x500, 'FSL': 0x600, 'FSB': 0x700, 'VBB': 0x780,
+OFF = {'VS': 0x000, 'VST': 0x080, 'FS': 0x100, 'VBO': 0x200, 'VBT': 0x280, 'FSV': 0x300, 'FST': 0x400, 'FSK': 0x500, 'FSL': 0x600, 'FSB': 0x700, 'VBB': 0x780, 'VBD': 0x800,
        'TARGET': 0x1000, 'TEX': 0x2000}
-PIECES = [(k, VSDEF[k][0]) for k in VSDEF] + [(k, FSDEF[k][0]) for k in FSDEF] + [('VBO', vbo), ('VBT', vbt), ('VBB', vbb), ('TEX', pic)]
+PIECES = [(k, VSDEF[k][0]) for k in VSDEF] + [(k, FSDEF[k][0]) for k in FSDEF] + [('VBO', vbo), ('VBT', vbt), ('VBB', vbb), ('VBD', vbb), ('TEX', pic)]
 _sp = sorted([(OFF[k], OFF[k] + len(w) * 4, k) for k, w in PIECES] + [(OFF['TARGET'], OFF['TARGET'] + H * PITCH, 'TARGET')])
 assert all(a[1] <= b[0] for a, b in zip(_sp, _sp[1:])), _sp
 # how each address goes into its register: right shift = shr - low of its address field (no field = the plain address).
 # Second, independent source: the shift freedreno's OUT_RELOC uses for the same register (fd3_gmem.c emit_mrt: -1,
 # fd3_program.c OBJ_START / CP_LOAD_STATE: 0, fd3_emit.c VFD_FETCH: 0).  Both must agree, or nothing is generated.
-MESA_SHIFT = {'TARGET': -1, 'VBB': 0, 'VBO': 0, 'VBT': 0, 'TEX': 0}
+MESA_SHIFT = {'TARGET': -1, 'VBB': 0, 'VBD': 0, 'VBO': 0, 'VBT': 0, 'TEX': 0}
 for k in list(VSDEF) + list(FSDEF):
     MESA_SHIFT[k] = MESA_SHIFT[k + '_LOAD'] = 0       # SP_VS_OBJ_START / CP_LOAD_STATE: plain address, as VS
 import xml.etree.ElementTree as _ET
@@ -340,8 +340,12 @@ BW, BH, BPITCH = 1024, 768, 4096
 W, H, PITCH, TW, TH, TPITCH = BW, BH, BPITCH, BW, BH, BPITCH
 AT_DST, AT_SRC = 0xFFFF, 0xFFFE                 # DRAW_PATCH.Offset: the big target / the big source instead of the drawing area
 big = []
-for name, vsn, fsn in [('fill the screen', 'VST', 'FSB'), ('copy a screen', 'VST', 'FST')]:
-    o_, n_, p_, a_, c_ = build(vsn, fsn, [I_, O_], 'VBB')
+SW, SH, SPITCH = 768, 1024, 3072                # the tablet's screen (gt510wifi.dsc PcdMipiFrameBuffer*)
+for name, vsn, fsn, vb in [('fill the screen', 'VST', 'FSB', 'VBB'), ('copy a screen', 'VST', 'FST', 'VBB'),
+                           ('screen copy', 'VST', 'FST', 'VBB'), ('screen quad', 'VST', 'FSL', 'VBD')]:
+    if name.startswith('screen'):
+        W, H, PITCH, TW, TH, TPITCH = SW, SH, SPITCH, SW, SH, SPITCH
+    o_, n_, p_, a_, c_ = build(vsn, fsn, [I_, O_], vb)
     pl = []
     for k, idx in p_.items():
         shr = addr_shr(a_[k])
@@ -386,7 +390,7 @@ with open(sys.argv[2], 'w') as o:
 with open(sys.argv[2], 'a') as o:
     def tab(n, a, cm):
         o.write('static const ULONG %s[%d] = {\n' % (n, len(a)) + ''.join('    0x%08X,  /* %s */\n' % z for z in zip(a, cm)) + '};\n')
-    o.write('#define BIG_W %d\n#define BIG_H %d\n#define DRAW_AT_DST 0x%X\n#define DRAW_AT_SRC 0x%X\n#define BIG_FILL_WORD 0x%08X\n' % (
+    o.write('#define BIG_W %d\n#define BIG_H %d\n#define DRAW_AT_DST 0x%X\n#define DRAW_AT_SRC 0x%X\n#define BIG_FILL_WORD 0x%08X\n#define SCREEN_W 768\n#define SCREEN_H 1024\n#define VAR_SCREEN_COPY 2\n#define VAR_SCREEN_QUAD 3\n' % (
         BW, BH, AT_DST, AT_SRC, 0xFF000000 | unorm(0.6) << 16 | unorm(0.4) << 8 | unorm(0.2)))
     for v, (name, o_, n_, pl) in enumerate(big):
         tab('s_BigCmd%d' % v, o_, n_)

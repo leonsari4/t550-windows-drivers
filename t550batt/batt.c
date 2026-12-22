@@ -1035,16 +1035,19 @@ static ULONG RegGet(WDFKEY Key, PCWSTR Name, ULONG Default)
     return NT_SUCCESS(WdfRegistryQueryULong(Key, &n, &v)) ? v : Default;
 }
 
-static VOID RegSet(PCWSTR Name, ULONG Value)
+static NTSTATUS RegSet(PCWSTR Name, ULONG Value)
 {
     WDFKEY         key;
     UNICODE_STRING n;
+    NTSTATUS       s;
 
-    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+    s = WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key);
+    if (NT_SUCCESS(s)) {
         RtlInitUnicodeString(&n, Name);
-        (VOID)WdfRegistryAssignULong(key, &n, Value);
+        s = WdfRegistryAssignULong(key, &n, Value);
         WdfRegistryClose(key);
     }
+    return s;
 }
 
 static NTSTATUS BattDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
@@ -1330,7 +1333,12 @@ static VOID BattIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                 }
                 B->AdcHandled = FALSE;
                 KeReleaseGuardedMutex(&B->Lock);
-                RegSet(L"OtgPower", (ULONG)in->Value);
+                {
+                    NTSTATUS rs = RegSet(L"OtgPower", (ULONG)in->Value);
+
+                    T550Log(&B->Log, "setting: OTG power %s%s", in->Value ? "automatic" : "never",
+                            NT_SUCCESS(rs) ? "" : " (NOT stored)");
+                }
             } else if (in->Key == T550_KEY_BATT_CHARGE && in->Value >= 0 && in->Value <= 2) {
                 KeAcquireGuardedMutex(&B->Lock);
                 B->ChargeMode = (ULONG)in->Value;
@@ -1338,7 +1346,7 @@ static VOID BattIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                     RestoreCurrents(B, "setting changed");     /* re-evaluated at the next poll */
                 }
                 KeReleaseGuardedMutex(&B->Lock);
-                RegSet(L"FastCharge", (ULONG)in->Value);
+                (VOID)RegSet(L"FastCharge", (ULONG)in->Value);
             } else {
                 s = STATUS_INVALID_PARAMETER;
             }

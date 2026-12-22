@@ -2509,6 +2509,21 @@ static void LayoutReport(void)
 /* ------------------------------------------------------------------ */
 /* refresh, commands, scrolling                                       */
 /* ------------------------------------------------------------------ */
+/* the checkbox shows what the driver really does, not only what is stored (1.0.36: ticked while the driver said never) */
+static void SyncOtg(void)
+{
+    const char *v = g_Drv[D_BATT].Running ? Val(g_Rep[D_BATT], "USB-OTG power") : NULL;
+    WPARAM      want;
+
+    if (g_Otg == NULL || v == NULL || (!LineHas(v, "mode never") && !LineHas(v, "mode automatic"))) {
+        return;
+    }
+    want = LineHas(v, "mode never") ? BST_UNCHECKED : BST_CHECKED;
+    if ((WPARAM)SendMessageW(g_Otg, BM_GETCHECK, 0, 0) != want) {
+        SendMessageW(g_Otg, BM_SETCHECK, want, 0);
+    }
+}
+
 /* settings page: what the CPU does right now with these settings, and what holds it back */
 static void SpeedNowText(void)
 {
@@ -2547,6 +2562,7 @@ static void RefreshAll(BOOL Full)
     }
     GetLocalTime(&g_Updated);
     SpeedNowText();
+    SyncOtg();
     if (g_Tab == 0) {
         InvalidateRect(g_Page[0], NULL, FALSE);
     }
@@ -2691,6 +2707,60 @@ static void ResetCpu(void)
     RefreshAll(FALSE);
 }
 
+/* asks once, then switches overclock on up to Khz; the slider and the checkbox follow */
+static BOOL OcSwitchOn(LONG Khz)
+{
+    LONG    uv = OcUvAt(SendMessageW(g_OcUv, TBM_GETPOS, 0, 0));
+    BOOL    on = SendMessageW(g_OcOn, BM_GETCHECK, 0, 0) == BST_CHECKED && RegValue(L"t550plat", L"OcMaxKhz", 0) != 0;
+    wchar_t q[640];
+    int     i;
+
+    if (!on) {
+        swprintf(q, ARRAYSIZE(q),
+                 L"Switch overclock on: up to %ld.%ld MHz at %ld.%ld mV?\n\n"
+                 L"This runs the processor above Samsung's limits. Windows can freeze or crash, and the chip "
+                 L"gets hotter and wears faster. You use it at your own risk.\n\n"
+                 L"Safety: overclock speeds start 30 s after Windows starts and pause above 70 \u00B0C. After "
+                 L"a crash, overclock switches itself off. If Windows does not start, hold Volume Up from the "
+                 L"Windows logo on: then no T550 driver loads.",
+                 Khz / 1000, (Khz % 1000) / 100, uv / 1000, (uv % 1000) / 100);
+        if (MessageBoxW(g_Wnd, q, L"Overclock", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            return FALSE;
+        }
+    }
+    if (!SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_OC_UV, uv) || !SetCpu(T550_KEY_PLAT_OC_KHZ, Khz)) {
+        return FALSE;
+    }
+    g_OcCrashOff = FALSE;
+    for (i = 0; i < (int)ARRAYSIZE(g_OcSpeeds); i++) {
+        if (g_OcSpeeds[i] <= Khz) {
+            SendMessageW(g_OcKhz, TBM_SETPOS, TRUE, i);
+        }
+    }
+    SendMessageW(g_OcOn, BM_SETCHECK, BST_CHECKED, 0);
+    OcLabels();
+    OcText();
+    return TRUE;
+}
+
+/* a fixed speed was chosen: whatever would hold it back is changed with it (1.0.36: it silently stayed at the limit) */
+static void ChooseFixed(LONG Khz)
+{
+    DWORD oc = RegValue(L"t550plat", L"OcMaxKhz", 0), cap = RegValue(L"t550plat", L"UserMaxKhz", 0);
+
+    if (Khz >= T550_OC_MIN_KHZ && oc < (DWORD)Khz && !OcSwitchOn(Khz)) {
+        LoadSettings();                 /* said no: show what is still set */
+        return;
+    }
+    if (cap != 0 && cap < (DWORD)Khz && SetCpu(T550_KEY_PLAT_MAXKHZ, 0)) {
+        SendMessageW(g_MaxKhz, CB_SETCURSEL, 0, 0);
+    }
+    if (SetCpu(T550_KEY_PLAT_FIXED_KHZ, Khz) && SendMessageW(g_Mode, CB_GETCURSEL, 0, 0) != T550_PLAT_MODE_FIXED &&
+        SetCpu(T550_KEY_PLAT_MODE, T550_PLAT_MODE_FIXED)) {
+        SendMessageW(g_Mode, CB_SETCURSEL, T550_PLAT_MODE_FIXED, 0);
+    }
+}
+
 static void OnCommand(int Id, int Code)
 {
     LRESULT i;
@@ -2708,35 +2778,14 @@ static void OnCommand(int Id, int Code)
         if (Code == CBN_SELCHANGE) {
             i = SendMessageW(g_Fixed, CB_GETCURSEL, 0, 0);
             if (i >= 0 && i < (LRESULT)ARRAYSIZE(g_FixedValues)) {
-                /* choosing a fixed speed means using it: up to 1.0.29 the mode had to be changed as well */
-                if (SetCpu(T550_KEY_PLAT_FIXED_KHZ, g_FixedValues[i]) &&
-                    SendMessageW(g_Mode, CB_GETCURSEL, 0, 0) != T550_PLAT_MODE_FIXED &&
-                    SetCpu(T550_KEY_PLAT_MODE, T550_PLAT_MODE_FIXED)) {
-                    SendMessageW(g_Mode, CB_SETCURSEL, T550_PLAT_MODE_FIXED, 0);
-                }
+                ChooseFixed(g_FixedValues[i]);
             }
         }
         break;
     case IDC_OCON:
         if (SendMessageW(g_OcOn, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-            LONG    khz = OcKhzAt(SendMessageW(g_OcKhz, TBM_GETPOS, 0, 0));
-            LONG    uv = OcUvAt(SendMessageW(g_OcUv, TBM_GETPOS, 0, 0));
-            wchar_t q[640];
-
-            swprintf(q, ARRAYSIZE(q),
-                     L"Switch overclock on: up to %ld.%ld MHz at %ld.%ld mV?\n\n"
-                     L"This runs the processor above Samsung's limits. Windows can freeze or crash, and the chip "
-                     L"gets hotter and wears faster. You use it at your own risk.\n\n"
-                     L"Safety: overclock speeds start 30 s after Windows starts and pause above 70 \u00B0C. After "
-                     L"a crash, overclock switches itself off. If Windows does not start, hold Volume Up from the "
-                     L"Windows logo on: then no T550 driver loads.",
-                     khz / 1000, (khz % 1000) / 100, uv / 1000, (uv % 1000) / 100);
-            if (MessageBoxW(g_Wnd, q, L"Overclock", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES ||
-                !SetValue(&GUID_T550_PLAT, T550_KEY_PLAT_OC_UV, uv) ||
-                !SetCpu(T550_KEY_PLAT_OC_KHZ, khz)) {
+            if (!OcSwitchOn(OcKhzAt(SendMessageW(g_OcKhz, TBM_GETPOS, 0, 0)))) {
                 SendMessageW(g_OcOn, BM_SETCHECK, BST_UNCHECKED, 0);
-            } else {
-                g_OcCrashOff = FALSE;
             }
         } else {
             (void)SetCpu(T550_KEY_PLAT_OC_KHZ, 0);
@@ -2786,6 +2835,7 @@ static void OnCommand(int Id, int Code)
         break;
     case IDC_OTG:
         (void)SetValue(&GUID_T550_BATT, T550_KEY_BATT_OTG, SendMessageW(g_Otg, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        RefreshAll(FALSE);              /* and show what the driver made of it */
         break;
     case IDC_CHARGE:
         if (Code == CBN_SELCHANGE) {
@@ -2799,11 +2849,13 @@ static void OnCommand(int Id, int Code)
         break;
     case IDC_GPUTEST:
         if (MessageBoxW(g_Wnd, L"This switches the graphics chip on for a moment, loads its microcode and lets it run a "
-                        L"few commands. It does not make anything faster yet.\n\nThe tablet may freeze. Save your work first. If it freezes, hold the "
+                        L"few commands. At the end your screen moves for 4 seconds: that is the graphics chip "
+                        L"drawing. It does not make anything faster yet.\n\nThe tablet may freeze. Save your work first. If it freezes, hold the "
                         L"power button until it restarts, then save a report here: it shows where the test "
                         L"stopped.\n\nRun the test now?", L"T550 Drivers - GPU test",
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES &&
             RunGpuTest()) {
+            RedrawWindow(NULL, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);  /* what Windows drew meanwhile */
             MessageBoxW(g_Wnd, L"The test has finished. Please save a report (Report > Save); the result is in the "
                         L"lines that start with \"GPU\".", L"T550 Drivers - GPU test", MB_ICONINFORMATION);
         }
