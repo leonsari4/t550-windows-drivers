@@ -406,6 +406,16 @@ static VOID CopyRect32(SCREEN *s, UCHAR *to, const UCHAR *src, LONG pitch, const
     }
 }
 
+VOID ScreenCopy(SCREEN *s, UCHAR *To, const UCHAR *From, ULONG Pitch, D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation)
+{
+    RECT all;
+
+    all.left = all.top = 0;
+    all.right = (LONG)(Sideways(Rotation) ? s->Info.Height : s->Info.Width);
+    all.bottom = (LONG)(Sideways(Rotation) ? s->Info.Width : s->Info.Height);
+    CopyRect32(s, To, From, (LONG)Pitch, &all, Rotation, NULL);
+}
+
 /* ---------- plug and play, power ---------- */
 
 static NTSTATUS DispAddDevice(const PDEVICE_OBJECT Pdo, PVOID *Context)

@@ -76,4 +76,7 @@ BOOLEAN RenderHasChip(SCREEN *s);
 /* render.c: puts the full driver's own functions in place of the display-only ones */
 VOID RenderFill(DRIVER_INITIALIZATION_DATA *d);
 
+/* a whole picture, turned for the panel, into one of the buffers that it can show; with the lock held */
+VOID ScreenCopy(SCREEN *s, UCHAR *To, const UCHAR *From, ULONG Pitch, D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation);
+
 #endif

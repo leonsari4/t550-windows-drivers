@@ -324,8 +324,8 @@ static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *
     UINT64 total = 0;
     UINT i, bits, block;
 
-    Trace("CreateResource fmt %u pool %u flags %08x surf %u mip %u %ux%ux%u sys %p pitch %u source %u\r\n", A->Format, A->Pool, A->Flags.Value, A->SurfCount, A->MipLevels,
-          A->pSurfList[0].Width, A->pSurfList[0].Height, A->pSurfList[0].Depth, A->pSurfList[0].pSysMem, A->pSurfList[0].SysMemPitch, A->VidPnSourceId);
+    Trace("CreateResource fmt %u pool %u flags %08x surf %u mip %u %ux%ux%u sys %p pitch %u source %u rotation %u\r\n", A->Format, A->Pool, A->Flags.Value, A->SurfCount, A->MipLevels,
+          A->pSurfList[0].Width, A->pSurfList[0].Height, A->pSurfList[0].Depth, A->pSurfList[0].pSysMem, A->pSurfList[0].SysMemPitch, A->VidPnSourceId, (UINT)A->Rotation);
     if (!FormatSize(A->Format, &bits, &block) || A->SurfCount == 0 || A->SurfCount > 4096)
         return E_INVALIDARG;
     r = UmZero(FIELD_OFFSET(UM_RESOURCE, Surf) + (SIZE_T)A->SurfCount * sizeof(UM_SURFACE));
@@ -394,6 +394,7 @@ static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *
         info.Height = r->Surf[0].Height;
         info.Pitch = r->Surf[0].Pitch;
         info.Format = A->Format;
+        info.Rotation = A->Flags.Primary ? (UINT)A->Rotation : 0;
         info.Bytes = (total + 4095) & ~4095ull;
         ZeroMemory(&a, sizeof(a));
         a.pPrivateDriverData = &info;

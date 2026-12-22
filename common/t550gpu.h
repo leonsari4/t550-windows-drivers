@@ -17,6 +17,11 @@ typedef struct _T550_ALLOC_INFO {
     unsigned int       Magic, Kind;
     unsigned int       Width, Height, Pitch, Format;        /* of the first picture in it */
     unsigned long long Bytes;
+    /*
+     * Of a picture that is shown: how it has to be turned for the panel (D3DDDI_ROTATION_*). The shared picture of
+     * Windows itself is stored turned already (0); full screen programs draw upright and leave it to the driver.
+     */
+    unsigned int       Rotation, Reserved;
 } T550_ALLOC_INFO;
 
 /*

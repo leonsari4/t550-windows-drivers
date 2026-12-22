@@ -160,8 +160,7 @@ typedef struct _RENDER {
     PMDL             Mdl;               /* describes the ordinary pages of one paging order */
     PVOID            MapVa;             /* reserved addresses to map them at */
     /* the screen */
-    volatile LONGLONG Primary;          /* physical address that is shown */
-    ULONGLONG        ShownBytes;        /* of one whole screen */
+    volatile LONGLONG Primary;          /* what is shown, in one number, because it changes at any time: see SHOW_* */
     volatile LONG    Dirty;             /* the primary has changed since it was last shown */
     /* the graphics chip; Chip.On says if it takes orders */
     BOOLEAN          HasChip;           /* this is the tablet: the chip was started */
@@ -180,6 +179,14 @@ typedef struct _RENDER {
     DRAW_ITEM        Item[T550_ITEMS_MAX];
     ULONG            Words[AD_WORDS];
 } RENDER;
+
+/* address (whole pages below 4 GB), pitch in 128 bytes, how to turn it (D3DKMDT_VPPR_*); the size follows from the panel */
+#define SHOW(Pa, Pitch, Turn)   ((LONGLONG)(ULONG)(Pa) | (LONGLONG)((Pitch) / 128) << 32 | (LONGLONG)(Turn) << 48)
+#define SHOW_PA(v)              ((ULONG)(v))
+#define SHOW_PITCH(v)           (((ULONG)((v) >> 32) & 0xFFFF) * 128)
+#define SHOW_TURN(v)            ((ULONG)((v) >> 48) & 7)
+#define SHOW_ROWS(s, v)         (SHOW_TURN(v) == D3DKMDT_VPPR_ROTATE90 || SHOW_TURN(v) == D3DKMDT_VPPR_ROTATE270 ? (s)->Info.Width : (s)->Info.Height)
+#define SHOW_COLUMNS(s, v)      (SHOW_TURN(v) == D3DKMDT_VPPR_ROTATE90 || SHOW_TURN(v) == D3DKMDT_VPPR_ROTATE270 ? (s)->Info.Height : (s)->Info.Width)
 
 /* ---- messages to Windows: at the interrupt's level, as from a real interrupt ---- */
 
@@ -485,12 +492,14 @@ static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o)
     return TRUE;
 }
 
-static VOID DoJob(RENDER *R, const JOB *j)
+static VOID DoJob(const SCREEN *s, const JOB *j)
 {
+    RENDER    *R = s->Render;
     AD_COPY   *batch = R->Batch;
     const OP  *from[AD_BATCH];
     ULONG at = 0, n = 0;
-    const ULONGLONG shown = (ULONGLONG)R->Primary;
+    const LONGLONG  show = R->Primary;
+    const ULONGLONG shown = SHOW_PA(show), shownbytes = (ULONGLONG)SHOW_PITCH(show) * SHOW_ROWS(s, show);
     BOOLEAN dirty = FALSE;
 
     C_ASSERT(AD_WORDS > DRAW_BEGIN_MAX + DRAW_SYNC_MAX + DRAW_WORDS_MAX);
@@ -506,7 +515,7 @@ static VOID DoJob(RENDER *R, const JOB *j)
             const ULONGLONG bytes = o->Kind == OP_DRAW ? DrawTargetEnd(&((const DRAW_OP *)o)->D) :
                                     o->Kind == OP_COPY || o->Kind == OP_FILL ? (ULONGLONG)o->Rect.DstPitch * o->Rect.DstH : o->Page.Bytes;
 
-            if (o->Dst < shown + R->ShownBytes && o->Dst + bytes > shown)
+            if (o->Dst < shown + shownbytes && o->Dst + bytes > shown)
                 dirty = TRUE;
         }
         if (o->Kind == OP_ITEM || o->Kind == OP_DRAW) {
@@ -584,7 +593,7 @@ static VOID Worker(PVOID Context)
             KeClearEvent(&R->Idle);
             KeReleaseInStackQueuedSpinLock(&q);
 
-            DoJob(R, &j);
+            DoJob(s, &j);
             KeMemoryBarrier();
             R->Jobs++;
 
@@ -688,7 +697,7 @@ static NTSTATUS APIENTRY RDebugInfo(const HANDLE Adapter, const DXGKARG_COLLECTD
 /* ---- the screen ---- */
 
 /* the primary -> the hidden buffer -> the screen; FALSE = the chip is out of use */
-static BOOLEAN ShowByChip(SCREEN *s, ULONG Pa)
+static BOOLEAN ShowByChip(SCREEN *s, LONGLONG Show)
 {
     RENDER *R = s->Render;
     LARGE_INTEGER f, t0 = KeQueryPerformanceCounter(&f), t1;
@@ -696,15 +705,20 @@ static BOOLEAN ShowByChip(SCREEN *s, ULONG Pa)
     BOOLEAN ok, flip = s->Flip.On && FlipWait(&s->Flip);
 
     RtlZeroMemory(&c, sizeof(c));
-    c.Src = Pa;
+    c.Src = SHOW_PA(Show);
     c.Dst = flip ? s->Flip.Pa[s->Flip.Front ^ 1] : s->Info.PhysicAddress.LowPart;
-    c.SrcPitch = c.DstPitch = s->Info.Pitch;
-    c.SrcW = c.DstW = s->Info.Width;
-    c.SrcH = c.DstH = s->Info.Height;
+    c.SrcPitch = SHOW_PITCH(Show);
+    c.DstPitch = s->Info.Pitch;
+    c.SrcW = SHOW_COLUMNS(s, Show);
+    c.SrcH = SHOW_ROWS(s, Show);
+    c.DstW = s->Info.Width;
+    c.DstH = s->Info.Height;
     c.DstRect.right = (LONG)c.DstW;
     c.DstRect.bottom = (LONG)c.DstH;
-    c.SrcRect = c.Clip = c.DstRect;
-    c.Turn = 1;
+    c.Clip = c.DstRect;
+    c.SrcRect.right = (LONG)c.SrcW;
+    c.SrcRect.bottom = (LONG)c.SrcH;
+    c.Turn = SHOW_TURN(Show);
     LockChip(R);
     ok = AdrenoCan(&c) && AdrenoCopy(&R->Chip, &c, 1);
     UnlockChip(R);
@@ -719,13 +733,13 @@ static BOOLEAN ShowByChip(SCREEN *s, ULONG Pa)
 }
 
 /* the same by the processor: slow on the tablet, only for the emulator and after a failure of the chip */
-static VOID ShowByCpu(SCREEN *s, const UCHAR *From)
+static VOID ShowByCpu(SCREEN *s, const UCHAR *From, LONGLONG Show)
 {
     if (s->Flip.On && FlipWait(&s->Flip)) {
-        RtlCopyMemory(s->Flip.Buf[s->Flip.Front ^ 1], From, s->FbSize);
+        ScreenCopy(s, s->Flip.Buf[s->Flip.Front ^ 1], From, SHOW_PITCH(Show), (D3DKMDT_VIDPN_PRESENT_PATH_ROTATION)SHOW_TURN(Show));
         FlipShow(&s->Flip);
     } else {
-        RtlCopyMemory(s->Fb, From, s->FbSize);
+        ScreenCopy(s, s->Fb, From, SHOW_PITCH(Show), (D3DKMDT_VIDPN_PRESENT_PATH_ROTATION)SHOW_TURN(Show));
     }
 }
 
@@ -856,11 +870,11 @@ static VOID Beat(PVOID Context)
         pa = R->Primary;
         LockScreen(s);
         if (s->Active && s->Fb && s->Visible && pa != 0) {
-            from = Seg(R, (ULONGLONG)pa, s->FbSize);
+            from = Seg(R, SHOW_PA(pa), (ULONGLONG)SHOW_PITCH(pa) * SHOW_ROWS(s, pa));
             /* the emulator's small checks also catch what Windows writes without a job: always there */
             if (from && (InterlockedExchange(&R->Dirty, 0) || !R->HasChip)) {
-                if (!R->Chip.On || !ShowByChip(s, (ULONG)pa))
-                    ShowByCpu(s, from);
+                if (!R->Chip.On || !ShowByChip(s, pa))
+                    ShowByCpu(s, from, pa);
             }
         }
         UnlockScreen(s);
@@ -868,7 +882,7 @@ static VOID Beat(PVOID Context)
             RtlZeroMemory(&n, sizeof(n));
             n.s = s;
             n.d.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-            n.d.CrtcVsync.PhysicalAddress.QuadPart = pa;
+            n.d.CrtcVsync.PhysicalAddress.QuadPart = SHOW_PA(pa);
             Notify(&n);
             R->Vsyncs++;
         }
@@ -885,7 +899,23 @@ static NTSTATUS APIENTRY RSetAddress(const HANDLE Adapter, const DXGKARG_SETVIDP
 
     if (A->VidPnSourceId != 0)
         return STATUS_INVALID_PARAMETER;
-    (VOID)InterlockedExchange64(&R->Primary, A->PrimaryAddress.QuadPart);
+    {
+        /* the numbers of a program's own picture: only if they fit to the panel and into the memory */
+        const SCREEN     *s = Adapter;
+        const ALLOC_INFO *i = A->hAllocation ? &((const ALLOC *)A->hAllocation)->Info : NULL;
+        ULONG             pitch = s->Info.Pitch, turn = D3DKMDT_VPPR_IDENTITY;
+
+        if (i && i->Rotation >= D3DKMDT_VPPR_IDENTITY && i->Rotation <= D3DKMDT_VPPR_ROTATE270) {
+            const BOOLEAN side = i->Rotation == D3DKMDT_VPPR_ROTATE90 || i->Rotation == D3DKMDT_VPPR_ROTATE270;
+            const ULONG   w = side ? s->Info.Height : s->Info.Width, h = side ? s->Info.Width : s->Info.Height;
+
+            if (i->Width != w || i->Height != h || i->Pitch < w * 4 || i->Pitch > 0x20000 || (i->Pitch & 127) != 0 || (ULONGLONG)i->Pitch * h > i->Bytes)
+                return STATUS_INVALID_PARAMETER;
+            pitch = i->Pitch;
+            turn = i->Rotation;
+        }
+        (VOID)InterlockedExchange64(&R->Primary, SHOW(A->PrimaryAddress.QuadPart, pitch, turn));
+    }
     (VOID)InterlockedExchange(&R->Dirty, 1);
     R->Flips++;
     return STATUS_SUCCESS;
@@ -1087,7 +1117,7 @@ static NTSTATUS APIENTRY RDescribeAllocation(const HANDLE Adapter, DXGKARG_DESCR
     A->RefreshRate.Numerator = 60;
     A->RefreshRate.Denominator = 1;
     A->PrivateDriverFormatAttribute = 0;
-    A->Rotation = D3DDDI_ROTATION_IDENTITY;
+    A->Rotation = p->Info.Rotation >= D3DDDI_ROTATION_IDENTITY && p->Info.Rotation <= D3DDDI_ROTATION_270 ? (D3DDDI_ROTATION)p->Info.Rotation : D3DDDI_ROTATION_IDENTITY;
     return STATUS_SUCCESS;
 }
 
@@ -1305,7 +1335,7 @@ static VOID Turn(RECT *r, D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation, LONG W, 
 /* the screen's own picture memory */
 static BOOLEAN IsPrimary(const OPENED *o)
 {
-    return o->Alloc->Info.Kind == T550_ALLOC_PRIMARY;
+    return o->Alloc->Info.Kind == T550_ALLOC_PRIMARY && o->Alloc->Info.Rotation == 0;
 }
 
 static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
@@ -1335,6 +1365,11 @@ static NTSTATUS APIENTRY RPresent(const HANDLE Context, DXGKARG_PRESENT *A)
     whole.bottom = rot == D3DKMDT_VPPR_ROTATE90 || rot == D3DKMDT_VPPR_ROTATE270 ? w : h;
     dst = A->DstRect;
     src = A->SrcRect;
+    if (to->Alloc->Info.Kind == T550_ALLOC_PRIMARY && !IsPrimary(to) && !(so && IsPrimary(so))) {
+        rot = turn = op = D3DKMDT_VPPR_IDENTITY;        /* a program's own upright picture: turned when it is shown */
+        whole.right = w;
+        whole.bottom = h;
+    }
     if (rot != D3DKMDT_VPPR_IDENTITY && so && !A->Flags.ColorFill && IsPrimary(so)) {
         Turn(&src, rot, (LONG)so->Alloc->Info.Width, (LONG)so->Alloc->Info.Height);
         if (IsPrimary(to)) {
@@ -1913,7 +1948,6 @@ static NTSTATUS RenderStart(SCREEN *s)
         RenderStop(s);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    R->ShownBytes = (ULONGLONG)s->Info.Pitch * s->Info.Height;
     if (IsTablet(s)) {
         R->HasChip = StartChip(R);
         if (!R->HasChip) {
