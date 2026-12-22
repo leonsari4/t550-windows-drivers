@@ -78,19 +78,20 @@ typedef struct {
 static const COMP g_Comp[] = {
     {L"t550plat", L"CPU speed", L"200 MHz to 1.2 GHz by load, temperature protection, USB speed, GPU test",
      L"ACPI\\T5500001", L"v0.57", NULL},
-    {L"t550touch", L"Touchscreen", L"10 fingers, Back and Recent touch keys",
+    {L"t550touch", L"Touchscreen", L"10 fingers, Back and Recent touch keys with actions of your choice",
      L"ACPI\\T5500002", L"v0.57", NULL},
-    {L"t550keys", L"Buttons and screen", L"Volume, Home and power key, cover, screen brightness",
+    {L"t550keys", L"Buttons and screen", L"Volume, Home and power key with actions of your choice, cover, brightness",
      L"ACPI\\T5500003", L"v0.57", NULL},
     {L"t550batt", L"Battery and charging", L"Battery level, charging like Android, power for USB devices (OTG)",
      L"ACPI\\T5500004", L"v0.57", NULL},
     {L"t550accel", L"Rotation and light sensor", L"Turns the screen with the tablet; measures the light around it",
      L"ACPI\\T5500005", L"v0.57", L"t550plat"},
-    {L"t550disp", L"Built-in screen (spare)", L"Only a spare: Windows normally keeps its own screen driver",
+    {L"t550disp", L"GPU and screen driver (work in progress)",
+     L"Replaces Microsoft's screen driver, not faster yet. Asks at the next start if you see the picture",
      L"ACPI\\T5500006", L"v0.58", NULL},
     {L"t550pep", L"CPU speed in Task Manager", L"Tells Windows the real CPU speed",
      L"ACPI\\T5500011", L"v0.59", NULL},
-    {L"app", L"T550 Drivers app", L"Status, settings and reports; passes the Windows power mode to the CPU",
+    {L"app", L"T550 Drivers app", L"Status, settings and reports; its helper runs the button actions",
      NULL, NULL, NULL},
 };
 #define NCOMP       ((int)ARRAYSIZE(g_Comp))
@@ -105,6 +106,10 @@ static int     g_Row[ARRAYSIZE(g_Comp)], g_NRow;    /* the lines shown: all part
 #define UNINST_EXE   L"T550-Drivers-Uninstall.exe"
 #define UNINSTALL_KEY L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\T550Drivers"
 #define SVC_NAME      L"T550PowerMode"
+#define COMP_DISP     L"t550disp"
+/* the screen driver's way back, as in common/t550ioctl.h */
+#define DISP_REG      L"SYSTEM\\CurrentControlSet\\Control\\T550Disp"
+#define T550_REG      L"SOFTWARE\\T550"
 #define SVC_DISPLAY   L"T550 power mode helper"
 
 static wchar_t g_Dir[MAX_PATH];
@@ -329,8 +334,8 @@ static int ServiceInstall(void)
         }
     }
     if (svc != NULL) {
-        desc.lpDescription = (LPWSTR)L"Passes the Windows power mode (battery saver ... best performance) to the "
-                                     L"SM-T550 CPU speed driver.";
+        desc.lpDescription = (LPWSTR)L"SM-T550: passes the Windows power mode to the CPU speed driver, keeps the clock "
+                                     L"right and runs the button actions.";
         (void)ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
         if (StartServiceW(svc, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) {
             Log(L"power mode helper: running");
@@ -858,7 +863,55 @@ static void Survey(void)
     HeapFree(GetProcessHeap(), 0, list);
 }
 
-/* the lines of the first page and their ticks: install = everything except what the user left out before */
+static DWORD DispGet(const wchar_t *Name)
+{
+    DWORD v = 0, size = sizeof(v);
+
+    return RegGetValueW(HKEY_LOCAL_MACHINE, DISP_REG, Name, RRF_RT_REG_DWORD, NULL, &v, &size) == ERROR_SUCCESS ? v : 0;
+}
+
+/*
+ * The screen driver goes over Microsoft's own one, which pnputil never does: Windows ranks a driver signed by
+ * Microsoft higher.  The driver keeps a way back in the registry (t550disp/disp.c): it starts from zero here.
+ */
+static DWORD InstallDisp(const wchar_t *Inf)
+{
+    typedef BOOL (WINAPI *PFN_UPDATE)(HWND, LPCWSTR, LPCWSTR, DWORD, PBOOL);
+    static const wchar_t *zero[] = {L"ArmedBoot", L"Confirmed", L"Blocked"};
+    HMODULE    nd = LoadLibraryExW(L"newdev.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    PFN_UPDATE update = nd != NULL ? (PFN_UPDATE)(void *)GetProcAddress(nd, "UpdateDriverForPlugAndPlayDevicesW") : NULL;
+    DWORD      boot = *(volatile const DWORD *)(ULONG_PTR)0x7FFE02C4;     /* KUSER_SHARED_DATA.BootId */
+    DWORD      v = 0, code = ERROR_SUCCESS;
+    BOOL       restart = FALSE;
+    size_t     i;
+
+    if (update == NULL) {
+        Log(L"screen driver: newdev.dll not usable (error %lu)", GetLastError());
+        return ERROR_PROC_NOT_FOUND;
+    }
+    for (i = 0; i < ARRAYSIZE(zero); i++) {
+        code = (DWORD)RegSetKeyValueW(HKEY_LOCAL_MACHINE, DISP_REG, zero[i], REG_DWORD, &v, sizeof(v));
+        if (code != ERROR_SUCCESS) {
+            break;
+        }
+    }
+    if (code == ERROR_SUCCESS) {
+        code = (DWORD)RegSetKeyValueW(HKEY_LOCAL_MACHINE, DISP_REG, L"InstallBoot", REG_DWORD, &boot, sizeof(boot));
+    }
+    if (code != ERROR_SUCCESS) {
+        Log(L"screen driver: the way back cannot be stored (error %lu), not installed", code);
+        return code;
+    }
+    /* 1 = INSTALLFLAG_FORCE, 4 = INSTALLFLAG_NONINTERACTIVE */
+    if (!update(NULL, L"ACPI\\T5500006", Inf, 1 | 4, &restart)) {
+        code = GetLastError();
+    }
+    Log(L"screen driver put over Microsoft's: error 0x%08lx, restart %s, boot %lu", code, restart ? L"yes" : L"no", boot);
+    return code;
+}
+
+/* the lines of the first page and their ticks: install = everything except what the user left out before; the
+   screen driver only when it is in use (its first installation is the user's own decision) */
 static void InitList(const wchar_t *Select)
 {
     wchar_t skipped[512] = L"";
@@ -878,6 +931,9 @@ static void InitList(const wchar_t *Select)
         g_Row[g_NRow++] = i;
         g_Sel[i] = Select != NULL ? InList(Select, g_Comp[i].Id)
                                   : (g_UninstallMode || g_Have[i] || !InList(skipped, g_Comp[i].Id));
+        if (Select == NULL && !g_UninstallMode && wcscmp(g_Comp[i].Id, COMP_DISP) == 0 && !DispGet(L"Confirmed")) {
+            g_Sel[i] = FALSE;
+        }
     }
     g_ListPos = 0;
     g_ListFocus = 0;
@@ -1002,7 +1058,7 @@ static void SetupUninstallSteps(void)
 /* ------------------------------------------------------------------ */
 static DWORD WINAPI InstallWorker(LPVOID Param)
 {
-    wchar_t inf[MAX_PATH], args[MAX_PATH + 64], line[96], clockMsg[512], text[1024];
+    wchar_t inf[MAX_PATH], args[MAX_PATH + 64], line[96], clockMsg[512], text[1536];
     int     failed = 0, trust, i, step = 3;
     BOOL    testsignOn, wasActive;
     DWORD   code;
@@ -1025,8 +1081,8 @@ static DWORD WINAPI InstallWorker(LPVOID Param)
     SetStep(0, ST_RUN, NULL);
     if (g_Sel[COMP_APP]) {
         CloseRunningApp();
-        ServiceStop();
     }
+    ServiceStop();      /* it waits on the buttons and touch drivers: they could not be replaced */
     if (!Extract()) {
         SetStep(0, ST_FAIL, L"failed");
         CloseLog();
@@ -1073,17 +1129,20 @@ static DWORD WINAPI InstallWorker(LPVOID Param)
         SetStep(step, ST_RUN, NULL);
         swprintf(inf, MAX_PATH, L"%s\\%s\\%s.inf", g_Dir, g_Comp[i].Id, g_Comp[i].Id);
         swprintf(args, ARRAYSIZE(args), L"/add-driver \"%s\" /install", inf);
+        if (wcscmp(g_Comp[i].Id, COMP_DISP) == 0 && g_Dev[i]) {
+            code = InstallDisp(inf);
+            swprintf(line, ARRAYSIZE(line), code == 0 ? L"installed" : L"FAILED (0x%08lx)", code);
+            failed += (code != 0);
+            SetStep(step++, code == 0 ? ST_OK : ST_FAIL, line);
+            continue;
+        }
         code = Run(L"pnputil.exe", args);
         /* 0 ok, 3010 ok + restart, 259 = added to the store but no device uses it */
         if ((code == 0 || code == 3010) && g_Dev[i]) {
             st = ST_OK;
             swprintf(line, ARRAYSIZE(line), L"installed");
         } else if (code == 0 || code == 3010 || code == 259) {
-            if (wcscmp(g_Comp[i].Id, L"t550disp") == 0 && g_Dev[i]) {
-                /* also 259 when Windows prefers Microsoft's own driver for the screen device */
-                st = ST_OK;
-                swprintf(line, ARRAYSIZE(line), L"added as a spare");
-            } else if (g_Dev[i]) {
+            if (g_Dev[i]) {
                 st = ST_OK;
                 swprintf(line, ARRAYSIZE(line), L"installed");
             } else {
@@ -1115,6 +1174,8 @@ static DWORD WINAPI InstallWorker(LPVOID Param)
             SetStep(step++, ST_WARN, L"installed; helper failed (see log)");
             break;
         }
+    } else if (g_Have[COMP_APP]) {
+        (void)ServiceInstall();         /* it was stopped above */
     }
     SetStep(step, ST_RUN, NULL);
     RegisterApp(TRUE);
@@ -1122,13 +1183,18 @@ static DWORD WINAPI InstallWorker(LPVOID Param)
     Log(L"done, %d problem(s)", failed);
     CloseLog();
 
-    swprintf(text, ARRAYSIZE(text), L"%s\n\nRestart the tablet to start the drivers.%s\n\nLog: %s",
+    i = CompIndex(COMP_DISP);
+    swprintf(text, ARRAYSIZE(text), L"%s\n\nRestart the tablet to start the drivers.%s%s\n\nLog: %s",
              testsignOn ? (wasActive ? L"Windows test signing is on."
                                      : L"Windows test signing is switched on; it works after the restart.")
                         : L"Windows test signing could NOT be switched on, so Windows will not load the drivers. Is "
                           L"Secure Boot on?",
              g_Sel[COMP_APP] ? L" Then open \"T550 Drivers\" from the Start menu or the desktop: it shows what every "
                                L"driver is doing and has their settings." : L"",
+             (i >= 0 && g_Sel[i] && g_Dev[i])
+                 ? L"\n\nNew screen driver: after the restart Windows asks if you see the picture. If the screen stays "
+                   L"black, hold the power button until the tablet restarts; that start uses Microsoft's driver again."
+                 : L"",
              g_LogPath);
     swprintf(inf, MAX_PATH, L"%s\\t550info.exe", g_Dir);
     g_ExitCode = failed ? 4 : 0;
@@ -1181,6 +1247,7 @@ static DWORD WINAPI UninstallWorker(LPVOID Param)
             g_Have[i] ? L"yes " : L"no", g_HaveVer[i]);
         left += (g_Have[i] && !g_Sel[i]) ? 1 : 0;
     }
+    ServiceStop();      /* it waits on the buttons and touch drivers: they could not be removed */
 
     for (i = 0; i < COMP_APP; i++) {
         REMOVAL r = {0};
@@ -1200,6 +1267,9 @@ static DWORD WINAPI UninstallWorker(LPVOID Param)
         } else {
             SetStep(step++, ST_OK, L"removed");
             removed++;
+            if (wcscmp(g_Comp[i].Id, COMP_DISP) == 0) {
+                Log(L"screen driver settings removed: %ld", RegDeleteTreeW(HKEY_LOCAL_MACHINE, DISP_REG));
+            }
         }
     }
     if (g_Sel[COMP_APP]) {
@@ -1207,8 +1277,11 @@ static DWORD WINAPI UninstallWorker(LPVOID Param)
         CloseRunningApp();
         ServiceRemove();
         Shortcuts(FALSE);
+        Log(L"button settings removed: %ld", RegDeleteTreeW(HKEY_LOCAL_MACHINE, T550_REG L"\\Buttons"));
         SetStep(step++, ST_OK, L"removed");
         removed++;
+    } else if (g_Have[COMP_APP]) {
+        (void)ServiceInstall();         /* it was stopped above */
     }
     all = (left == 0);
 

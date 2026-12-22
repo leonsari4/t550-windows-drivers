@@ -25,12 +25,12 @@ t550plat   CPU speed follows the load like Android: 200 MHz up to 1.2 GHz
            Manager see t550pep.
 t550touch  Touchscreen (10 fingers). The Back key goes back: it sends
            Alt + Left arrow (Back in Edge, Explorer, Settings and most
-           apps). In T550 Drivers > Settings > "Back touch key" it can be
-           Backspace instead (the arrow key above Enter: deletes in text
-           fields), the browser Back key, Escape, or nothing. The Recent
-           key opens Task View (Win+Tab).
-t550keys   Volume Up / Down, Home = Windows key. The power key and closing
-           the cover turn the screen (backlight) off and on again. The
+           apps). The Recent key opens Task View (Win+Tab). Both can do
+           something else, see "Buttons".
+t550keys   Volume Up / Down, Home = Windows key. A short press of the power
+           key and closing the cover turn the screen (backlight) off and
+           on again; holding the power key 1.5 seconds opens Windows'
+           "slide to shut down". Other actions: see "Buttons". The
            screen also follows Windows' "turn off the screen after" setting.
            While you turned the screen off, touches are ignored.
 t550batt   Battery percent, charging state and time left in the taskbar.
@@ -49,9 +49,9 @@ t550accel  Rotation sensor: the screen turns with the tablet, unless the
            rotation lock in the action center is on.
            Also reads the light sensor for Windows (approximate lux). It
            does not change the brightness by itself yet.
-t550disp   Spare driver for the built-in screen. Windows normally keeps
-           its own screen driver, and rotation works with that as long
-           as the firmware is v0.58 or newer.
+t550disp   GPU and screen driver, WORK IN PROGRESS. Replaces Microsoft's
+           basic screen driver. In this first stage the processor still
+           draws, so nothing is faster yet; see "GPU and screen driver".
 t550pep    New, not yet tested on the tablet: tells Windows the real CPU
            speed, so that Task Manager can show it. It only reads the
            clock; t550plat still sets it. Needs firmware v0.59. If a
@@ -67,8 +67,8 @@ administrator rights).
              rotation, screen, system information and the state of
              every driver.
   Settings   CPU speed mode, fixed speed and limit, overclock speed and
-             voltage, brightness, screen off, cover and power key, Back
-             touch key, charging, OTG power, USB speed, rotation fix.
+             voltage, brightness, screen off, cover, all buttons,
+             charging, OTG power, USB speed, rotation fix, screen driver.
   Report     everything as text: "Copy" or "Save on the desktop" for a
              bug report.
 
@@ -84,7 +84,48 @@ If the screen rotates the wrong way, pick another "Rotation fix" entry
 The installer also adds the "T550 power mode helper" service
 (t550info.exe /service, starts with Windows, no window). Windows 10 tells
 only programs about the power mode slider, not drivers; the helper passes
-it on to the CPU speed driver.
+it on to the CPU speed driver. It also keeps the clock right and runs the
+button actions that need a program.
+
+
+Buttons
+-------
+T550 Drivers > Settings > Buttons: Recent, Back, Home, Volume Up, Volume
+Down and the power key (short press, hold, long hold) can each do one of
+these: Start menu, open apps, back, Escape, show the desktop, close the
+window, screenshot, volume, mute, music keys, screen off, lock, slide to
+shut down, shut down, restart, nothing, and more. "Custom key
+combination..." sends any keys you pick; "Custom program, file or web
+page..." opens what you enter, without administrator rights.
+  - The hold time of the power key is 1 to 4 seconds (1.5 at first), the
+    long hold 5 to 7 seconds (it does nothing at first).
+  - While the screen is off, Power and Home always turn it on first.
+  - Holding the power key much longer restarts the tablet. The power chip
+    does that by itself; no setting changes it. It is the way out when
+    Windows is frozen.
+  - "Reset buttons to defaults" puts everything back.
+  - Programs, shut down, restart and "slide to shut down" need the T550
+    Drivers app to be installed (its helper runs them).
+
+
+GPU and screen driver (work in progress)
+----------------------------------------
+The first part of the graphics driver: it shows the Windows picture in
+place of Microsoft's basic screen driver. The processor still copies the
+picture, so do not expect more speed yet. It is only installed when you
+tick it.
+  - At the first start with it, a window asks if the picture looks right.
+    Yes keeps it. No, or no answer, and the next start uses Microsoft's
+    screen driver again.
+  - If the screen stays black: hold the power button until the tablet
+    restarts. That start uses Microsoft's driver.
+  - If even that does not help: hold Volume Up while Windows starts (from
+    the Windows logo on); then no T550 driver loads.
+  - While it is switched off this way, Windows may not turn the screen
+    with the tablet. Removing "GPU and screen driver" with the uninstaller
+    brings Microsoft's driver back completely.
+  - T550 Drivers > Settings > Graphics shows which driver is in use and
+    switches between them (from the next start on).
 
 
 USB speed

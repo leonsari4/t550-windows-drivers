@@ -9,6 +9,14 @@
  * The order of the calls follows Microsoft's display driver documentation and its
  * KMDOD sample. The ACPI device (T5500006) comes from our firmware; without it this
  * driver does not load and Windows keeps its basic display driver.
+ *
+ * WORK IN PROGRESS: this is the first stage of the GPU driver. The processor still copies the
+ * picture, as Microsoft's basic driver does; the graphics chip joins in later versions.
+ *
+ * Way back (T550_DISP_REG): every start is marked in the registry until it is known to be good.
+ * If a mark of an earlier start is still there, this driver refuses to start and Windows shows
+ * the picture with its basic display driver. Before the user has confirmed that the picture is
+ * there, only the user's answer (asked by the T550 service) removes the mark.
  */
 #define DXGKDDI_INTERFACE_VERSION DXGKDDI_INTERFACE_VERSION_WIN8
 #include <ntddk.h>
@@ -16,6 +24,7 @@
 #include <ntddvdeo.h>
 #include <d3dkmddi.h>
 #include <dispmprt.h>
+#include "../common/t550ioctl.h"
 
 #define T550_TAG   'sD5T'
 #define VIEWS      1
@@ -32,9 +41,123 @@ typedef struct _SCREEN {
     BOOLEAN                  Visible;
     DEVICE_POWER_STATE       MonitorPower;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation;
+    ULONGLONG                StartTime;     /* interrupt time, 100 ns */
+    ULONGLONG                NextReport;
+    ULONG                    Presents;      /* pictures copied since the start */
+    ULONGLONG                CopyTicks;     /* time spent in them and the pixels copied */
+    ULONGLONG                CopyPixels;
+    ULONG                    LongestUs;
+    BOOLEAN                  Armed;         /* confirmed driver: take the mark away after a minute */
 } SCREEN;
 
 DRIVER_INITIALIZE DriverEntry;
+
+/* ---------- registry: the way back, and what the app shows ---------- */
+
+#define REG_BASE  L"\\Registry\\Machine\\" T550_DISP_REG
+#define REG_LIVE  REG_BASE L"\\" T550_DISP_LIVE
+
+/* the installer reads the same number in user mode (0x7FFE02C4) */
+C_ASSERT(FIELD_OFFSET(KUSER_SHARED_DATA, BootId) == 0x2C4);
+
+static HANDLE RegOpen(PCWSTR Path, ULONG Options)
+{
+    UNICODE_STRING n;
+    OBJECT_ATTRIBUTES a;
+    HANDLE h = NULL;
+
+    RtlInitUnicodeString(&n, Path);
+    InitializeObjectAttributes(&a, &n, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    return NT_SUCCESS(ZwCreateKey(&h, KEY_READ | KEY_WRITE, &a, 0, NULL, Options, NULL)) ? h : NULL;
+}
+
+static ULONG RegGet(HANDLE Key, PCWSTR Name)
+{
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    KEY_VALUE_PARTIAL_INFORMATION *v = (KEY_VALUE_PARTIAL_INFORMATION *)buf;
+    UNICODE_STRING n;
+    ULONG len = 0, r = 0;
+
+    RtlInitUnicodeString(&n, Name);
+    if (Key && NT_SUCCESS(ZwQueryValueKey(Key, &n, KeyValuePartialInformation, v, sizeof(buf), &len)) &&
+        v->Type == REG_DWORD && v->DataLength == sizeof(ULONG))
+        RtlCopyMemory(&r, v->Data, sizeof(r));
+    return r;
+}
+
+static VOID RegPut(HANDLE Key, PCWSTR Name, ULONG Value)
+{
+    UNICODE_STRING n;
+
+    RtlInitUnicodeString(&n, Name);
+    if (Key)
+        (VOID)ZwSetValueKey(Key, &n, 0, REG_DWORD, &Value, sizeof(Value));
+}
+
+/* FALSE = do not start: Windows' basic display driver has to show the picture */
+static BOOLEAN GuardStart(SCREEN *s)
+{
+    const ULONG boot = SharedUserData->BootId;
+    HANDLE k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
+    ULONG armed;
+
+    if (!k)
+        return FALSE;                   /* without the way back it does not start either */
+    armed = RegGet(k, L"ArmedBoot");
+    if (armed != 0 && armed != boot && RegGet(k, L"Blocked") == T550_DISP_BLK_NO) {
+        RegPut(k, L"Blocked", T550_DISP_BLK_GUARD);
+        RegPut(k, L"Confirmed", 0);
+    }
+    if (RegGet(k, L"Blocked") != T550_DISP_BLK_NO) {
+        (VOID)ZwFlushKey(k);
+        ZwClose(k);
+        return FALSE;
+    }
+    /* right after the installation the change is live: the real test is the next start of Windows */
+    if (RegGet(k, L"InstallBoot") != boot || RegGet(k, L"Confirmed") != 0) {
+        RegPut(k, L"ArmedBoot", boot);
+        (VOID)ZwFlushKey(k);
+        s->Armed = RegGet(k, L"Confirmed") != 0;
+    }
+    ZwClose(k);
+    return TRUE;
+}
+
+static VOID GuardGood(SCREEN *s)
+{
+    HANDLE k;
+
+    s->Armed = FALSE;
+    k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
+    if (k) {
+        RegPut(k, L"ArmedBoot", 0);
+        ZwClose(k);
+    }
+}
+
+static VOID LiveReport(SCREEN *s, NTSTATUS Status)
+{
+    HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
+    LARGE_INTEGER f;
+
+    if (!k)
+        return;
+    (VOID)KeQueryPerformanceCounter(&f);
+    RegPut(k, L"Boot", SharedUserData->BootId);
+    RegPut(k, L"Status", (ULONG)Status);
+    RegPut(k, L"Running", s->Started);
+    RegPut(k, L"Width", s->Info.Width);
+    RegPut(k, L"Height", s->Info.Height);
+    RegPut(k, L"Pitch", s->Info.Pitch);
+    RegPut(k, L"Format", (ULONG)s->Info.ColorFormat);
+    RegPut(k, L"Address", s->Info.PhysicAddress.LowPart);
+    RegPut(k, L"Rotation", (ULONG)s->Rotation);
+    RegPut(k, L"Presents", s->Presents);
+    RegPut(k, L"CopyMs", (ULONG)(s->CopyTicks * 1000 / f.QuadPart));
+    RegPut(k, L"CopyKPixels", (ULONG)(s->CopyPixels / 1000));
+    RegPut(k, L"LongestUs", s->LongestUs);
+    ZwClose(k);
+}
 
 /* ---------- picture memory ---------- */
 
@@ -91,6 +214,7 @@ static VOID CopyRect32(SCREEN *s, const UCHAR *src, LONG pitch, const RECT *in,
     if (r.bottom > sh) r.bottom = sh;
     if (r.left >= r.right || r.top >= r.bottom)
         return;
+    s->CopyPixels += (ULONGLONG)(r.right - r.left) * (ULONG)(r.bottom - r.top);
 
     switch (rot) {
     case D3DKMDT_VPPR_ROTATE90:
@@ -173,6 +297,20 @@ static NTSTATUS DispRemoveDevice(const PVOID Context)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS TakeScreen(SCREEN *s)
+{
+    /* fails if this device does not own the picture from the firmware: then Windows keeps its basic driver */
+    NTSTATUS st = s->Dxgk.DxgkCbAcquirePostDisplayOwnership(s->Dxgk.DeviceHandle, &s->Info);
+
+    if (!NT_SUCCESS(st))
+        return st;
+    if (!s->Info.Width || !s->Info.Height || s->Info.Pitch < s->Info.Width * 4 || !s->Info.PhysicAddress.QuadPart)
+        return STATUS_UNSUCCESSFUL;
+    if (s->Info.ColorFormat != D3DDDIFMT_X8R8G8B8 && s->Info.ColorFormat != D3DDDIFMT_A8R8G8B8)
+        return STATUS_GRAPHICS_DRIVER_MISMATCH;
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS DispStartDevice(const PVOID Context, PDXGK_START_INFO StartInfo, PDXGKRNL_INTERFACE Dxgk,
                                 PULONG Views, PULONG Children)
 {
@@ -182,18 +320,22 @@ static NTSTATUS DispStartDevice(const PVOID Context, PDXGK_START_INFO StartInfo,
     UNREFERENCED_PARAMETER(StartInfo);
     RtlCopyMemory(&s->Dxgk, Dxgk, min(sizeof(s->Dxgk), Dxgk->Size));
     RtlZeroMemory(&s->Info, sizeof(s->Info));
-    /* fails if this device does not own the picture from the firmware: then Windows keeps its basic driver */
-    st = s->Dxgk.DxgkCbAcquirePostDisplayOwnership(s->Dxgk.DeviceHandle, &s->Info);
-    if (!NT_SUCCESS(st))
+    s->Started = FALSE;
+    /* before the picture is taken from Windows, so that its basic driver can go on with it */
+    st = GuardStart(s) ? TakeScreen(s) : STATUS_DEVICE_NOT_READY;
+    if (!NT_SUCCESS(st)) {
+        LiveReport(s, st);
         return st;
-    if (!s->Info.Width || !s->Info.Height || s->Info.Pitch < s->Info.Width * 4 || !s->Info.PhysicAddress.QuadPart)
-        return STATUS_UNSUCCESSFUL;
-    if (s->Info.ColorFormat != D3DDDIFMT_X8R8G8B8 && s->Info.ColorFormat != D3DDDIFMT_A8R8G8B8)
-        return STATUS_GRAPHICS_DRIVER_MISMATCH;
+    }
     s->MonitorPower = PowerDeviceD0;
     s->Rotation = D3DKMDT_VPPR_IDENTITY;
     s->Visible = FALSE;
+    s->Presents = s->LongestUs = 0;
+    s->CopyTicks = s->CopyPixels = 0;
+    s->StartTime = KeQueryInterruptTime();
+    s->NextReport = 0;
     s->Started = TRUE;
+    LiveReport(s, st);
     *Views = VIEWS;
     *Children = CHILDREN;
     return STATUS_SUCCESS;
@@ -205,6 +347,7 @@ static NTSTATUS DispStopDevice(const PVOID Context)
 
     UnmapScreen(s);
     s->Started = FALSE;
+    LiveReport(s, STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -645,6 +788,8 @@ static NTSTATUS APIENTRY DispPresent(const HANDLE Adapter, const DXGKARG_PRESENT
 {
     SCREEN *s = Adapter;
     D3DKMDT_VIDPN_PRESENT_PATH_ROTATION rot = P->Flags.Rotate ? s->Rotation : D3DKMDT_VPPR_IDENTITY;
+    LARGE_INTEGER t0, t1, f;
+    ULONGLONG now;
     ULONG i;
 
     if (!s->Started)
@@ -653,6 +798,7 @@ static NTSTATUS APIENTRY DispPresent(const HANDLE Adapter, const DXGKARG_PRESENT
         return STATUS_INVALID_PARAMETER;
     if (!s->Active || !s->Visible || s->MonitorPower > PowerDeviceD0)
         return STATUS_SUCCESS;
+    t0 = KeQueryPerformanceCounter(&f);
     /* runs in the caller's context at passive level; the source can be a user-mode address */
     __try {
         for (i = 0; i < P->NumMoves; i++)
@@ -663,6 +809,17 @@ static NTSTATUS APIENTRY DispPresent(const HANDLE Adapter, const DXGKARG_PRESENT
         return GetExceptionCode();
     }
     KeMemoryBarrier();
+    t1 = KeQueryPerformanceCounter(NULL);
+    s->CopyTicks += (ULONGLONG)(t1.QuadPart - t0.QuadPart);
+    s->LongestUs = max(s->LongestUs, (ULONG)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart));
+    s->Presents++;
+    now = KeQueryInterruptTime();
+    if (now >= s->NextReport && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        s->NextReport = now + 5 * 10000000ULL;
+        LiveReport(s, STATUS_SUCCESS);
+        if (s->Armed && now - s->StartTime > 60 * 10000000ULL)
+            GuardGood(s);
+    }
     return STATUS_SUCCESS;
 }
 

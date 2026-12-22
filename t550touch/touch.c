@@ -11,9 +11,8 @@
  *
  * The capacitive keys (T15; bit 0 Recent, bit 1 Back as in Samsung's
  * mxt_t driver for board revision 3 and later): Recent = Win+Tab (Task
- * View); Back = Alt+Left by default (the "back" shortcut of Explorer,
- * browsers and Settings; Backspace did nothing outside text fields), or
- * Backspace, browser Back, Escape or nothing (setting "BackKey", t550info).
+ * View), Back = Alt+Left (the "back" shortcut of Explorer, browsers and
+ * Settings) unless the user picked other actions (T550_ACT_*, t550info).
  * A held key is always released when the screen turns off or the
  * controller is reset, so a key can never stay down (Windows would repeat
  * it).
@@ -22,6 +21,7 @@
 #include <initguid.h>
 #include "../common/t550ioctl.h"
 #include "../common/t550vhf.h"
+#include "../common/t550act.h"
 
 #define GPIO_SDA        18
 #define GPIO_SCL        19
@@ -271,7 +271,10 @@ typedef struct _TOUCH {
     ULONG            T15Keys;
     BOOLEAN          BackDown, RecentDown;
     BOOLEAN          KeysSent;      /* the last key reports had a key down */
-    ULONG            BackKey;       /* T550_BACKKEY_* */
+    ULONG            Act[2];        /* what Recent and Back do (T550_ACT_*, by T550_BTN_*), 0 = normal */
+    ULONG            Held[2];       /* key and media actions Windows was told are down */
+    ULONG            Event[2];      /* for the T550 service, sent when the lock is free */
+    T550_ACTQ        ActQ;
     ULONG            BackPresses, RecentPresses;
     ULONGLONG        LastTouchUs;
     ULONGLONG        RetryAtUs;
@@ -587,14 +590,20 @@ static VOID SendTouch(PTOUCH T)
     T->Reports++;
 }
 
-static const CHAR *BackKeyName(ULONG V)
+static ULONG BtnAction(PTOUCH T, ULONG Btn)
+{
+    return T->Act[Btn] != T550_ACT_DEFAULT ? T->Act[Btn] : T550BtnNormal(Btn);
+}
+
+/* the setting of 1.0.38 and older ("BackKey") as an action */
+static ULONG OldBackKey(ULONG V)
 {
     switch (V) {
-    case T550_BACKKEY_BACKSPACE: return "Backspace";
-    case T550_BACKKEY_ALT_LEFT: return "Alt+Left";      /* no ")" in names: the app reads up to ")" */
-    case T550_BACKKEY_BROWSER: return "browser Back";
-    case T550_BACKKEY_ESCAPE: return "Escape";
-    default: return "nothing";
+    case T550_BACKKEY_BACKSPACE: return T550_ACT_KEYS(0, HID_KBD_BACKSPACE);
+    case T550_BACKKEY_BROWSER: return T550_ACT_MEDIA(HID_CONS_AC_BACK);
+    case T550_BACKKEY_ESCAPE: return T550_ACT_KEYS(0, HID_KBD_ESCAPE);
+    case T550_BACKKEY_NONE: return T550_ACT_NONE;
+    default: return T550_ACT_DEFAULT;
     }
 }
 
@@ -603,42 +612,34 @@ static VOID SendKeys(PTOUCH T)
 {
     HID_KBD_REPORT      k;
     HID_CONSUMER_REPORT c;
-    BOOLEAN             any = FALSE;
+    USHORT              u[1];
 
     RtlZeroMemory(&k, sizeof(k));
     k.ReportId = RID_KBD;
     c.ReportId = RID_CONSUMER;
-    c.Usage = 0;
-    if (T->RecentDown) {
-        k.Modifiers = HID_KBD_LEFT_GUI_BIT;     /* Recent wins if both are touched */
-        k.Keys[0] = HID_KBD_TAB;
-        any = TRUE;
-    } else if (T->BackDown) {
-        switch (T->BackKey) {
-        case T550_BACKKEY_BACKSPACE:
-            k.Keys[0] = HID_KBD_BACKSPACE;
-            any = TRUE;
-            break;
-        case T550_BACKKEY_ALT_LEFT:
-            k.Modifiers = HID_KBD_LEFT_ALT_BIT;
-            k.Keys[0] = HID_KBD_LEFT_ARROW;
-            any = TRUE;
-            break;
-        case T550_BACKKEY_BROWSER:
-            c.Usage = HID_CONS_AC_BACK;
-            any = TRUE;
-            break;
-        case T550_BACKKEY_ESCAPE:
-            k.Keys[0] = HID_KBD_ESCAPE;
-            any = TRUE;
-            break;
-        default:
-            break;
-        }
-    }
+    /* Recent wins if both are touched */
+    T550ActReports(T->Held, T->Held[T550_BTN_RECENT] != 0 ? 1 : 2, &k.Modifiers, k.Keys, u, 1);
+    c.Usage = u[0];
     Submit(T, &k, sizeof(k), RID_KBD);
     Submit(T, &c, sizeof(c), RID_CONSUMER);
-    T->KeysSent = any;
+    T->KeysSent = (T->Held[0] | T->Held[1]) != 0;
+}
+
+/* a touch key went down or up */
+static VOID KeyChange(PTOUCH T, ULONG Btn, BOOLEAN Down)
+{
+    ULONG a = BtnAction(T, Btn);
+
+    if (!Down) {
+        if (T->Held[Btn] != 0 && !T->KeysSent && !ScreenIsOff(T)) {
+            SendKeys(T);        /* down and up in one batch of messages: Windows must see both */
+        }
+        T->Held[Btn] = 0;
+    } else if (T550_ACT_KIND(a) == 2 || T550_ACT_KIND(a) == 3) {
+        T->Held[Btn] = a;
+    } else if (a != T550_ACT_NONE) {
+        T->Event[Btn] = a;
+    }
 }
 
 /* forget the keys and release whatever Windows was told is down */
@@ -647,6 +648,7 @@ static VOID ReleaseKeys(PTOUCH T)
     BOOLEAN wasDown = T->KeysSent || T->BackDown || T->RecentDown;
 
     T->BackDown = T->RecentDown = FALSE;
+    T->Held[0] = T->Held[1] = 0;
     T->T15Keys = 0;
     if (wasDown) {
         SendKeys(T);
@@ -739,9 +741,15 @@ static BOOLEAN HandleMessage(PTOUCH T, const UCHAR *M, BOOLEAN *TouchChanged, BO
 
         if ((keys & 0x1) && !(T->T15Keys & 0x1)) {
             T->RecentPresses++;
+            KeyChange(T, T550_BTN_RECENT, TRUE);
+        } else if (!(keys & 0x1) && (T->T15Keys & 0x1)) {
+            KeyChange(T, T550_BTN_RECENT, FALSE);
         }
         if ((keys & 0x2) && !(T->T15Keys & 0x2)) {
             T->BackPresses++;
+            KeyChange(T, T550_BTN_BACK, TRUE);
+        } else if (!(keys & 0x2) && (T->T15Keys & 0x2)) {
+            KeyChange(T, T550_BTN_BACK, FALSE);
         }
         T->T15Keys = keys;
         T->RecentDown = (keys & 0x1) ? TRUE : FALSE;
@@ -815,6 +823,7 @@ report:
         /* screen off: forget contacts, send no touches; release a held key */
         RtlZeroMemory(T->C, sizeof(T->C));
         ReleaseKeys(T);
+        T->Event[0] = T->Event[1] = 0;
         return;
     }
     if (touchChanged || T->MoreReports) {
@@ -846,7 +855,7 @@ static VOID TouchTick(PVOID Context)
 {
     PTOUCH    T = (PTOUCH)Context;
     ULONGLONG now = T550NowUs();
-    ULONG     period;
+    ULONG     period, event[2], i;
 
     KeAcquireGuardedMutex(&T->Lock);
     T->Polls++;
@@ -861,7 +870,15 @@ static VOID TouchTick(PVOID Context)
     }
     ReadMessages(T);
     AdaptBusSpeed(T);
+    event[0] = T->Event[0];
+    event[1] = T->Event[1];
+    T->Event[0] = T->Event[1] = 0;
     KeReleaseGuardedMutex(&T->Lock);
+    for (i = 0; i < 2; i++) {
+        if (event[i] != 0 && !T550ActSend(&T->ActQ, i, event[i])) {
+            T550Log(&T->Log, "%s key: the T550 service is not listening", g_ActBtn[i]);
+        }
+    }
 
     if (ScreenIsOff(T)) {
         period = POLL_OFF_US;
@@ -948,11 +965,14 @@ static NTSTATUS TouchDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     KeInitializeGuardedMutex(&T->Lock);
     T550LogInit(&T->Log);
     T->Bus.HalfUs = 2;
-    T->BackKey = T550_BACKKEY_DEFAULT;
+    s = T550ActInit(dev, &T->ActQ);
+    if (!NT_SUCCESS(s)) {
+        return s;
+    }
 
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         UNICODE_STRING n;
-        ULONG          v = 0;
+        ULONG          v = 0, i;
 
         RtlInitUnicodeString(&n, L"Disable");
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &n, &v)) && v != 0) {
@@ -964,7 +984,13 @@ static NTSTATUS TouchDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         }
         RtlInitUnicodeString(&n, L"BackKey");
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &n, &v)) && v <= T550_BACKKEY_MAX) {
-            T->BackKey = v;
+            T->Act[T550_BTN_BACK] = OldBackKey(v);
+        }
+        for (i = 0; i < 2; i++) {
+            RtlInitUnicodeString(&n, g_ActReg[i]);
+            if (NT_SUCCESS(WdfRegistryQueryULong(key, &n, &v)) && T550ActValid(v)) {
+                T->Act[i] = v;
+            }
         }
         WdfRegistryClose(key);
     }
@@ -1090,7 +1116,11 @@ static VOID TouchIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
 
     UNREFERENCED_PARAMETER(OutLen);
     UNREFERENCED_PARAMETER(InLen);
-    if (Code == IOCTL_T550_GET_STATUS) {
+    if (Code == IOCTL_T550_BTN_WAIT) {
+        if (T550ActWait(&T->ActQ, Request, OutLen, &s)) {
+            return;             /* completed when a touch key needs the service */
+        }
+    } else if (Code == IOCTL_T550_GET_STATUS) {
         CHAR     *buf;
         size_t    len;
         T550_TEXT t;
@@ -1111,13 +1141,19 @@ static VOID TouchIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
                      T->Cfg1, active);
             T550Text(&t, "I2C            : %u us half period (%u kHz), %u transfers, %u errors, %u recoveries\r\n",
                      T->Bus.HalfUs, 500 / T->Bus.HalfUs, T->Bus.Transfers, T->Bus.Errors, T->Bus.Recoveries);
+            for (i = 0; i < 2; i++) {
+                T550Text(&t, "Button         : %s = ", g_ActBtn[i]);
+                T550ActText(&t, BtnAction(T, i));
+                T550Text(&t, "%s\r\n", T->Act[i] == T550_ACT_DEFAULT ? " (normal)" : " (changed)");
+            }
+            T550Text(&t, "Button service : %u actions sent, %u lost (service not listening)\r\n", T->ActQ.Sent, T->ActQ.Unsent);
             T550Text(&t, "Counters       : %u polls, %u messages, %u reports, %u inits, VHF %s\r\n", T->Polls,
                      T->Messages, T->Reports, T->InitCount, T->VhfStarted ? "started" : "NOT started");
             T550Text(&t, "Screen         : %s, Windows input mode %u\r\n", ScreenIsOff(T) ? "off" : "on",
                      T->DeviceMode);
             if (T->T15Min != 0) {
-                T550Text(&t, "Keys           : Back %s (%u x, sends %s), Recent %s (%u x, Task View), raw %02x\r\n",
-                         T->BackDown ? "DOWN" : "up", T->BackPresses, BackKeyName(T->BackKey),
+                T550Text(&t, "Keys           : Back %s (%u x), Recent %s (%u x), raw %02x\r\n",
+                         T->BackDown ? "DOWN" : "up", T->BackPresses,
                          T->RecentDown ? "DOWN" : "up", T->RecentPresses, T->T15Keys & 0xFF);
             } else {
                 T550Text(&t, "Keys           : no key object (T15) in this controller - Back/Recent not available\r\n");
@@ -1132,13 +1168,16 @@ static VOID TouchIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
 
         s = WdfRequestRetrieveInputBuffer(Request, sizeof(T550_SET_VALUE), (PVOID *)&in, NULL);
         if (NT_SUCCESS(s)) {
-            if (in->Key == T550_KEY_TOUCH_BACKKEY && in->Value >= 0 && in->Value <= T550_BACKKEY_MAX) {
+            if (in->Key >= T550_KEY_BTN_ACT && in->Key < T550_KEY_BTN_ACT + 2 && in->Value >= 0 &&
+                T550ActValid((ULONG)in->Value)) {
+                ULONG btn = in->Key - T550_KEY_BTN_ACT;
+
                 KeAcquireGuardedMutex(&T->Lock);
                 ReleaseKeys(T);             /* nothing may stay down under the old meaning */
-                T->BackKey = (ULONG)in->Value;
-                T550Log(&T->Log, "Back key now sends %s", BackKeyName(T->BackKey));
+                T->Act[btn] = (ULONG)in->Value;
+                T550Log(&T->Log, "%s key: action %05x", g_ActBtn[btn], (ULONG)in->Value);
                 KeReleaseGuardedMutex(&T->Lock);
-                RegSet(L"BackKey", (ULONG)in->Value);
+                RegSet(g_ActReg[btn], (ULONG)in->Value);
             } else {
                 s = STATUS_INVALID_PARAMETER;
             }

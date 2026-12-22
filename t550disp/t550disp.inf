@@ -47,4 +47,4 @@ ServiceBinary = %13%\t550disp.sys
 [Strings]
 ProviderName = "T550 Windows Project"
 DiskName     = "T550 Drivers"
-DeviceDesc   = "SM-T550 built-in screen"
+DeviceDesc   = "SM-T550 GPU and screen (work in progress)"

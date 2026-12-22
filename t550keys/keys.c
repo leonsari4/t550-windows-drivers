@@ -4,7 +4,9 @@
  *   Volume Up   TLMM GPIO107, active low   -> consumer Volume Up
  *   Volume Down PM8916 PON RESIN           -> consumer Volume Down
  *   Home        TLMM GPIO109, active low   -> Windows key
- *   Power       PM8916 PON KPDPWR          -> screen off / on
+ *   Power       PM8916 PON KPDPWR          -> short press: screen off / on; hold: slide to shut down;
+ *                                             long hold: nothing
+ *   These are the normal jobs; T550 Drivers > Settings can give every button another one (T550_ACT_*).
  *   Cover       TLMM GPIO52 (hall sensor)  -> screen off when closed
  *   Backlight   TI LP8558 at 0x2C on GPIO24 (SDA) / GPIO25 (SCL), register
  *               0x00 = brightness (stock DT, board REV06/REV07).
@@ -16,11 +18,19 @@
  * (Settings > Power: "turn off the screen after"): dimmed / off / on; a
  * touch then wakes it like any other input.  When the driver stops, the
  * screen is always turned back on.
+ *
+ * The power chip restarts the tablet by itself when the power key is held
+ * for its "S1 + S2" time.  That forced restart is the way out of a frozen
+ * Windows: the driver only reads its time (shown in the status) and never
+ * changes it.  A short press acts when the key is let go, so that a hold
+ * can do something else.  While the user has the screen off, the power key
+ * and Home always turn it on first, whatever they are set to.
  */
 #include "../common/t550hw.h"
 #include <initguid.h>
 #include "../common/t550ioctl.h"
 #include "../common/t550vhf.h"
+#include "../common/t550act.h"
 
 /* {6FE69556-704A-47A0-8F24-C28D936FDA47}: 0 = display off, 1 = on, 2 = dimmed */
 DEFINE_GUID(T550_GUID_CONSOLE_DISPLAY_STATE, 0x6fe69556, 0x704a, 0x47a0, 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47);
@@ -36,6 +46,10 @@ DEFINE_GUID(T550_GUID_CONSOLE_DISPLAY_STATE, 0x6fe69556, 0x704a, 0x47a0, 0x8f, 0
 #define PON_RT_STS      0x10
 #define PON_KPDPWR      0x01
 #define PON_RESIN       0x02
+#define PON_S1_TIMER    0x40        /* KPDPWR_N_RESET_S1_TIMER, read only here */
+#define PON_S2_TIMER    0x41
+#define PON_S2_CNTL     0x42
+#define PON_S2_CNTL2    0x43        /* bit 7: forced restart on */
 
 #define POLL_US         20000
 #define COVER_STABLE    4           /* samples (about 100 ms) */
@@ -115,7 +129,7 @@ typedef struct _KEYS {
 
     /* settings */
     ULONG            CoverControl;
-    ULONG            PowerLock;
+    ULONG            PowerLock;         /* lock Windows when the cover turns the screen off */
     ULONG            SavedBrightness;
 
     /* state */
@@ -128,7 +142,6 @@ typedef struct _KEYS {
     ULONG            WinDisplay;        /* last Windows display state */
     ULONG            Raw;               /* last sampled bits */
     ULONG            Stable;            /* debounced bits */
-    BOOLEAN          HomeAsWake;        /* Home pressed while the screen was off */
     ULONG            CoverOpenLevel;
     ULONG            CoverLevel;
     ULONG            CoverCount;
@@ -136,6 +149,20 @@ typedef struct _KEYS {
     BOOLEAN          PonOk;
     ULONG            Presses[5];
     ULONG            Samples;
+
+    /* button actions */
+    T550_ACTQ        ActQ;
+    ULONG            Act[T550_BTN_COUNT];       /* as set, 0 = normal */
+    ULONG            Held[T550_BTN_COUNT];      /* key and media actions Windows was told are down */
+    ULONG            Event[T550_BTN_COUNT];     /* for the service, sent when the lock is free */
+    ULONG            PulseUp;                   /* power key actions: let go in the next sample */
+    KBD_REPORT       LastKbd;
+    CONSUMER_REPORT  LastCons;
+    ULONGLONG        PkDownUs;                  /* when the power key was pressed */
+    ULONG            PkFired;                   /* level already done during this press, 0 = none */
+    ULONG            PkHoldMs, PkLongMs;
+    ULONG            ResetMs;                   /* power chip's forced restart: S1 + S2, 0 = off or unknown */
+    BOOLEAN          ResetKnown;
 } KEYS, *PKEYS;
 
 #define BIT_VOLUP   0x01
@@ -188,20 +215,28 @@ static VOID SendKeyboard(PKEYS K, UCHAR Modifiers, UCHAR Key)
     Submit(K, &r, sizeof(r), RID_KBD);
 }
 
-static VOID SendConsumer(PKEYS K, BOOLEAN Up, BOOLEAN Down)
+/* tells Windows which keys are down; Force: also when nothing changed */
+static VOID SendState(PKEYS K, BOOLEAN Force)
 {
-    CONSUMER_REPORT r;
-    ULONG           n = 0;
+    KBD_REPORT      k;
+    CONSUMER_REPORT c;
+    USHORT          u[2];
 
-    RtlZeroMemory(&r, sizeof(r));
-    r.ReportId = RID_CONSUMER;
-    if (Up) {
-        r.Usage[n++] = HID_CONS_VOL_UP;
+    RtlZeroMemory(&k, sizeof(k));
+    RtlZeroMemory(&c, sizeof(c));
+    k.ReportId = RID_KBD;
+    c.ReportId = RID_CONSUMER;
+    T550ActReports(K->Held, T550_BTN_COUNT, &k.Modifiers, k.Keys, u, 2);
+    c.Usage[0] = u[0];
+    c.Usage[1] = u[1];
+    if (Force || RtlCompareMemory(&k, &K->LastKbd, sizeof(k)) != sizeof(k)) {
+        K->LastKbd = k;
+        Submit(K, &k, sizeof(k), RID_KBD);
     }
-    if (Down) {
-        r.Usage[n++] = HID_CONS_VOL_DOWN;
+    if (Force || RtlCompareMemory(&c, &K->LastCons, sizeof(c)) != sizeof(c)) {
+        K->LastCons = c;
+        Submit(K, &c, sizeof(c), RID_CONSUMER);
     }
-    Submit(K, &r, sizeof(r), RID_CONSUMER);
 }
 
 /* ------------------------------------------------------------------ */
@@ -246,8 +281,8 @@ static UCHAR DimLevel(PKEYS K)
     return (UCHAR)max(K->Brightness / 4, 8);
 }
 
-/* User = TRUE: power key / cover / Home / t550info; FALSE: Windows display state */
-static VOID SetScreen(PKEYS K, BOOLEAN Off, const CHAR *Why, BOOLEAN User)
+/* User = TRUE: power key / cover / Home / t550info; FALSE: Windows display state; Lock: Win+L when turned off */
+static VOID SetScreen(PKEYS K, BOOLEAN Off, const CHAR *Why, BOOLEAN User, BOOLEAN Lock)
 {
     if (Off == K->ScreenOff) {
         if (!Off) {
@@ -266,10 +301,12 @@ static VOID SetScreen(PKEYS K, BOOLEAN Off, const CHAR *Why, BOOLEAN User)
             K->UserOff = User;
             if (User) {
                 SignalTouch(K, FALSE);
-                if (K->PowerLock) {
+                if (Lock) {
                     /* Win+L locks Windows */
                     SendKeyboard(K, HID_KBD_LEFT_GUI_BIT, HID_KBD_L);
                     SendKeyboard(K, 0, 0);
+                    RtlZeroMemory(K->Held, sizeof(K->Held));    /* that report released every key */
+                    SendState(K, TRUE);
                 }
             }
         }
@@ -298,7 +335,7 @@ static NTSTATUS DisplayStateCallback(LPCGUID Setting, PVOID Value, ULONG ValueLe
     if (state != K->WinDisplay) {
         K->WinDisplay = state;
         if (state == 0) {
-            SetScreen(K, TRUE, "Windows turned the display off", FALSE);
+            SetScreen(K, TRUE, "Windows turned the display off", FALSE, FALSE);
         } else if (state == 2) {
             K->Dimmed = TRUE;
             if (!K->ScreenOff && K->BlOk) {
@@ -310,7 +347,7 @@ static NTSTATUS DisplayStateCallback(LPCGUID Setting, PVOID Value, ULONG ValueLe
 
             K->Dimmed = FALSE;
             if (K->ScreenOff) {
-                SetScreen(K, FALSE, "Windows turned the display on", FALSE);
+                SetScreen(K, FALSE, "Windows turned the display on", FALSE, FALSE);
             } else if (wasDimmed && K->BlOk) {
                 (VOID)BlWrite(K, K->Brightness);
             }
@@ -347,13 +384,142 @@ static ULONG SampleButtons(PKEYS K)
     return b;
 }
 
+/* ------------------------------------------------------------------ */
+/* button actions (all with the lock held)                            */
+/* ------------------------------------------------------------------ */
+static ULONG BtnAction(PKEYS K, ULONG Btn)
+{
+    return K->Act[Btn] != T550_ACT_DEFAULT ? K->Act[Btn] : T550BtnNormal(Btn);
+}
+
+static VOID BtnDown(PKEYS K, ULONG Btn)
+{
+    ULONG a = BtnAction(K, Btn);
+
+    switch (T550_ACT_KIND(a)) {
+    case 1:
+        if (a != T550_ACT_NONE) {
+            SetScreen(K, !K->ScreenOff, g_ActBtn[Btn], TRUE, a == T550_ACT_LOCK);
+        }
+        break;
+    case 2:
+    case 3:
+        if (K->UserOff && T550_ACT_KIND(a) == 2) {
+            break;              /* dark screen: only volume and music keys work blind */
+        }
+        K->Held[Btn] = a;
+        SendState(K, FALSE);
+        break;
+    default:
+        if (!K->UserOff) {
+            K->Event[Btn] = a;
+        }
+        break;
+    }
+}
+
+static VOID BtnUp(PKEYS K, ULONG Btn)
+{
+    if (K->Held[Btn] != 0) {
+        K->Held[Btn] = 0;
+        SendState(K, FALSE);
+    }
+}
+
+/* the long hold in ms, or 0 when it is off or would not end before the forced restart */
+static ULONG PkLongMs(PKEYS K)
+{
+    ULONG ms = K->PkLongMs;
+
+    if (BtnAction(K, T550_BTN_LONG) == T550_ACT_NONE) {
+        return 0;
+    }
+    if (K->ResetMs != 0 && ms + 500 > K->ResetMs) {
+        ms = K->ResetMs > 500 ? K->ResetMs - 500 : 0;
+    }
+    return ms >= K->PkHoldMs + 500 ? ms : 0;
+}
+
+static VOID PkDo(PKEYS K, ULONG Btn)
+{
+    ULONG a = BtnAction(K, Btn);
+
+    T550Log(&K->Log, "%s: action %05x", g_ActBtn[Btn], a);
+    if (K->ScreenOff) {
+        SetScreen(K, FALSE, g_ActBtn[Btn], TRUE, FALSE);
+        if (Btn == T550_BTN_POWER || T550_ACT_KIND(a) == 1) {
+            return;             /* a dark screen: this press only turns it on */
+        }
+    }
+    BtnDown(K, Btn);
+    K->PulseUp |= 1u << Btn;
+}
+
+/* Held: the key is still down, not counting the sample in which it was pressed */
+static VOID PkTick(PKEYS K, BOOLEAN Pressed, BOOLEAN Released, BOOLEAN Held)
+{
+    ULONGLONG now = T550NowUs();
+    ULONG     ms, lng = PkLongMs(K);
+
+    if (Pressed) {
+        K->PkDownUs = now;
+        K->PkFired = 0;
+        return;
+    }
+    if (!Held && !Released) {
+        return;
+    }
+    ms = (ULONG)min((now - K->PkDownUs) / 1000, 0xFFFFFFFFull);
+    if (Held) {
+        if (K->PkFired != 0) {
+            return;
+        }
+        if (lng != 0 && ms >= lng) {
+            K->PkFired = T550_BTN_LONG;
+            PkDo(K, T550_BTN_LONG);
+        } else if (lng == 0 && ms >= K->PkHoldMs) {
+            K->PkFired = T550_BTN_HOLD;
+            PkDo(K, T550_BTN_HOLD);
+        }
+    } else if (K->PkFired == 0) {
+        PkDo(K, ms < K->PkHoldMs ? T550_BTN_POWER : T550_BTN_HOLD);     /* held, but let go before the long hold */
+    }
+}
+
+/* reads (never writes) the power chip's forced-restart setting */
+static VOID PkReadReset(PKEYS K)
+{
+    static const USHORT s1[16] = {0, 32, 56, 80, 138, 184, 272, 408, 608, 904, 1352, 2048, 3072, 4480, 6720, 10256};
+    static const USHORT s2[8] = {0, 10, 50, 100, 250, 500, 1000, 2000};
+    UCHAR t1 = 0, t2 = 0, c2 = 0;
+
+    if (!K->PonOk || !NT_SUCCESS(T550SpmiRead(&K->Pon, PON_S1_TIMER, &t1)) ||
+        !NT_SUCCESS(T550SpmiRead(&K->Pon, PON_S2_TIMER, &t2)) || !NT_SUCCESS(T550SpmiRead(&K->Pon, PON_S2_CNTL2, &c2))) {
+        T550Log(&K->Log, "power key: forced restart time not readable");
+        return;
+    }
+    K->ResetKnown = TRUE;
+    K->ResetMs = (c2 & 0x80) ? (ULONG)s1[t1 & 0x0F] + s2[t2 & 0x07] : 0;
+    T550Log(&K->Log, "power key: forced restart %s, S1 %02x S2 %02x ctl2 %02x = %u ms", (c2 & 0x80) ? "on" : "OFF", t1, t2,
+            c2, (ULONG)s1[t1 & 0x0F] + s2[t2 & 0x07]);
+}
+
 static VOID KeysTick(PVOID Context)
 {
-    PKEYS K = (PKEYS)Context;
-    ULONG b, changed, level;
+    PKEYS   K = (PKEYS)Context;
+    ULONG   b, changed, level, i, event[T550_BTN_COUNT];
+    BOOLEAN pkPressed = FALSE, pkReleased = FALSE;
 
     KeAcquireGuardedMutex(&K->Lock);
     K->Samples++;
+    if (K->PulseUp != 0) {          /* power key actions: pressed in the last sample, let go in this one */
+        for (i = 0; i < T550_BTN_COUNT; i++) {
+            if (K->PulseUp & (1u << i)) {
+                BtnUp(K, i);
+            }
+        }
+        K->PulseUp = 0;
+    }
     b = SampleButtons(K);
 
     /* debounce: accept a state seen in two samples in a row */
@@ -368,30 +534,26 @@ static VOID KeysTick(PVOID Context)
             if (pressed & BIT_HOME) K->Presses[2]++;
             if (pressed & BIT_POWER) K->Presses[3]++;
 
-            if (changed & (BIT_VOLUP | BIT_VOLDN)) {
-                SendConsumer(K, (b & BIT_VOLUP) != 0, (b & BIT_VOLDN) != 0);
+            if (changed & BIT_VOLUP) {
+                (b & BIT_VOLUP) ? BtnDown(K, T550_BTN_VOLUP) : BtnUp(K, T550_BTN_VOLUP);
+            }
+            if (changed & BIT_VOLDN) {
+                (b & BIT_VOLDN) ? BtnDown(K, T550_BTN_VOLDN) : BtnUp(K, T550_BTN_VOLDN);
             }
             if (changed & BIT_HOME) {
-                if (b & BIT_HOME) {
-                    if (K->ScreenOff) {
-                        K->HomeAsWake = TRUE;
-                        SetScreen(K, FALSE, "Home key", TRUE);
-                    } else {
-                        SendKeyboard(K, HID_KBD_LEFT_GUI_BIT, 0);
-                    }
+                if (!(b & BIT_HOME)) {
+                    BtnUp(K, T550_BTN_HOME);
+                } else if (K->ScreenOff) {
+                    SetScreen(K, FALSE, "Home key", TRUE, FALSE);
                 } else {
-                    if (K->HomeAsWake) {
-                        K->HomeAsWake = FALSE;
-                    } else {
-                        SendKeyboard(K, 0, 0);
-                    }
+                    BtnDown(K, T550_BTN_HOME);
                 }
             }
-            if (pressed & BIT_POWER) {
-                SetScreen(K, !K->ScreenOff, "power key", TRUE);
-            }
+            pkPressed = (pressed & BIT_POWER) != 0;
+            pkReleased = (changed & BIT_POWER) != 0 && !(b & BIT_POWER);
         }
     }
+    PkTick(K, pkPressed, pkReleased, !pkPressed && (K->Stable & BIT_POWER) != 0);
     K->Raw = b;
 
     /* cover: act on a level that differs from the "open" level and is stable */
@@ -406,7 +568,7 @@ static VOID KeysTick(PVOID Context)
                     K->CoverClosed = closed;
                     K->Presses[4]++;
                     if (K->CoverControl) {
-                        SetScreen(K, closed, closed ? "cover closed" : "cover opened", TRUE);
+                        SetScreen(K, closed, closed ? "cover closed" : "cover opened", TRUE, K->PowerLock != 0);
                     }
                 }
             }
@@ -415,7 +577,14 @@ static VOID KeysTick(PVOID Context)
         K->CoverLevel = level;
         K->CoverCount = 0;
     }
+    RtlCopyMemory(event, K->Event, sizeof(event));
+    RtlZeroMemory(K->Event, sizeof(K->Event));
     KeReleaseGuardedMutex(&K->Lock);
+    for (i = 0; i < T550_BTN_COUNT; i++) {
+        if (event[i] != 0 && !T550ActSend(&K->ActQ, i, event[i])) {
+            T550Log(&K->Log, "%s: the T550 service is not listening", g_ActBtn[i]);
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -448,6 +617,7 @@ static NTSTATUS KeysDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDFKEY                       key;
     PKEYS                        K;
     NTSTATUS                     s;
+    ULONG                        i;
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDeviceD0Entry = KeysD0Entry;
@@ -464,9 +634,15 @@ static NTSTATUS KeysDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     RtlZeroMemory(K, sizeof(*K));
     K->Device = dev;
     KeInitializeGuardedMutex(&K->Lock);
+    s = T550ActInit(dev, &K->ActQ);
+    if (!NT_SUCCESS(s)) {
+        return s;
+    }
     T550LogInit(&K->Log);
     K->CoverControl = 1;
     K->CoverOpenLevel = 2;      /* 2 = take the level at start as "open" */
+    K->PkHoldMs = T550_BTN_HOLDMS_DEFAULT;
+    K->PkLongMs = T550_BTN_LONGMS_DEFAULT;
 
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         K->Disabled = (RegGet(key, L"Disable", 0) != 0);
@@ -474,6 +650,17 @@ static NTSTATUS KeysDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         K->PowerLock = RegGet(key, L"PowerLock", 0);
         K->SavedBrightness = RegGet(key, L"Brightness", 0);
         K->CoverOpenLevel = RegGet(key, L"CoverOpenLevel", 2);
+        /* up to 1.0.38 PowerLock also locked Windows when the power key turned the screen off */
+        for (i = T550_BTN_HOME; i < T550_BTN_COUNT; i++) {
+            K->Act[i] = RegGet(key, g_ActReg[i], i == T550_BTN_POWER && K->PowerLock ? T550_ACT_LOCK : T550_ACT_DEFAULT);
+            if (!T550ActValid(K->Act[i])) {
+                K->Act[i] = T550_ACT_DEFAULT;
+            }
+        }
+        i = RegGet(key, L"HoldMs", T550_BTN_HOLDMS_DEFAULT);
+        K->PkHoldMs = (i >= 1000 && i <= 4000) ? i : T550_BTN_HOLDMS_DEFAULT;
+        i = RegGet(key, L"LongMs", T550_BTN_LONGMS_DEFAULT);
+        K->PkLongMs = (i >= 5000 && i <= 7000) ? i : T550_BTN_LONGMS_DEFAULT;
         WdfRegistryClose(key);
     }
 
@@ -547,6 +734,8 @@ static NTSTATUS KeysD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
         T550Log(&K->Log, "PON not found on SPMI: no power / volume-down key");
     }
 
+    PkReadReset(K);
+
     RtlInitUnicodeString(&name, T550_SCREEN_ON_EVENT);
     K->ScreenOnEvent = IoCreateNotificationEvent(&name, &K->ScreenOnHandle);
     SignalTouch(K, TRUE);
@@ -579,6 +768,8 @@ static NTSTATUS KeysD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     T550Log(&K->Log, "cover sensor level %u (open level %u)", K->CoverLevel, K->CoverOpenLevel);
 
     K->Raw = K->Stable = SampleButtons(K);
+    K->PkFired = T550_BTN_POWER;        /* a power key held since before the start does nothing */
+    K->PulseUp = 0;
     s = T550WorkerStart(&K->Worker, POLL_US, FALSE, LOW_REALTIME_PRIORITY, KeysTick, K);
     if (NT_SUCCESS(s)) {
         K->Running = TRUE;
@@ -612,13 +803,11 @@ static NTSTATUS KeysD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     /* never leave the screen dark */
     K->Dimmed = FALSE;
     if (K->ScreenOff) {
-        SetScreen(K, FALSE, "driver stopping", TRUE);
+        SetScreen(K, FALSE, "driver stopping", TRUE, FALSE);
     }
-    if (K->Stable != 0) {
-        SendConsumer(K, FALSE, FALSE);
-        SendKeyboard(K, 0, 0);
-        K->Stable = 0;
-    }
+    RtlZeroMemory(K->Held, sizeof(K->Held));
+    SendState(K, FALSE);
+    K->Stable = 0;
     if (K->ScreenOnHandle != NULL) {
         SignalTouch(K, TRUE);
         ZwClose(K->ScreenOnHandle);
@@ -637,12 +826,16 @@ static VOID KeysIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
     NTSTATUS s = STATUS_INVALID_DEVICE_REQUEST;
     size_t   info = 0;
 
-    UNREFERENCED_PARAMETER(OutLen);
     UNREFERENCED_PARAMETER(InLen);
-    if (Code == IOCTL_T550_GET_STATUS) {
+    if (Code == IOCTL_T550_BTN_WAIT) {
+        if (T550ActWait(&K->ActQ, Request, OutLen, &s)) {
+            return;             /* completed when a button needs the service */
+        }
+    } else if (Code == IOCTL_T550_GET_STATUS) {
         CHAR     *buf;
         size_t    len;
         T550_TEXT t;
+        ULONG     i;
 
         s = WdfRequestRetrieveOutputBuffer(Request, 256, (PVOID *)&buf, &len);
         if (NT_SUCCESS(s)) {
@@ -658,12 +851,30 @@ static VOID KeysIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                      K->ScreenOff ? (K->UserOff ? "off (by you)" : "off (by Windows)") : "on",
                      K->Dimmed ? " dimmed" : "", K->Brightness, K->BootBrightness, K->BlOk ? "found" : "not found",
                      K->WinDisplay == 0 ? "off" : K->WinDisplay == 2 ? "dimmed" : "on");
-            T550Text(&t, "Cover          : %s (sensor %u, open level %u), cover control %s, lock on power %s\r\n",
+            T550Text(&t, "Cover          : %s (sensor %u, open level %u), cover control %s, lock on cover %s\r\n",
                      K->CoverClosed ? "closed" : "open", K->CoverLevel, K->CoverOpenLevel,
                      K->CoverControl ? "on" : "off", K->PowerLock ? "on" : "off");
             T550Text(&t, "I2C (backlight): %u transfers, %u errors; power key chip %s; VHF %s\r\n",
                      K->Bl.Transfers, K->Bl.Errors, K->PonOk ? "OK" : "missing",
                      K->VhfStarted ? "started" : "NOT started");
+            for (i = T550_BTN_HOME; i < T550_BTN_COUNT; i++) {
+                T550Text(&t, "Button         : %s = ", g_ActBtn[i]);
+                T550ActText(&t, BtnAction(K, i));
+                T550Text(&t, "%s", K->Act[i] == T550_ACT_DEFAULT ? " (normal)" : " (changed)");
+                if (i == T550_BTN_HOLD) {
+                    T550Text(&t, ", after %u ms", K->PkHoldMs);
+                } else if (i == T550_BTN_LONG && BtnAction(K, i) != T550_ACT_NONE) {
+                    T550Text(&t, ", after %u ms%s", PkLongMs(K), PkLongMs(K) == 0 ? " = OFF: too close to the forced restart" : "");
+                }
+                T550Text(&t, "\r\n");
+            }
+            T550Text(&t, "Button service : %u actions sent, %u lost (service not listening)\r\n", K->ActQ.Sent, K->ActQ.Unsent);
+            if (K->ResetKnown) {
+                T550Text(&t, "Forced restart : %s%u ms (power chip; never changed by the driver)\r\n",
+                         K->ResetMs ? "after holding the power key " : "OFF in the power chip, ", K->ResetMs);
+            } else {
+                T550Text(&t, "Forced restart : unknown (power chip not readable)\r\n");
+            }
             KeReleaseGuardedMutex(&K->Lock);
             T550Text(&t, "\r\nLog:\r\n");
             t.Used += T550LogDump(&K->Log, t.Buf + t.Used, t.Size - t.Used);
@@ -694,7 +905,7 @@ static VOID KeysIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                 }
                 break;
             case T550_KEY_KEYS_SCREEN:
-                SetScreen(K, in->Value == 0, "t550info", TRUE);
+                SetScreen(K, in->Value != 1, "t550info", TRUE, in->Value == 2);
                 break;
             case T550_KEY_KEYS_COVER:
                 K->CoverControl = in->Value ? 1 : 0;
@@ -706,8 +917,35 @@ static VOID KeysIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t 
                 regName = L"PowerLock";
                 regValue = K->PowerLock;
                 break;
+            case T550_KEY_BTN_HOLDMS:
+            case T550_KEY_BTN_LONGMS: {
+                BOOLEAN hold = in->Key == T550_KEY_BTN_HOLDMS;
+
+                if (hold ? (in->Value < 1000 || in->Value > 4000) : (in->Value < 5000 || in->Value > 7000)) {
+                    s = STATUS_INVALID_PARAMETER;
+                    break;
+                }
+                if (hold) {
+                    K->PkHoldMs = (ULONG)in->Value;
+                } else {
+                    K->PkLongMs = (ULONG)in->Value;
+                }
+                regName = hold ? L"HoldMs" : L"LongMs";
+                regValue = (ULONG)in->Value;
+                break;
+            }
             default:
-                s = STATUS_INVALID_PARAMETER;
+                if (in->Key >= T550_KEY_BTN_ACT + T550_BTN_HOME && in->Key < T550_KEY_BTN_ACT + T550_BTN_COUNT &&
+                    in->Value >= 0 && T550ActValid((ULONG)in->Value)) {
+                    ULONG btn = in->Key - T550_KEY_BTN_ACT;
+
+                    BtnUp(K, btn);      /* nothing may stay down under the old meaning */
+                    K->Act[btn] = (ULONG)in->Value;
+                    regName = g_ActReg[btn];
+                    regValue = (ULONG)in->Value;
+                } else {
+                    s = STATUS_INVALID_PARAMETER;
+                }
                 break;
             }
             KeReleaseGuardedMutex(&K->Lock);

@@ -10,11 +10,11 @@ app (status and settings). Download it from [Releases](../../releases).
 | Driver | What it does |
 |---|---|
 | `t550plat` | CPU speed follows the load like Android: 200 MHz to 1.2 GHz (1190 MHz, the stock top speed that Samsung calls 1.2 GHz), with the stock voltages and temperature limits. Follows the Windows power mode (battery saver ... best performance). Optional [overclock](#overclock-at-your-own-risk) up to 1401.6 MHz at up to 1.40 V. Switches on the rotation sensor's supply. Makes **Shut down** turn the tablet off. USB: tries high speed (480 Mbit/s) and goes back to 12 Mbit/s by itself when the link does not hold. |
-| `t550touch` | Touchscreen (10 fingers). Back key = Back (Alt + Left) by default (Backspace, browser Back, Escape or nothing in the app's settings); Recent key = Task View. |
-| `t550keys` | Volume keys, Home = Windows key. The power key and the cover turn the screen off and on. |
+| `t550touch` | Touchscreen (10 fingers). Back key = Back (Alt + Left), Recent key = Task View, or any other action picked in the app. |
+| `t550keys` | Volume keys, Home = Windows key. A short press of the power key and the cover turn the screen off and on; holding the power key opens "slide to shut down". Every button can get another action in the app: ready-made ones, a custom key combination, or a program, file or web page. |
 | `t550batt` | Battery level and time left, charging like Android (4.30 V, Samsung's temperature rules), power for USB devices on an OTG adapter with hot-plug. |
 | `t550accel` | Rotation sensor: the screen turns with the tablet (unless the rotation lock is on). Also reads the CM3323 light sensor for Windows (approximate lux). |
-| `t550disp` | Spare driver for the built-in screen (display only, no 3D yet). Windows normally keeps its own screen driver, and rotation works with that: it only needs firmware v0.58. |
+| `t550disp` | **Work in progress:** GPU and screen driver, first stage. Replaces Microsoft's basic screen driver; the processor still copies the picture, so nothing is faster yet. Only installed when ticked. Asks after the first start if the picture is there; without a "yes", the next start uses Microsoft's driver again. |
 | `t550pep` | New, not yet tested on the tablet: processor power plug-in that tells Windows the real CPU speed, so that Task Manager can show it. It only reads the clock; `t550plat` still sets it. Needs firmware v0.59. |
 | `t550info` | The **T550 Drivers** app: overview (CPU speed graph, load per core, battery, USB, rotation, system, every driver's state), settings with the overclock sliders, and a report to copy or save. Also the **T550 power mode helper** service (`t550info.exe /service`), which passes the Windows power mode to `t550plat`. |
 

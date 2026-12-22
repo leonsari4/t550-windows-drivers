@@ -28,6 +28,17 @@ DEFINE_GUID(GUID_T550_ACCEL, 0xfa562f4f, 0xcb29, 0x4c0f, 0x81, 0xb7, 0x3a, 0xf1,
 /* GPU test 2 (gpu.c): the app sends Qualcomm's a300 microcode files; T550_GPU_FW, then both files */
 #define IOCTL_T550_GPU_RUN      CTL_CODE(T550_DEVICE_TYPE, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+/*
+ * Button actions the drivers do not do themselves (t550keys, t550touch): the T550 service keeps one of these
+ * pending on each driver; the driver completes it with a T550_BTN_EVENT when such a button is pressed.
+ */
+#define IOCTL_T550_BTN_WAIT     CTL_CODE(T550_DEVICE_TYPE, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _T550_BTN_EVENT {
+    unsigned long Button;       /* T550_BTN_* */
+    unsigned long Action;       /* T550_ACT_* */
+} T550_BTN_EVENT;
+
 #define T550_STATUS_MAX         16384   /* largest status text, bytes */
 
 typedef struct _T550_SET_VALUE {
@@ -73,9 +84,9 @@ typedef struct _T550_GPU_FW {
 
 /* Keys for the buttons driver (t550keys) */
 #define T550_KEY_KEYS_BRIGHTNESS 10 /* backlight level 1..255 */
-#define T550_KEY_KEYS_SCREEN     11 /* 0 = screen off, 1 = on */
+#define T550_KEY_KEYS_SCREEN     11 /* 0 = screen off, 1 = on, 2 = lock Windows and screen off */
 #define T550_KEY_KEYS_COVER      12 /* 1 = closing the cover turns the screen off */
-#define T550_KEY_KEYS_POWERLOCK  13 /* 1 = lock Windows when the power key turns the screen off */
+#define T550_KEY_KEYS_POWERLOCK  13 /* 1 = lock Windows when closing the cover turns the screen off */
 
 /* Keys for the battery driver (t550batt) */
 #define T550_KEY_BATT_OTG        20 /* 0 = never power USB devices, 1 = automatic */
@@ -90,6 +101,79 @@ typedef struct _T550_GPU_FW {
 #define T550_BACKKEY_ESCAPE      3  /* Escape */
 #define T550_BACKKEY_NONE        4  /* nothing */
 #define T550_BACKKEY_MAX         4
+
+/*
+ * What the buttons do.  SET_VALUE key = T550_KEY_BTN_ACT + T550_BTN_*, value = action: the kind in the upper
+ * 16 bits.  0 = the button's normal job.  Recent and Back belong to t550touch, the others to t550keys.
+ */
+#define T550_KEY_BTN_ACT        60
+#define T550_KEY_BTN_HOLDMS     70  /* power key "hold", 1000..4000 ms */
+#define T550_KEY_BTN_LONGMS     71  /* power key "long hold", 5000..7000 ms, at least 500 ms before the forced restart */
+
+#define T550_BTN_RECENT         0
+#define T550_BTN_BACK           1
+#define T550_BTN_HOME           2
+#define T550_BTN_VOLUP          3
+#define T550_BTN_VOLDN          4
+#define T550_BTN_POWER          5   /* short press */
+#define T550_BTN_HOLD           6   /* power key held T550_KEY_BTN_HOLDMS */
+#define T550_BTN_LONG           7   /* power key held T550_KEY_BTN_LONGMS */
+#define T550_BTN_COUNT          8
+
+#define T550_ACT_KIND(a)        ((unsigned long)(a) >> 16)
+#define T550_ACT_DEFAULT        0x00000UL
+#define T550_ACT_NONE           0x10001UL   /* nothing */
+#define T550_ACT_SCREEN         0x10002UL   /* screen off / on */
+#define T550_ACT_LOCK           0x10003UL   /* lock Windows, screen off / on */
+#define T550_ACT_KEYS(m, k)     (0x20000UL | ((unsigned long)(m) << 8) | (unsigned long)(k))  /* HID modifiers, key */
+#define T550_ACT_MEDIA(u)       (0x30000UL | (unsigned long)(u))    /* HID consumer usage */
+#define T550_ACT_SLIDE          0x40001UL   /* Windows' "slide to shut down" */
+#define T550_ACT_SHUTDOWN       0x40002UL
+#define T550_ACT_RESTART        0x40003UL
+#define T550_ACT_RUN            0x40004UL   /* the user's program, file, folder or web page (registry, T550_BTN_REG) */
+#define T550_BTN_REG            L"SOFTWARE\\T550\\Buttons"  /* HKLM: Target<n>, Args<n>, <n> = T550_BTN_* */
+
+#define T550_BTN_HOLDMS_DEFAULT 1500
+#define T550_BTN_LONGMS_DEFAULT 6000
+
+/* the action behind "normal" */
+static __inline unsigned long T550BtnNormal(unsigned long Button)
+{
+    switch (Button) {
+    case T550_BTN_RECENT: return T550_ACT_KEYS(0x08, 0x2B);     /* Win + Tab: Task View */
+    case T550_BTN_BACK:   return T550_ACT_KEYS(0x04, 0x50);     /* Alt + Left arrow */
+    case T550_BTN_HOME:   return T550_ACT_KEYS(0x08, 0x00);     /* Windows key */
+    case T550_BTN_VOLUP:  return T550_ACT_MEDIA(0xE9);
+    case T550_BTN_VOLDN:  return T550_ACT_MEDIA(0xEA);
+    case T550_BTN_POWER:  return T550_ACT_SCREEN;
+    case T550_BTN_HOLD:   return T550_ACT_SLIDE;
+    default:              return T550_ACT_NONE;
+    }
+}
+
+static __inline int T550ActValid(unsigned long A)
+{
+    switch (T550_ACT_KIND(A)) {
+    case 0: return A == T550_ACT_DEFAULT;
+    case 1: return A >= T550_ACT_NONE && A <= T550_ACT_LOCK;
+    case 2: return (A & 0xFFFF) != 0 && (A & 0xFF) <= 0x65;     /* the key report goes up to usage 101 */
+    case 3: return (A & 0xFFFF) != 0 && (A & 0xFFFF) <= 0x3FF;
+    case 4: return A >= T550_ACT_SLIDE && A <= T550_ACT_RUN;
+    default: return 0;
+    }
+}
+
+/*
+ * The T550 screen driver (t550disp) and its way back.  Registry only (HKLM, DWORDs): a display driver has no
+ * device interface of ours, and the first start happens before any program runs.
+ */
+#define T550_DISP_REG           L"SYSTEM\\CurrentControlSet\\Control\\T550Disp"
+#define T550_DISP_LIVE          L"Live"         /* volatile subkey: what the driver reports, never on the SD card */
+/* values: InstallBoot = boot the installer ran in; ArmedBoot = boot in which a start is not yet known to be good
+   (0 = none); Confirmed = the user saw the picture; Blocked = T550_DISP_BLK_*, the driver does not start */
+#define T550_DISP_BLK_NO        0
+#define T550_DISP_BLK_GUARD     1   /* the last start was never confirmed or did not last */
+#define T550_DISP_BLK_USER      2   /* switched off by the user */
 
 /* Keys for the accelerometer driver (t550accel) */
 #define T550_KEY_ACCEL_MOUNT     30 /* 0..7: axis mapping variant (see t550info) */

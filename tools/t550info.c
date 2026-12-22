@@ -35,6 +35,9 @@
 #include <commctrl.h>
 #include <winioctl.h>
 #include <shellapi.h>
+#include <commdlg.h>
+#include <wtsapi32.h>
+#include <userenv.h>
 #include <shlobj.h>
 #include <cfgmgr32.h>
 #include <initguid.h>
@@ -58,6 +61,9 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "wtsapi32.lib")
+#pragma comment(lib, "userenv.lib")
 
 /* ------------------------------------------------------------------ */
 /* look                                                               */
@@ -94,7 +100,6 @@
 #define IDC_OTG         107
 #define IDC_CHARGE      108
 #define IDC_MOUNT       109
-#define IDC_BACKKEY     110
 #define IDC_README      111
 #define IDC_FIXED       112
 #define IDC_GPUTEST     117
@@ -113,6 +118,19 @@
 #define IDC_SAVE        121
 #define IDC_AUTO        122
 #define IDC_REPORT      123
+#define IDC_DISPSW      130     /* T550 screen driver on / off */
+#define IDC_BTNRESET    131
+#define IDC_HOLDMS      132
+#define IDC_LONGMS      133
+#define IDC_BTN         140     /* 140..147: one list per button, T550_BTN_* */
+#define IDC_DK_CTRL     160     /* "key combination" and "program" windows */
+#define IDC_DK_SHIFT    161
+#define IDC_DK_ALT      162
+#define IDC_DK_WIN      163
+#define IDC_DK_KEY      164
+#define IDC_DR_TARGET   165
+#define IDC_DR_ARGS     166
+#define IDC_DR_BROWSE   167
 #define IDT_REFRESH     1
 
 #define HIST            120     /* graph: 2 minutes at one sample a second */
@@ -146,7 +164,7 @@ static DRV g_Drv[NDRV] = {
     {&GUID_T550_BATT,  L"Battery, USB",    L"t550batt",  L"ACPI\\T5500004"},
     {&GUID_T550_ACCEL, L"Rotation sensor", L"t550accel", L"ACPI\\T5500005"},
     /* display drivers have no status interface: "running" = the device is started without a problem */
-    {NULL,             L"Built-in screen", L"t550disp",  L"ACPI\\T5500006"},
+    {NULL,             L"Screen (GPU)",    L"t550disp",  L"ACPI\\T5500006"},
     {NULL,             L"Task Manager",    L"t550pep",   L"ACPI\\T5500011"},
 };
 static char g_Rep[NDRV][T550_STATUS_MAX];
@@ -185,7 +203,6 @@ typedef struct {
     /* touch (t550touch) */
     BOOL    TouchChip, KeysObj;
     ULONG   Fingers, BackPresses, RecentPresses;
-    wchar_t BackKey[40];
     /* buttons (t550keys) */
     ULONG   Bright;
     BOOL    CoverClosed;
@@ -228,29 +245,31 @@ static BOOL      g_Loading;
 enum { C_CPU, C_BATT, C_USB, C_ROT, C_TOUCH, C_SYS, C_DRV, NCARD };
 static RECT g_CardRc[NCARD];
 
-static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BackKey,
+static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BtnList[T550_BTN_COUNT], g_BtnHold, g_BtnLong, g_BtnReset, g_BtnNote, g_DispNow, g_DispSw,
             g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset, g_MemFast, g_MemKhz;
 static char g_SdResult[256];         /* last SD card measurement, for the report */
-#define NLBL 12
+#define NLBL 22     /* 12..19 = the buttons, 20 and 21 = the hold times */
 static HWND g_Lbl[NLBL];
 static BOOL g_OcCrashOff;   /* registry: overclock was switched off after a bad shut down */
-#define NSEC 6     /* 0-4 as laid out; 5 = graphics, placed between rotation and help */
+#define NSEC 7     /* 5 = graphics, placed between rotation and help; 6 = buttons, placed after the screen */
 static RECT g_Sec[NSEC];
 static HWND g_Copy, g_Save, g_Auto, g_Edit;
 static WNDPROC g_ComboProc, g_TrackProc;
 
-static const wchar_t *g_SecTitle[NSEC] = {L"Processor", L"Screen and buttons", L"Battery and USB", L"Rotation",
-                                          L"Help", L"Graphics (GPU)"};
+static const wchar_t *g_SecTitle[NSEC] = {L"Processor", L"Screen", L"Battery and USB", L"Rotation",
+                                          L"Help", L"Graphics (GPU) - work in progress", L"Buttons"};
 static const wchar_t *g_SecSub[NSEC] = {
     L"How fast the CPU may run. 1190 MHz is the stock maximum (Samsung's \"1.2 GHz\"); overclock allows up to "
     L"1401.6 MHz.",
-    L"Backlight, cover, power key and the Back touch key.",
+    L"Backlight and cover.",
     L"Charging speed, the 5 V supply for USB devices on an OTG adapter, and the USB speed.",
     L"Use this if the screen turns the wrong way.",
     L"If something goes wrong: hold Volume Up while Windows starts (from the Windows logo on) and no T550 "
     L"driver loads for that start.",
-    L"Not available yet: these come with the GPU driver. The GPU will follow the load like on Android, within "
-    L"Samsung's speeds (up to 400 MHz)."};
+    L"The T550 screen driver is the first part of the GPU driver; the processor still draws. The grey settings "
+    L"come with a later version.",
+    L"What each button does. Key combinations go straight to Windows; programs, files and web pages are opened "
+    L"by the T550 service without administrator rights."};
 
 static const wchar_t *g_ModeNames[] = {L"Automatic: follows the load and the Windows power mode",
                                        L"Battery saver: at most 800 MHz", L"Always the highest allowed speed",
@@ -276,8 +295,56 @@ static const wchar_t *g_ChargeNames[] = {L"Off: slow, as the charger starts", L"
 static const wchar_t *g_MountNames[] = {
     L"0: normal (default)", L"1: upside down", L"2: quarter turn right", L"3: quarter turn left",
     L"4: normal, Z flipped", L"5: upside down, Z flipped", L"6: right, Z flipped", L"7: left, Z flipped"};
-static const wchar_t *g_BackNames[] = {L"Backspace", L"Back: Alt + Left arrow (default; browser, Explorer, Settings)",
-                                       L"Browser Back key", L"Escape", L"Nothing"};
+/* ready-made button actions, in the order of the lists; the last two open a window */
+typedef struct {
+    ULONG          Act;
+    const wchar_t *Name;
+} PRESET;
+#define ACT_ASK_KEYS    0xFFFF0001UL
+#define ACT_ASK_RUN     0xFFFF0002UL
+static const PRESET g_Preset[] = {
+    {T550_ACT_DEFAULT,              NULL},      /* "Normal: ..." by button */
+    {T550_ACT_KEYS(0x08, 0x00),     L"Start menu (Windows key)"},
+    {T550_ACT_KEYS(0x08, 0x2B),     L"Open apps (Task View)"},
+    {T550_ACT_KEYS(0x04, 0x50),     L"Back (Alt + Left arrow)"},
+    {T550_ACT_MEDIA(0x224),         L"Browser Back key"},
+    {T550_ACT_KEYS(0x00, 0x2A),     L"Backspace"},
+    {T550_ACT_KEYS(0x00, 0x29),     L"Escape"},
+    {T550_ACT_KEYS(0x08, 0x07),     L"Show the desktop (Windows + D)"},
+    {T550_ACT_KEYS(0x04, 0x3D),     L"Close the window (Alt + F4)"},
+    {T550_ACT_KEYS(0x08, 0x04),     L"Action center (Windows + A)"},
+    {T550_ACT_KEYS(0x08, 0x08),     L"Explorer (Windows + E)"},
+    {T550_ACT_KEYS(0x08, 0x0C),     L"Windows settings (Windows + I)"},
+    {T550_ACT_KEYS(0x08, 0x46),     L"Screenshot, saved in Pictures"},
+    {T550_ACT_MEDIA(0xE9),          L"Volume up"},
+    {T550_ACT_MEDIA(0xEA),          L"Volume down"},
+    {T550_ACT_MEDIA(0xE2),          L"Sound off / on (mute)"},
+    {T550_ACT_MEDIA(0xCD),          L"Music: play / pause"},
+    {T550_ACT_MEDIA(0xB5),          L"Music: next"},
+    {T550_ACT_MEDIA(0xB6),          L"Music: previous"},
+    {T550_ACT_SCREEN,               L"Screen off / on"},
+    {T550_ACT_LOCK,                 L"Lock Windows and screen off"},
+    {T550_ACT_SLIDE,                L"Slide to shut down"},
+    {T550_ACT_SHUTDOWN,             L"Shut down at once"},
+    {T550_ACT_RESTART,              L"Restart at once"},
+    {T550_ACT_NONE,                 L"Nothing"},
+    {ACT_ASK_KEYS,                  L"Custom key combination..."},
+    {ACT_ASK_RUN,                   L"Custom program, file or web page..."},
+};
+static const wchar_t *g_BtnName[T550_BTN_COUNT] = {
+    L"Recent (touch key)", L"Back (touch key)", L"Home", L"Volume Up", L"Volume Down", L"Power, short press",
+    L"Power, hold", L"Power, long hold"};
+static const wchar_t *g_BtnNormal[T550_BTN_COUNT] = {
+    L"Normal: open apps (Task View)", L"Normal: back", L"Normal: Start menu", L"Normal: volume up",
+    L"Normal: volume down", L"Normal: screen off / on", L"Normal: slide to shut down", L"Normal: nothing"};
+static const wchar_t *g_BtnReg[T550_BTN_COUNT] = {L"ActRecent", L"ActBack", L"ActHome", L"ActVolUp", L"ActVolDown",
+                                                  L"ActPower", L"ActHold", L"ActLong"};     /* as in t550act.h */
+static const LONG     g_HoldValues[] = {1000, 1500, 2000, 2500, 3000, 3500, 4000};
+static const wchar_t *g_HoldNames[] = {L"1 second", L"1.5 seconds (default)", L"2 seconds", L"2.5 seconds",
+                                       L"3 seconds", L"3.5 seconds", L"4 seconds"};
+static const LONG     g_LongValues[] = {5000, 5500, 6000, 6500, 7000};
+static const wchar_t *g_LongNames[] = {L"5 seconds", L"5.5 seconds", L"6 seconds (default)", L"6.5 seconds",
+                                       L"7 seconds"};
 
 static int S(int V)
 {
@@ -396,6 +463,127 @@ static DWORD RegValue(const wchar_t *Service, const wchar_t *Name, DWORD Default
         return v;
     }
     return Default;
+}
+
+/* the T550 screen driver's registry (T550_DISP_REG); Live = what the driver reports */
+static DWORD DispGet(const wchar_t *Name, BOOL Live)
+{
+    DWORD v = 0, size = sizeof(v);
+
+    return RegGetValueW(HKEY_LOCAL_MACHINE, Live ? T550_DISP_REG L"\\" T550_DISP_LIVE : T550_DISP_REG, Name,
+                        RRF_RT_REG_DWORD, NULL, &v, &size) == ERROR_SUCCESS ? v : 0;
+}
+
+static BOOL DispSet(const wchar_t *Name, DWORD V)
+{
+    return RegSetKeyValueW(HKEY_LOCAL_MACHINE, T550_DISP_REG, Name, REG_DWORD, &V, sizeof(V)) == ERROR_SUCCESS;
+}
+
+/* number of this start of Windows (KUSER_SHARED_DATA.BootId; the driver uses the same) */
+static DWORD BootId(void)
+{
+    return *(volatile const DWORD *)(ULONG_PTR)0x7FFE02C4;
+}
+
+static void BtnText(ULONG Btn, const wchar_t *What, wchar_t *Out, DWORD Len)
+{
+    wchar_t name[24];
+    DWORD   size = Len * sizeof(wchar_t);
+
+    swprintf(name, ARRAYSIZE(name), L"%s%lu", What, Btn);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, T550_BTN_REG, name, RRF_RT_REG_SZ, NULL, Out, &size) != ERROR_SUCCESS) {
+        Out[0] = 0;
+    }
+}
+
+/* what a button is set to; the same rules as in the drivers (old settings of 1.0.38 and before count) */
+static ULONG BtnAct(ULONG Btn)
+{
+    static const ULONG back[] = {T550_ACT_KEYS(0, 0x2A), T550_ACT_DEFAULT, T550_ACT_MEDIA(0x224),
+                                 T550_ACT_KEYS(0, 0x29), T550_ACT_NONE};    /* by T550_BACKKEY_* */
+    const wchar_t *svc = Btn <= T550_BTN_BACK ? L"t550touch" : L"t550keys";
+    ULONG          def = T550_ACT_DEFAULT, a;
+
+    if (Btn == T550_BTN_BACK) {
+        a = RegValue(svc, L"BackKey", T550_BACKKEY_DEFAULT);
+        def = a <= T550_BACKKEY_MAX ? back[a] : T550_ACT_DEFAULT;
+    } else if (Btn == T550_BTN_POWER && RegValue(svc, L"PowerLock", 0) != 0) {
+        def = T550_ACT_LOCK;
+    }
+    a = RegValue(svc, g_BtnReg[Btn], def);
+    return T550ActValid(a) ? a : T550_ACT_DEFAULT;
+}
+
+/* name of a key by HID usage, 0 = no such key; letters as the Windows keyboard layout prints them (QWERTZ) */
+static BOOL KeyName(ULONG Usage, wchar_t *Out, size_t Len)
+{
+    static const BYTE letters[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+                                     0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C};
+    static const struct { BYTE U; const wchar_t *N; } other[] = {
+        {0x28, L"Enter"}, {0x29, L"Escape"}, {0x2A, L"Backspace"}, {0x2B, L"Tab"}, {0x2C, L"Space"},
+        {0x46, L"Print Screen"}, {0x49, L"Insert"}, {0x4A, L"Home"}, {0x4B, L"Page Up"}, {0x4C, L"Delete"},
+        {0x4D, L"End"}, {0x4E, L"Page Down"}, {0x4F, L"Right arrow"}, {0x50, L"Left arrow"}, {0x51, L"Down arrow"},
+        {0x52, L"Up arrow"}, {0x65, L"Menu key"}};
+    size_t i;
+
+    if (Usage >= 0x04 && Usage <= 0x1D) {
+        UINT vk = MapVirtualKeyW(letters[Usage - 4], MAPVK_VSC_TO_VK);
+
+        swprintf(Out, Len, L"%c", (vk >= L'A' && vk <= L'Z') ? (wchar_t)vk : (wchar_t)(L'A' + Usage - 4));
+        return TRUE;
+    }
+    if (Usage >= 0x1E && Usage <= 0x27) {
+        swprintf(Out, Len, L"%lu", (Usage - 0x1D) % 10);
+        return TRUE;
+    }
+    if (Usage >= 0x3A && Usage <= 0x45) {
+        swprintf(Out, Len, L"F%lu", Usage - 0x39);
+        return TRUE;
+    }
+    for (i = 0; i < ARRAYSIZE(other); i++) {
+        if (other[i].U == Usage) {
+            wcscpy_s(Out, Len, other[i].N);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* an action in words; Btn for "normal" and for the program behind T550_ACT_RUN */
+static void ActName(ULONG Btn, ULONG Act, wchar_t *Out, size_t Len)
+{
+    size_t i;
+
+    if (Act == T550_ACT_DEFAULT) {
+        wcscpy_s(Out, Len, g_BtnNormal[Btn]);
+        return;
+    }
+    for (i = 1; i < ARRAYSIZE(g_Preset); i++) {
+        if (g_Preset[i].Act == Act) {
+            wcscpy_s(Out, Len, g_Preset[i].Name);
+            return;
+        }
+    }
+    if (T550_ACT_KIND(Act) == 2) {
+        wchar_t k[24] = L"";
+
+        swprintf(Out, Len, L"Keys: %s%s%s%s", (Act & 0x100) ? L"Ctrl + " : L"", (Act & 0x200) ? L"Shift + " : L"",
+                 (Act & 0x400) ? L"Alt + " : L"", (Act & 0x800) ? L"Windows + " : L"");
+        if ((Act & 0xFF) != 0 && KeyName(Act & 0xFF, k, ARRAYSIZE(k))) {
+            wcscat_s(Out, Len, k);
+        } else if (wcslen(Out) > 3) {
+            Out[wcslen(Out) - 3] = 0;       /* the last " + " */
+        }
+        return;
+    }
+    if (Act == T550_ACT_RUN) {
+        wchar_t t[MAX_PATH + 64];
+
+        BtnText(Btn, L"Target", t, ARRAYSIZE(t));
+        swprintf(Out, Len, L"Open: %.120s%s", t, wcslen(t) > 120 ? L"..." : L"");
+        return;
+    }
+    swprintf(Out, Len, L"Action %05lx", Act);
 }
 
 static BOOL FirstLineHas(const char *Rep, const char *Needle)
@@ -533,6 +721,9 @@ static void DrvState(int I, wchar_t *Out, size_t Len, COLORREF *C)
     } else if (!d->Present) {
         swprintf(Out, Len, L"no device (firmware older than %s, or Volume Up held at start)",
                  I == D_PEP ? L"v0.59" : I == D_DISP ? L"v0.58" : L"v0.57");
+        *C = COL_OFF;
+    } else if (I == D_DISP && !d->Other && DispGet(L"Blocked", FALSE)) {
+        wcscpy_s(Out, Len, L"off: Microsoft's basic driver shows the picture");
         *C = COL_OFF;
     } else if (d->Problem != 0) {
         swprintf(Out, Len, L"%s (code %lu)", ProblemText(d->Problem), d->Problem);
@@ -806,9 +997,6 @@ static void ParseAll(void)
             g_V.KeysObj = !LineHas(v, "no key object");
             if ((t = LineFind(v, "Back ")) != NULL) {
                 (void)sscanf(t, "%*s (%lu", &g_V.BackPresses);
-            }
-            if ((t = LineFind(v, "sends ")) != NULL) {
-                UpTo(t, ")\r\n", g_V.BackKey, ARRAYSIZE(g_V.BackKey));
             }
             if ((t = LineFind(v, "Recent ")) != NULL) {
                 (void)sscanf(t, "%*s (%lu", &g_V.RecentPresses);
@@ -1157,6 +1345,44 @@ static void ApScreenType(void)
     }
 }
 
+static BOOL DispState(wchar_t *Out, size_t Len);
+
+static void ApDispButtons(void)
+{
+    static const wchar_t *live[] = {L"Boot", L"Status", L"Running", L"Width", L"Height", L"Pitch", L"Format", L"Address",
+                                    L"Rotation", L"Presents", L"CopyMs", L"CopyKPixels", L"LongestUs"};
+    wchar_t t[600];
+    ULONG   i;
+
+    (void)DispState(t, ARRAYSIZE(t));
+    Ap("Screen driver  : %s\r\n", Narrow(t));
+    Ap("Screen guard   : boot %lu, installed in boot %lu, armed in boot %lu, confirmed %lu, blocked %lu\r\n", BootId(),
+       DispGet(L"InstallBoot", FALSE), DispGet(L"ArmedBoot", FALSE), DispGet(L"Confirmed", FALSE),
+       DispGet(L"Blocked", FALSE));
+    Ap("Screen numbers :");
+    for (i = 0; i < ARRAYSIZE(live); i++) {
+        Ap(" %s=%lu", Narrow(live[i]), DispGet(live[i], TRUE));
+    }
+    Ap("\r\n");
+    for (i = 0; i < T550_BTN_COUNT; i++) {
+        ULONG act = BtnAct(i);
+
+        if (act == T550_ACT_RUN) {      /* only the kind: the path can name the user */
+            Ap("Button setting : %s = custom program\r\n", Narrow(g_BtnName[i]));
+        } else {
+            ActName(i, act, t, ARRAYSIZE(t));
+            Ap("Button setting : %s = %s\r\n", Narrow(g_BtnName[i]), Narrow(t));
+        }
+    }
+    {
+        DWORD size = sizeof(t);
+
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, T550_BTN_REG, L"LastResult", RRF_RT_REG_SZ, NULL, t, &size) == ERROR_SUCCESS) {
+            Ap("Last action    : %s\r\n", Narrow(t));
+        }
+    }
+}
+
 /* the Windows side of the battery icon and of automatic rotation */
 static void ApWindows(void)
 {
@@ -1222,6 +1448,7 @@ static void ApWindows(void)
     ApSensorApi();
 
     ApScreenType();
+    ApDispButtons();
 
     /* would the display driver turn the picture?  (test only, nothing changes) */
     memset(&cur, 0, sizeof(cur));
@@ -1855,10 +2082,9 @@ static void CardTouch(HDC Dc, const RECT *R)
         y = Row(Dc, R, y, L"Touch", g_V.TouchChip ? a : L"controller not answering",
                 g_V.TouchChip ? COL_TEXT : COL_WARN);
         if (g_V.KeysObj) {
-            swprintf(a, ARRAYSIZE(a), L"%s \u00B7 touched %lu\u00D7", g_V.BackKey[0] ? g_V.BackKey : L"?",
-                     g_V.BackPresses);
+            swprintf(a, ARRAYSIZE(a), L"touched %lu\u00D7", g_V.BackPresses);
             y = Row(Dc, R, y, L"Back key", a, COL_TEXT);
-            swprintf(b, ARRAYSIZE(b), L"Task View \u00B7 touched %lu\u00D7", g_V.RecentPresses);
+            swprintf(b, ARRAYSIZE(b), L"touched %lu\u00D7", g_V.RecentPresses);
             y = Row(Dc, R, y, L"Recent key", b, COL_TEXT);
         } else {
             y = Row(Dc, R, y, L"Touch keys", L"not available", COL_WARN);
@@ -2100,13 +2326,14 @@ static HWND Track(HWND Parent, int Id, int Lo, int Hi, int Page, BOOL Ticks)
 
 static void CreateSettings(HWND P)
 {
-    static const wchar_t *labels[NLBL] = {L"Speed mode", L"Speed limit", L"Brightness", L"Back touch key",
+    static const wchar_t *labels[NLBL] = {L"Speed mode", L"Speed limit", L"Brightness", L"",
                                           L"Charging", L"Rotation fix", L"Fixed speed", L"Overclock speed",
-                                          L"Overclock voltage", L"GPU overclock", L"GPU speed mode", L"Memory speed"};
+                                          L"Overclock voltage", L"GPU overclock", L"GPU speed mode", L"Memory speed",
+                                          L"", L"", L"", L"", L"", L"", L"", L"", L"Hold means", L"Long hold means"};
     int i;
 
     for (i = 0; i < NLBL; i++) {
-        g_Lbl[i] = Ctl(P, L"STATIC", labels[i], SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, -1);
+        g_Lbl[i] = Ctl(P, L"STATIC", (i >= 12 && i < 12 + T550_BTN_COUNT) ? g_BtnName[i - 12] : labels[i], SS_LEFT | SS_CENTERIMAGE | SS_NOPREFIX, -1);
     }
     g_Mode = Combo(P, IDC_MODE, g_ModeNames, ARRAYSIZE(g_ModeNames));
     g_Fixed = Combo(P, IDC_FIXED, g_FixedNames, ARRAYSIZE(g_FixedNames));
@@ -2127,9 +2354,18 @@ static void CreateSettings(HWND P)
     g_Bright = Track(P, IDC_BRIGHT, 8, 255, 16, FALSE);
     g_ScreenOff = Ctl(P, L"BUTTON", L"Screen off", BS_PUSHBUTTON | WS_TABSTOP, IDC_SCREENOFF);
     g_Cover = Ctl(P, L"BUTTON", L"Closing the cover turns the screen off", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_COVER);
-    g_PowerLock = Ctl(P, L"BUTTON", L"Lock Windows when the power key turns the screen off",
+    g_PowerLock = Ctl(P, L"BUTTON", L"Closing the cover also locks Windows",
                       BS_AUTOCHECKBOX | WS_TABSTOP, IDC_POWERLOCK);
-    g_BackKey = Combo(P, IDC_BACKKEY, g_BackNames, ARRAYSIZE(g_BackNames));
+    for (i = 0; i < T550_BTN_COUNT; i++) {
+        g_BtnList[i] = Combo(P, IDC_BTN + i, NULL, 0);      /* filled by LoadButton */
+        SendMessageW(g_BtnList[i], CB_SETMINVISIBLE, 14, 0);
+    }
+    g_BtnHold = Combo(P, IDC_HOLDMS, g_HoldNames, ARRAYSIZE(g_HoldNames));
+    g_BtnLong = Combo(P, IDC_LONGMS, g_LongNames, ARRAYSIZE(g_LongNames));
+    g_BtnNote = Ctl(P, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1);
+    g_BtnReset = Ctl(P, L"BUTTON", L"Reset buttons to defaults", BS_PUSHBUTTON | WS_TABSTOP, IDC_BTNRESET);
+    g_DispNow = Ctl(P, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1);
+    g_DispSw = Ctl(P, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, IDC_DISPSW);
     g_Charge = Combo(P, IDC_CHARGE, g_ChargeNames, ARRAYSIZE(g_ChargeNames));
     g_Otg = Ctl(P, L"BUTTON", L"Power USB devices automatically when an OTG adapter is plugged in",
                 BS_AUTOCHECKBOX | WS_TABSTOP, IDC_OTG);
@@ -2273,11 +2509,35 @@ static void LayoutSettings(void)
     y += S(36);
     dw = Place(dw, g_PowerLock, cx + pad, y, cardW - 2 * pad, S(30));
     y += S(40);
-    dw = Place(dw, g_Lbl[3], cx + pad, y, lblW, ctlH);
-    dw = Place(dw, g_BackKey, ctlX, y, ctlW, S(320));
-    y += rowH;
+    dw = Place(dw, g_Lbl[3], cx + pad, y, 0, 0);        /* not used any more */
     g_Sec[1].bottom = y + S(4);
     y = g_Sec[1].bottom + S(12);
+
+    /* buttons */
+    g_Sec[6].left = cx;
+    g_Sec[6].right = cx + cardW;
+    g_Sec[6].top = y;
+    y += S(92);
+    {
+        int i, tw = cardW - 2 * pad;
+
+        for (i = 0; i < T550_BTN_COUNT; i++) {
+            dw = Place(dw, g_Lbl[12 + i], cx + pad, y, lblW, ctlH);
+            dw = Place(dw, g_BtnList[i], ctlX, y, ctlW, S(420));
+            y += rowH;
+            if (i >= T550_BTN_HOLD) {
+                dw = Place(dw, g_Lbl[i == T550_BTN_HOLD ? 20 : 21], cx + pad, y, lblW, ctlH);
+                dw = Place(dw, i == T550_BTN_HOLD ? g_BtnHold : g_BtnLong, ctlX, y, min(ctlW, S(260)), S(320));
+                y += rowH;
+            }
+        }
+        dw = Place(dw, g_BtnNote, cx + pad, y, tw, S(66));      /* three lines */
+        y += S(72);
+        dw = Place(dw, g_BtnReset, cx + pad, y, min(tw, S(300)), ctlH);
+        y += rowH;
+    }
+    g_Sec[6].bottom = y + S(4);
+    y = g_Sec[6].bottom + S(12);
 
     /* battery and USB */
     g_Sec[2].left = cx;
@@ -2310,6 +2570,10 @@ static void LayoutSettings(void)
     g_Sec[5].right = cx + cardW;
     g_Sec[5].top = y;
     y += S(92);                                                 /* two-line subtitle, as help */
+    dw = Place(dw, g_DispNow, cx + pad, y, cardW - 2 * pad, S(66));
+    y += S(72);
+    dw = Place(dw, g_DispSw, cx + pad, y, min(cardW - 2 * pad, S(400)), ctlH);
+    y += rowH;
     dw = Place(dw, g_Lbl[10], cx + pad, y, lblW, ctlH);
     dw = Place(dw, g_GpuMode, ctlX, y, ctlW, S(200));
     y += rowH;
@@ -2354,7 +2618,7 @@ static void PaintSettings(HDC Dc, int W, int H)
         RoundBox(Dc, &r, S(14), COL_CARD, COL_BORDER);
         Txt(Dc, g_FSec, COL_TEXT, r.left + S(18), r.top + S(12), r.right - r.left - S(36), S(26), g_SecTitle[i],
             DT_LEFT | DT_VCENTER);
-        SetRect(&t, r.left + S(18), r.top + S(38), r.right - S(18), r.top + S(38) + ((i == 4 || i == 5) ? S(48) : S(22)));
+        SetRect(&t, r.left + S(18), r.top + S(38), r.right - S(18), r.top + S(38) + ((i >= 4) ? S(48) : S(22)));
         SelectObject(Dc, g_FSmall);
         SetTextColor(Dc, COL_TEXT2);
         SetBkMode(Dc, TRANSPARENT);
@@ -2394,6 +2658,63 @@ static void OcText(void)
     InvalidateRect(g_OcWarn, NULL, TRUE);
 }
 
+
+/* a button's list: all ready-made actions, and the user's own one when it is set */
+static void LoadButton(int Btn)
+{
+    HWND    h = g_BtnList[Btn];
+    ULONG   act = BtnAct((ULONG)Btn);
+    wchar_t t[256];
+    int     i, sel = -1;
+
+    SendMessageW(h, CB_RESETCONTENT, 0, 0);
+    for (i = 0; i < (int)ARRAYSIZE(g_Preset); i++) {
+        LRESULT n;
+
+        if (g_Preset[i].Act == ACT_ASK_KEYS) {
+            BOOL own = TRUE;
+            int  k;
+
+            for (k = 0; k < i; k++) {
+                own = own && g_Preset[k].Act != act;
+            }
+            if (own) {          /* not one of the ready-made ones */
+                ActName((ULONG)Btn, act, t, ARRAYSIZE(t));
+                n = SendMessageW(h, CB_ADDSTRING, 0, (LPARAM)t);
+                SendMessageW(h, CB_SETITEMDATA, (WPARAM)n, (LPARAM)act);
+                sel = (int)n;
+            }
+        }
+        n = SendMessageW(h, CB_ADDSTRING, 0, (LPARAM)(i == 0 ? g_BtnNormal[Btn] : g_Preset[i].Name));
+        SendMessageW(h, CB_SETITEMDATA, (WPARAM)n, (LPARAM)g_Preset[i].Act);
+        if (g_Preset[i].Act == act) {
+            sel = (int)n;
+        }
+    }
+    SendMessageW(h, CB_SETCURSEL, (WPARAM)sel, 0);
+}
+
+static void LoadButtons(void)
+{
+    DWORD v;
+    int   i;
+
+    for (i = 0; i < T550_BTN_COUNT; i++) {
+        LoadButton(i);
+    }
+    v = RegValue(L"t550keys", L"HoldMs", T550_BTN_HOLDMS_DEFAULT);
+    for (i = 0; i < (int)ARRAYSIZE(g_HoldValues); i++) {
+        if ((DWORD)g_HoldValues[i] == v) {
+            SendMessageW(g_BtnHold, CB_SETCURSEL, (WPARAM)i, 0);
+        }
+    }
+    v = RegValue(L"t550keys", L"LongMs", T550_BTN_LONGMS_DEFAULT);
+    for (i = 0; i < (int)ARRAYSIZE(g_LongValues); i++) {
+        if ((DWORD)g_LongValues[i] == v) {
+            SendMessageW(g_BtnLong, CB_SETCURSEL, (WPARAM)i, 0);
+        }
+    }
+}
 
 static void LoadSettings(void)
 {
@@ -2449,8 +2770,7 @@ static void LoadSettings(void)
     SendMessageW(g_Bright, TBM_SETPOS, TRUE, (v >= 8 && v <= 255) ? v : 205);
     SendMessageW(g_Cover, BM_SETCHECK, RegValue(L"t550keys", L"CoverControl", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(g_PowerLock, BM_SETCHECK, RegValue(L"t550keys", L"PowerLock", 0) ? BST_CHECKED : BST_UNCHECKED, 0);
-    v = RegValue(L"t550touch", L"BackKey", T550_BACKKEY_DEFAULT);
-    SendMessageW(g_BackKey, CB_SETCURSEL, (v <= T550_BACKKEY_MAX) ? v : T550_BACKKEY_DEFAULT, 0);
+    LoadButtons();
     SendMessageW(g_Otg, BM_SETCHECK, RegValue(L"t550batt", L"OtgPower", 1) ? BST_CHECKED : BST_UNCHECKED, 0);
     v = RegValue(L"t550batt", L"FastCharge", 1);
     SendMessageW(g_Charge, CB_SETCURSEL, (v <= 2) ? v : 1, 0);
@@ -2547,6 +2867,75 @@ static void SpeedNowText(void)
     }
 }
 
+/* a text that is only set when it changed (no flicker) */
+static void SetText(HWND H, const wchar_t *T)
+{
+    wchar_t old[512];
+
+    GetWindowTextW(H, old, ARRAYSIZE(old));
+    if (wcscmp(old, T) != 0) {
+        SetWindowTextW(H, T);
+    }
+}
+
+/* the T550 screen driver: in use, waiting for the user's answer, or switched off; FALSE = not installed */
+static BOOL DispState(wchar_t *Out, size_t Len)
+{
+    const DRV *d = &g_Drv[D_DISP];
+    DWORD      blocked = DispGet(L"Blocked", FALSE);
+
+    if (!d->Present) {
+        wcscpy_s(Out, Len, L"No screen device: the firmware is older than v0.58, or Volume Up was held at the start.");
+        return FALSE;
+    }
+    if (d->Other) {
+        wcscpy_s(Out, Len, L"Now: Microsoft's basic screen driver. To try the T550 screen driver, run the installer and "
+                           L"tick \"GPU and screen driver\".");
+        return FALSE;
+    }
+    if (d->Running) {
+        swprintf(Out, Len, L"Now: the T550 screen driver, %lu pictures so far.%s", DispGet(L"Presents", TRUE),
+                 blocked ? L" From the next start on: Microsoft's basic screen driver." :
+                 DispGet(L"Confirmed", FALSE) ? L"" : L" You have not confirmed yet that it works.");
+    } else if (blocked == T550_DISP_BLK_GUARD) {
+        wcscpy_s(Out, Len, L"Now: Microsoft's basic screen driver, because the last start with the T550 screen driver "
+                           L"was not confirmed or ended early.");
+    } else if (blocked) {
+        wcscpy_s(Out, Len, L"Now: Microsoft's basic screen driver. You switched the T550 screen driver off.");
+    } else {
+        swprintf(Out, Len, L"The T550 screen driver is not running (0x%08lx); it is tried again at the next start.",
+                 DispGet(L"Status", TRUE));
+    }
+    return TRUE;
+}
+
+static void LiveTexts(void)
+{
+    wchar_t     t[512];
+    const char *v;
+
+    if (g_DispNow == NULL) {
+        return;
+    }
+    EnableWindow(g_DispSw, DispState(t, ARRAYSIZE(t)));
+    SetText(g_DispNow, t);
+    SetText(g_DispSw, DispGet(L"Blocked", FALSE) ? L"Use the T550 screen driver from the next start on"
+                                                 : L"Use Microsoft's screen driver from the next start on");
+    v = g_Drv[D_KEYS].Running ? Val(g_Rep[D_KEYS], "Forced restart") : NULL;
+    if (v != NULL && strncmp(v, "after holding the power key ", 28) == 0) {
+        ULONG ms = strtoul(v + 28, NULL, 10);
+
+        swprintf(t, ARRAYSIZE(t), L"Holding the power key for about %lu seconds always restarts the tablet: the power chip "
+                                  L"does that by itself, it is the way out of a freeze and cannot be changed here. While the "
+                                  L"screen is off, Power and Home always turn it on first.", (ms + 500) / 1000);
+    } else {
+        wcscpy_s(t, ARRAYSIZE(t), L"Holding the power key much longer restarts the tablet: the power chip does that by itself, "
+                                  L"it is the way out of a freeze and cannot be changed here. While the screen is off, Power "
+                                  L"and Home always turn it on first.");
+    }
+    SetText(g_BtnNote, t);
+}
+
 static void RefreshAll(BOOL Full)
 {
     if (IsIconic(g_Wnd) && !Full) {
@@ -2563,6 +2952,7 @@ static void RefreshAll(BOOL Full)
     GetLocalTime(&g_Updated);
     SpeedNowText();
     SyncOtg();
+    LiveTexts();
     if (g_Tab == 0) {
         InvalidateRect(g_Page[0], NULL, FALSE);
     }
@@ -2761,11 +3151,248 @@ static void ChooseFixed(LONG Khz)
     }
 }
 
+/* ---- "Custom..." windows ---- */
+typedef struct {
+    ULONG   Btn;
+    BOOL    Run;                    /* program window; otherwise the key window */
+    ULONG   Act;                    /* key window: in and out */
+    wchar_t Target[MAX_PATH + 512];
+    wchar_t Args[512];
+} ASK;
+
+static void AskInit(HWND W, ASK *A)
+{
+    int  m = S(18), w = S(460), y = m, i;
+    RECT rc, wr;
+    HWND h;
+
+    SetWindowLongPtrW(W, DWLP_USER, (LONG_PTR)A);
+    SetWindowTextW(W, g_BtnName[A->Btn]);
+    if (A->Run) {
+        h = Ctl(W, L"STATIC", L"Program, file, folder or web address (https://...):", SS_LEFT | SS_NOPREFIX, -1);
+        MoveWindow(h, m, y, w, S(22), FALSE);
+        y += S(26);
+        h = Ctl(W, L"EDIT", A->Target, ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, IDC_DR_TARGET);
+        SendMessageW(h, EM_LIMITTEXT, ARRAYSIZE(A->Target) - 1, 0);
+        MoveWindow(h, m, y, w - S(112), S(30), FALSE);
+        h = Ctl(W, L"BUTTON", L"Browse...", BS_PUSHBUTTON | WS_TABSTOP, IDC_DR_BROWSE);
+        MoveWindow(h, m + w - S(104), y, S(104), S(30), FALSE);
+        y += S(42);
+        h = Ctl(W, L"STATIC", L"Options for the program (normally empty):", SS_LEFT | SS_NOPREFIX, -1);
+        MoveWindow(h, m, y, w, S(22), FALSE);
+        y += S(26);
+        h = Ctl(W, L"EDIT", A->Args, ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, IDC_DR_ARGS);
+        SendMessageW(h, EM_LIMITTEXT, ARRAYSIZE(A->Args) - 1, 0);
+        MoveWindow(h, m, y, w, S(30), FALSE);
+        y += S(48);
+    } else {
+        static const wchar_t *mod[4] = {L"Ctrl", L"Shift", L"Alt", L"Windows"};
+        BOOL  have = T550_ACT_KIND(A->Act) == 2;
+        ULONG u;
+
+        h = Ctl(W, L"STATIC", L"The button presses these keys together:", SS_LEFT | SS_NOPREFIX, -1);
+        MoveWindow(h, m, y, w, S(22), FALSE);
+        y += S(30);
+        for (i = 0; i < 4; i++) {
+            h = Ctl(W, L"BUTTON", mod[i], BS_AUTOCHECKBOX | WS_TABSTOP, IDC_DK_CTRL + i);
+            MoveWindow(h, m + i * S(110), y, S(106), S(30), FALSE);
+            SendMessageW(h, BM_SETCHECK, have && (A->Act & (0x100u << i)) ? BST_CHECKED : BST_UNCHECKED, 0);
+        }
+        y += S(42);
+        h = Ctl(W, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, IDC_DK_KEY);
+        SendMessageW(h, CB_SETITEMHEIGHT, (WPARAM)-1, S(26));
+        SendMessageW(h, CB_SETITEMHEIGHT, 0, S(28));
+        SendMessageW(h, CB_ADDSTRING, 0, (LPARAM)L"(no other key)");
+        SendMessageW(h, CB_SETCURSEL, 0, 0);
+        for (u = 1; u <= 0x65; u++) {
+            wchar_t name[24];
+
+            if (KeyName(u, name, ARRAYSIZE(name))) {
+                LRESULT n = SendMessageW(h, CB_ADDSTRING, 0, (LPARAM)name);
+
+                SendMessageW(h, CB_SETITEMDATA, (WPARAM)n, (LPARAM)u);
+                if (have && (A->Act & 0xFF) == u) {
+                    SendMessageW(h, CB_SETCURSEL, (WPARAM)n, 0);
+                }
+            }
+        }
+        MoveWindow(h, m, y, S(260), S(320), FALSE);
+        y += S(50);
+    }
+    h = Ctl(W, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK);
+    MoveWindow(h, m + w - S(228), y, S(110), S(32), FALSE);
+    h = Ctl(W, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
+    MoveWindow(h, m + w - S(110), y, S(110), S(32), FALSE);
+    y += S(32) + m;
+
+    SetRect(&rc, 0, 0, w + 2 * m, y);
+    AdjustWindowRectEx(&rc, (DWORD)GetWindowLongW(W, GWL_STYLE), FALSE, (DWORD)GetWindowLongW(W, GWL_EXSTYLE));
+    GetWindowRect(g_Wnd, &wr);      /* upper half: the touch keyboard comes up from below */
+    SetWindowPos(W, NULL, max(0, (int)(wr.left + wr.right - (rc.right - rc.left)) / 2),
+                 max(0, (int)wr.top) + S(60), rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER);
+}
+
+static INT_PTR CALLBACK AskProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
+{
+    ASK *a = (ASK *)GetWindowLongPtrW(W, DWLP_USER);
+
+    switch (Msg) {
+    case WM_INITDIALOG:
+        AskInit(W, (ASK *)Lp);
+        return TRUE;
+    case WM_COMMAND:
+        if (LOWORD(Wp) == IDCANCEL) {
+            EndDialog(W, IDCANCEL);
+        } else if (LOWORD(Wp) == IDC_DR_BROWSE) {
+            static wchar_t file[MAX_PATH + 512];
+            OPENFILENAMEW  o;
+
+            memset(&o, 0, sizeof(o));
+            file[0] = 0;
+            o.lStructSize = sizeof(o);
+            o.hwndOwner = W;
+            o.lpstrFilter = L"Programs\0*.exe;*.lnk;*.bat;*.cmd\0All files\0*.*\0";
+            o.lpstrFile = file;
+            o.nMaxFile = ARRAYSIZE(file);
+            o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_NODEREFERENCELINKS;
+            if (GetOpenFileNameW(&o)) {
+                SetDlgItemTextW(W, IDC_DR_TARGET, file);
+            }
+        } else if (LOWORD(Wp) == IDOK && a->Run) {
+            GetDlgItemTextW(W, IDC_DR_TARGET, a->Target, ARRAYSIZE(a->Target));
+            GetDlgItemTextW(W, IDC_DR_ARGS, a->Args, ARRAYSIZE(a->Args));
+            if (a->Target[wcsspn(a->Target, L" ")] == 0 || wcschr(a->Target, L'"') != NULL) {
+                MessageBoxW(W, L"Please enter a program, file, folder or web address, without quotation marks.",
+                            L"T550 Drivers", MB_ICONINFORMATION);
+            } else {
+                a->Act = T550_ACT_RUN;
+                EndDialog(W, IDOK);
+            }
+        } else if (LOWORD(Wp) == IDOK) {
+            ULONG   m = 0, k = 0;
+            LRESULT n = SendDlgItemMessageW(W, IDC_DK_KEY, CB_GETCURSEL, 0, 0);
+            int     i;
+
+            for (i = 0; i < 4; i++) {
+                m |= IsDlgButtonChecked(W, IDC_DK_CTRL + i) == BST_CHECKED ? 1u << i : 0;
+            }
+            if (n > 0) {
+                k = (ULONG)SendDlgItemMessageW(W, IDC_DK_KEY, CB_GETITEMDATA, (WPARAM)n, 0);
+            }
+            if (m == 0 && k == 0) {
+                MessageBoxW(W, L"Please pick at least one key.", L"T550 Drivers", MB_ICONINFORMATION);
+            } else if (k == 0x4C && (m & 5) == 5) {
+                MessageBoxW(W, L"Ctrl + Alt + Delete is reserved by Windows.", L"T550 Drivers", MB_ICONINFORMATION);
+            } else {
+                a->Act = T550_ACT_KEYS(m, k);
+                EndDialog(W, IDOK);
+            }
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL Ask(ASK *A)
+{
+    static const struct { DLGTEMPLATE T; WORD Menu, Class, Title; } t = {
+        {WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME, 0, 0, 0, 0, 100, 100}, 0, 0, 0};
+
+    return DialogBoxIndirectParamW(g_Inst, &t.T, g_Wnd, AskProc, (LPARAM)A) == IDOK;
+}
+
+static BOOL SetButton(ULONG Btn, ULONG Act)
+{
+    return SetValue(Btn <= T550_BTN_BACK ? &GUID_T550_TOUCH : &GUID_T550_KEYS, T550_KEY_BTN_ACT + Btn, (LONG)Act);
+}
+
+static BOOL SaveBtnText(ULONG Btn, const wchar_t *What, const wchar_t *Text)
+{
+    wchar_t name[24];
+
+    swprintf(name, ARRAYSIZE(name), L"%s%lu", What, Btn);
+    return RegSetKeyValueW(HKEY_LOCAL_MACHINE, T550_BTN_REG, name, REG_SZ, Text,
+                           (DWORD)((wcslen(Text) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+/* a line of a button's list was picked */
+static void ChooseButton(int Btn)
+{
+    static ASK a;
+    LRESULT    i = SendMessageW(g_BtnList[Btn], CB_GETCURSEL, 0, 0);
+    ULONG      act;
+
+    if (i < 0) {
+        return;
+    }
+    act = (ULONG)SendMessageW(g_BtnList[Btn], CB_GETITEMDATA, (WPARAM)i, 0);
+    if (act == ACT_ASK_KEYS || act == ACT_ASK_RUN) {
+        memset(&a, 0, sizeof(a));
+        a.Btn = (ULONG)Btn;
+        a.Run = act == ACT_ASK_RUN;
+        a.Act = BtnAct((ULONG)Btn);
+        BtnText((ULONG)Btn, L"Target", a.Target, ARRAYSIZE(a.Target));
+        BtnText((ULONG)Btn, L"Args", a.Args, ARRAYSIZE(a.Args));
+        act = BtnAct((ULONG)Btn);
+        if (Ask(&a)) {
+            act = a.Act;
+            if (a.Run && (!SaveBtnText((ULONG)Btn, L"Target", a.Target) || !SaveBtnText((ULONG)Btn, L"Args", a.Args))) {
+                MessageBoxW(g_Wnd, L"The program could not be stored.", L"T550 Drivers", MB_ICONWARNING);
+                act = BtnAct((ULONG)Btn);
+            }
+        }
+    }
+    if (act != BtnAct((ULONG)Btn)) {
+        (void)SetButton((ULONG)Btn, act);
+    }
+    LoadButton(Btn);        /* shows what is really set now */
+}
+
+static void ResetButtons(void)
+{
+    ULONG i;
+
+    for (i = 0; i < T550_BTN_COUNT; i++) {
+        if (!SetButton(i, T550_ACT_DEFAULT)) {
+            break;          /* the message was shown */
+        }
+    }
+    if (i == T550_BTN_COUNT) {
+        (void)SetValue(&GUID_T550_KEYS, T550_KEY_BTN_HOLDMS, T550_BTN_HOLDMS_DEFAULT);
+        (void)SetValue(&GUID_T550_KEYS, T550_KEY_BTN_LONGMS, T550_BTN_LONGMS_DEFAULT);
+    }
+    LoadButtons();
+}
+
+static void SwitchDisp(void)
+{
+    BOOL ok;
+
+    if (DispGet(L"Blocked", FALSE)) {
+        ok = DispSet(L"InstallBoot", 0) && DispSet(L"ArmedBoot", 0) && DispSet(L"Confirmed", 0) &&
+             DispSet(L"Blocked", T550_DISP_BLK_NO);
+    } else {
+        ok = DispSet(L"Blocked", T550_DISP_BLK_USER);
+    }
+    LiveTexts();
+    MessageBoxW(g_Wnd, !ok ? L"The setting could not be stored." :
+                DispGet(L"Blocked", FALSE) ? L"From the next start on, Windows uses Microsoft's basic screen driver." :
+                L"The next start uses the T550 screen driver and asks if you see the picture. If the screen stays black: "
+                L"hold the power button until the tablet restarts. That start uses Microsoft's driver again.",
+                L"T550 Drivers - screen driver", ok ? MB_ICONINFORMATION : MB_ICONWARNING);
+}
+
 static void OnCommand(int Id, int Code)
 {
     LRESULT i;
 
     if (g_Loading) {
+        return;
+    }
+    if (Id >= IDC_BTN && Id < IDC_BTN + T550_BTN_COUNT) {
+        if (Code == CBN_SELCHANGE) {
+            ChooseButton(Id - IDC_BTN);
+        }
         return;
     }
     switch (Id) {
@@ -2825,13 +3452,24 @@ static void OnCommand(int Id, int Code)
         (void)SetValue(&GUID_T550_KEYS, T550_KEY_KEYS_POWERLOCK,
                        SendMessageW(g_PowerLock, BM_GETCHECK, 0, 0) == BST_CHECKED);
         break;
-    case IDC_BACKKEY:
+    case IDC_HOLDMS:
+    case IDC_LONGMS:
         if (Code == CBN_SELCHANGE) {
-            i = SendMessageW(g_BackKey, CB_GETCURSEL, 0, 0);
-            if (i >= 0 && i <= T550_BACKKEY_MAX) {
-                (void)SetValue(&GUID_T550_TOUCH, T550_KEY_TOUCH_BACKKEY, (LONG)i);
+            BOOL hold = Id == IDC_HOLDMS;
+
+            i = SendMessageW(hold ? g_BtnHold : g_BtnLong, CB_GETCURSEL, 0, 0);
+            if (i >= 0 && i < (LRESULT)(hold ? ARRAYSIZE(g_HoldValues) : ARRAYSIZE(g_LongValues)) &&
+                !SetValue(&GUID_T550_KEYS, hold ? T550_KEY_BTN_HOLDMS : T550_KEY_BTN_LONGMS,
+                          hold ? g_HoldValues[i] : g_LongValues[i])) {
+                LoadButtons();
             }
         }
+        break;
+    case IDC_BTNRESET:
+        ResetButtons();
+        break;
+    case IDC_DISPSW:
+        SwitchDisp();
         break;
     case IDC_OTG:
         (void)SetValue(&GUID_T550_BATT, T550_KEY_BATT_OTG, SendMessageW(g_Otg, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -3307,6 +3945,196 @@ static void SvcClock(void)
     }
 }
 
+/* ---- button actions that need a program ---- */
+
+/* starts a command line in the logged-on user's session, with the user's normal rights */
+static DWORD SvcRunAsUser(const wchar_t *CmdLine)
+{
+    wchar_t             cmd[2048];
+    STARTUPINFOW        si;
+    PROCESS_INFORMATION pi;
+    HANDLE              tok = NULL;
+    VOID               *env = NULL;
+    DWORD               err = ERROR_SUCCESS;
+
+    if (!WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &tok)) {
+        return GetLastError();
+    }
+    if (!CreateEnvironmentBlock(&env, tok, FALSE)) {
+        env = NULL;
+    }
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.lpDesktop = (LPWSTR)L"winsta0\\default";
+    wcscpy_s(cmd, ARRAYSIZE(cmd), CmdLine);
+    if (CreateProcessAsUserW(tok, NULL, cmd, NULL, NULL, FALSE, env != NULL ? CREATE_UNICODE_ENVIRONMENT : 0, env, NULL,
+                             &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        err = GetLastError();
+    }
+    if (env != NULL) {
+        DestroyEnvironmentBlock(env);
+    }
+    CloseHandle(tok);
+    return err;
+}
+
+/* a message box on the user's screen; Timeout in seconds, 0 = until answered. Returns IDYES, IDNO, ... or 0 */
+static DWORD SvcMessage(const wchar_t *Title, const wchar_t *Text, DWORD Style, DWORD Timeout)
+{
+    DWORD answer = 0;
+
+    return WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, WTSGetActiveConsoleSessionId(), (LPWSTR)Title,
+                           (DWORD)(wcslen(Title) * sizeof(wchar_t)), (LPWSTR)Text, (DWORD)(wcslen(Text) * sizeof(wchar_t)),
+                           Style | MB_SETFOREGROUND | MB_TOPMOST, Timeout, &answer, TRUE) ? answer : 0;
+}
+
+static DWORD SvcShutdown(BOOL Restart)
+{
+    HANDLE           tok;
+    TOKEN_PRIVILEGES tp;
+
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (LookupPrivilegeValueW(NULL, SE_SHUTDOWN_NAME, &tp.Privileges[0].Luid)) {
+            (void)AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL);
+        }
+        CloseHandle(tok);
+    }
+    return InitiateShutdownW(NULL, NULL, 0, Restart ? SHUTDOWN_RESTART : SHUTDOWN_POWEROFF,
+                             SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED);
+}
+
+static DWORD SvcScreen(LONG Value)
+{
+    HANDLE         h = OpenDriver(&GUID_T550_KEYS);
+    T550_SET_VALUE v;
+    DWORD          got = 0, err = ERROR_SUCCESS;
+
+    if (h == INVALID_HANDLE_VALUE) {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    v.Key = T550_KEY_KEYS_SCREEN;
+    v.Value = Value;
+    if (!DeviceIoControl(h, IOCTL_T550_SET_VALUE, &v, sizeof(v), NULL, 0, &got, NULL)) {
+        err = GetLastError();
+    }
+    CloseHandle(h);
+    return err;
+}
+
+static DWORD SvcAction(ULONG Btn, ULONG Act)
+{
+    wchar_t cmd[2048], win[MAX_PATH], target[MAX_PATH + 512], args[512];
+    DWORD   err;
+
+    switch (Act) {
+    case T550_ACT_SCREEN:           /* from the touch keys: they only work while the screen is on */
+        return SvcScreen(0);
+    case T550_ACT_LOCK:
+        return SvcScreen(2);
+    case T550_ACT_SHUTDOWN:
+        return SvcShutdown(FALSE);
+    case T550_ACT_RESTART:
+        return SvcShutdown(TRUE);
+    case T550_ACT_SLIDE:
+        GetSystemDirectoryW(win, ARRAYSIZE(win));
+        swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\\SlideToShutDown.exe\"", win);
+        err = SvcRunAsUser(cmd);
+        if (err != ERROR_SUCCESS &&
+            SvcMessage(L"T550 Drivers", L"Shut down the tablet now?", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, 20) == IDYES) {
+            err = SvcShutdown(FALSE);
+        }
+        return err;
+    case T550_ACT_RUN:
+        BtnText(Btn, L"Target", target, ARRAYSIZE(target));
+        BtnText(Btn, L"Args", args, ARRAYSIZE(args));
+        if (target[0] == 0 || wcschr(target, L'"') != NULL) {
+            return ERROR_INVALID_DATA;
+        }
+        if (args[0] != 0) {
+            swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\" %s", target, args);
+        } else {                    /* Explorer opens anything: programs, files, folders, web pages */
+            GetWindowsDirectoryW(win, ARRAYSIZE(win));
+            swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\\explorer.exe\" \"%s\"", win, target);
+        }
+        return SvcRunAsUser(cmd);
+    default:
+        return ERROR_NOT_SUPPORTED;
+    }
+}
+
+/* one thread per driver: waits for its next button action */
+static DWORD WINAPI SvcButtons(LPVOID Param)
+{
+    const GUID *guid = (const GUID *)Param;
+
+    for (;;) {
+        HANDLE         h = OpenDriver(guid);
+        T550_BTN_EVENT e;
+        DWORD          got;
+
+        while (h != INVALID_HANDLE_VALUE) {
+            got = 0;
+            if (!DeviceIoControl(h, IOCTL_T550_BTN_WAIT, NULL, 0, &e, sizeof(e), &got, NULL) || got < sizeof(e)) {
+                break;
+            }
+            if (e.Button < T550_BTN_COUNT) {
+                wchar_t t[96];
+                DWORD   err = SvcAction(e.Button, e.Action);
+
+                swprintf(t, ARRAYSIZE(t), L"%s, action %05lx, result %lu", g_BtnName[e.Button], e.Action, err);
+                (void)RegSetKeyValueW(HKEY_LOCAL_MACHINE, T550_BTN_REG, L"LastResult", REG_SZ, t,
+                                      (DWORD)((wcslen(t) + 1) * sizeof(wchar_t)));
+            }
+        }
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+        }
+        if (WaitForSingleObject(g_SvcStop, 5000) == WAIT_OBJECT_0) {    /* driver missing or being replaced */
+            return 0;
+        }
+    }
+}
+
+/* first start with a new T550 screen driver: only the user can say that the picture is there */
+static DWORD WINAPI SvcAskScreen(LPVOID Param)
+{
+    (void)Param;
+    while (WaitForSingleObject(g_SvcStop, 5000) != WAIT_OBJECT_0) {
+        HANDLE tok = NULL;
+        DWORD  a;
+
+        if (DispGet(L"Blocked", FALSE) || DispGet(L"Confirmed", FALSE) || DispGet(L"ArmedBoot", FALSE) != BootId() ||
+            !DispGet(L"Running", TRUE) || !WTSQueryUserToken(WTSGetActiveConsoleSessionId(), &tok)) {
+            continue;
+        }
+        CloseHandle(tok);
+        if (WaitForSingleObject(g_SvcStop, 10000) == WAIT_OBJECT_0) {   /* let the desktop come up */
+            break;
+        }
+        a = SvcMessage(L"T550 Drivers - new screen driver",
+                       L"This start uses the new T550 screen driver (work in progress).\n\n"
+                       L"Does the picture look right? Turn the tablet once and move a window before you answer.\n\n"
+                       L"Yes = keep it.\nNo, or no answer = the next start uses Microsoft's screen driver again.",
+                       MB_YESNO | MB_ICONQUESTION, 0);
+        if (a == IDYES) {
+            (void)DispSet(L"Confirmed", 1);
+            (void)DispSet(L"ArmedBoot", 0);
+        } else if (a == IDNO) {
+            (void)DispSet(L"Blocked", T550_DISP_BLK_USER);
+            (void)SvcMessage(L"T550 Drivers - new screen driver",
+                             L"Restart the tablet: Windows then uses Microsoft's screen driver again.\n\n"
+                             L"Please save a report first (T550 Drivers > Report), it helps to fix the problem.",
+                             MB_OK | MB_ICONINFORMATION, 0);
+        }
+    }
+    return 0;
+}
+
 static void SvcSetState(DWORD State)
 {
     g_SvcStatus.dwCurrentState = State;
@@ -3372,6 +4200,19 @@ static VOID WINAPI SvcMain(DWORD Argc, LPWSTR *Argv)
         unreg = (PFN_EPM_UNREGISTER)(void *)GetProcAddress(pp, "PowerUnregisterFromEffectivePowerModeNotifications");
     }
     SvcSetState(SERVICE_RUNNING);
+    {
+        static const GUID *const drv[2] = {&GUID_T550_KEYS, &GUID_T550_TOUCH};
+        HANDLE t;
+        int    i;
+
+        for (i = 0; i < 3; i++) {       /* they end with the process */
+            t = i < 2 ? CreateThread(NULL, 0, SvcButtons, (LPVOID)drv[i], 0, NULL)
+                      : CreateThread(NULL, 0, SvcAskScreen, NULL, 0, NULL);
+            if (t != NULL) {
+                CloseHandle(t);
+            }
+        }
+    }
     SvcClock();
     /* version 2 knows game mode and mixed reality (1903+); the callback runs once at once with the current mode */
     if (reg != NULL && FAILED(reg(2, SvcModeChanged, NULL, &handle))) {
@@ -3402,10 +4243,12 @@ static VOID WINAPI SvcMain(DWORD Argc, LPWSTR *Argv)
     if (handle != NULL && unreg != NULL) {
         (void)unreg(handle);
     }
+    if (DispGet(L"Confirmed", FALSE) && DispGet(L"ArmedBoot", FALSE)) {
+        (void)DispSet(L"ArmedBoot", 0);     /* a proper shut down: this start was good */
+    }
     SvcClock();     /* keep a time changed in the last seconds */
     SvcSend(-1);    /* "unknown": the driver falls back to the power plan and battery saver */
-    CloseHandle(g_SvcStop);
-    SvcSetState(SERVICE_STOPPED);
+    SvcSetState(SERVICE_STOPPED);       /* g_SvcStop stays open: the threads still look at it */
 }
 
 int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, PWSTR Cmd, int Show)
