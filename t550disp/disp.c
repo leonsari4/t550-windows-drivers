@@ -603,6 +603,13 @@ static VOID FillSignal(const SCREEN *s, D3DKMDT_VIDEO_SIGNAL_INFO *v)
     v->HSyncFreq.Numerator = v->HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     v->PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     v->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+    if (s->Render) {                    /* the full mode has to name real numbers */
+        v->VSyncFreq.Numerator = 60;
+        v->VSyncFreq.Denominator = 1;
+        v->HSyncFreq.Numerator = 60 * s->Info.Height;
+        v->HSyncFreq.Denominator = 1;
+        v->PixelRate = (SIZE_T)60 * s->Info.Height * s->Info.Width;
+    }
 }
 
 static NTSTATUS APIENTRY DispRecommendMonitorModes(const HANDLE Adapter, const DXGKARG_RECOMMENDMONITORMODES *const A)
