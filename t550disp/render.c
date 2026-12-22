@@ -30,6 +30,7 @@
 #define TRACE_ALL   96
 static struct { ULONG Call, Arg, Status; } g_Trace[TRACE_ALL];
 static volatile LONG g_Traces;
+static PVOID g_NotifyAddress;           /* to find Windows' graphics kernel in memory */
 
 /* Call: four letters */
 static NTSTATUS T(ULONG Call, ULONG Arg, NTSTATUS Status)
@@ -1156,6 +1157,7 @@ static NTSTATUS RStartDevice(const PVOID Context, PDXGK_START_INFO Info, PDXGKRN
 
     if (!NT_SUCCESS(st))
         return st;
+    g_NotifyAddress = (PVOID)s->Dxgk.DxgkCbNotifyInterrupt;
     st = RenderStart(s);
     {
         HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
@@ -1176,6 +1178,14 @@ static VOID TraceSave(ULONG Call)
 
     (VOID)T(Call, 0, 0);
     if (k) {
+        PVOID st[24];
+        UNICODE_STRING n;
+        USHORT c = RtlCaptureStackBackTrace(0, ARRAYSIZE(st), st, NULL);
+
+        RtlInitUnicodeString(&n, Call == 'RELE' ? L"StackRELE" : Call == 'STOP' ? L"StackSTOP" : L"StackREMO");
+        (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, st, c * sizeof(PVOID));
+        RtlInitUnicodeString(&n, L"Notify");
+        (VOID)ZwSetValueKey(k, &n, 0, REG_BINARY, &g_NotifyAddress, sizeof(PVOID));
         TracePut(k);
         ZwClose(k);
     }
