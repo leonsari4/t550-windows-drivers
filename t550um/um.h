@@ -30,9 +30,16 @@ typedef struct _UM_RESOURCE {
     BOOL          Changed;              /* Near has to go back */
     BOOL          Auto;                 /* Direct3D 9 knows only the largest level, the others are made here (AUTOGENMIPMAP) */
     BOOL          Stale;                /* ... and have to be made before the texture is read */
+    UCHAR        *Twin;                 /* the same bytes in ordinary memory, while only Upload writes to it (letters: small pieces with odd edges) */
+    UCHAR         TwinState;            /* TWIN_* */
     struct _UM_RESOURCE *Near;
     UM_SURFACE    Surf[1];
 } UM_RESOURCE;
+
+#define TWIN_NONE   0                   /* nothing has been written yet */
+#define TWIN_GOOD   1
+#define TWIN_OFF    2                   /* something else has written to the surface, or it is not worth it */
+#define TWIN_MOST   0x400000u           /* 4 MB */
 
 typedef struct _UM_SHADER {             /* a translated program (sm2.h without the empty places) */
     BOOL               Pixel;
@@ -72,6 +79,18 @@ typedef struct _UM_STREAM {
     const UCHAR *User;                  /* the program's own memory instead */
     UINT         Offset, Stride;
 } UM_STREAM;
+
+/* memory where new pictures wait while the chip still uses the surface that they are for (um.c, Upload) */
+#define UM_UPLOADS      6               /* one for each buffer on its way: Windows draws two or three pictures ahead */
+#define UM_UPLOAD_LEAST 0x40000u        /* 256 KB */
+#define UM_UPLOAD_MOST  0x1000000u      /* 16 MB: nothing larger goes this way */
+#define UM_UPLOAD_KEEP  600             /* given back after so many buffers without use, some seconds */
+
+typedef struct _UM_UPLOAD {
+    UM_RESOURCE *R;                     /* mapped while it is being filled, until the buffer that uses it is sent */
+    UINT         Used;                  /* bytes from the start that are taken */
+    UINT         Last;                  /* the buffer that used it last */
+} UM_UPLOAD;
 
 typedef struct _UM_DEVICE {
     HANDLE                    Runtime, Context;
@@ -123,6 +142,8 @@ typedef struct _UM_DEVICE {
     BOOL                      NoPlace;                  /* test: draw without Tighten */
 #endif
     UM_RESOURCE              *Empty[2];         /* flat and cube: where a program reads and no texture is set */
+    UM_UPLOAD                 Up[UM_UPLOADS];
+    UINT                      UpNow;            /* the one that is being filled */
 } UM_DEVICE;
 
 /* um.c */

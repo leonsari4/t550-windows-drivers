@@ -415,11 +415,52 @@ static VOID TouchPowerOn(PTOUCH T)
     T550SleepMs(100);
 }
 
+/*
+ * The controller's description of itself: 7 bytes, 6 for each object, and a checksum over all of them (as Linux'
+ * mxt_calculate_crc works it out). *Sure = the checksum is right: every byte came over the bus as it was sent.
+ */
+static NTSTATUS MxtReadInfo(PTOUCH T, UCHAR *Buf, BOOLEAN *Sure)
+{
+    ULONG    size, off, crc = 0;
+    NTSTATUS s;
+
+    *Sure = FALSE;
+    s = MxtReadRetry(T, 0, Buf, 7);
+    if (!NT_SUCCESS(s)) {
+        T550Log(&T->Log, "no answer at 0x%02x (0x%08x)", MXT_ADDR, s);
+        return s;
+    }
+    RtlCopyMemory(T->Info, Buf, 7);
+    if (Buf[6] == 0 || Buf[6] > MAX_OBJECTS) {
+        return STATUS_DEVICE_DATA_ERROR;
+    }
+    size = 7 + Buf[6] * 6u;
+    T550SleepMs(10);
+    for (off = 7; off < size + 3; off += 16) {
+        s = MxtReadRetry(T, (USHORT)off, Buf + off, min(16u, size + 3 - off));
+        if (!NT_SUCCESS(s)) {
+            T550Log(&T->Log, "object table read failed at %u", off);
+            return s;
+        }
+        T550SleepMs(2);
+    }
+    for (off = 0; off < size; off += 2) {
+        crc = crc << 1 ^ (Buf[off] | (ULONG)(off + 1 < size ? Buf[off + 1] : 0) << 8);
+        if (crc & 0x1000000) {
+            crc ^= 0x80001B;
+        }
+    }
+    crc &= 0xFFFFFF;
+    *Sure = crc != 0 && crc == (Buf[size] | (ULONG)Buf[size + 1] << 8 | (ULONG)Buf[size + 2] << 16);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS MxtInit(PTOUCH T)
 {
-    UCHAR    buf[MAX_OBJECTS * 6];
+    UCHAR    buf[7 + MAX_OBJECTS * 6 + 3];
+    BOOLEAN  sure;
     NTSTATUS s;
-    ULONG    size, off, i;
+    ULONG    i;
     MXT_OBJ *o;
 
     T->InitCount++;
@@ -436,40 +477,25 @@ static NTSTATUS MxtInit(PTOUCH T)
         (VOID)T550I2cFast(&T->Bus, 1500, 900);      /* the 400 kHz that Android uses here, with some room */
     }
 
-    s = MxtReadRetry(T, 0, T->Info, 7);
-    if (!NT_SUCCESS(s) && T->Bus.Low != 0) {
+    s = MxtReadInfo(T, buf, &sure);
+    if ((!NT_SUCCESS(s) || !sure) && T->Bus.Low != 0) {
+        const NTSTATUS fast = s;
+
         (VOID)T550I2cFast(&T->Bus, 0, 0);
-        s = MxtReadRetry(T, 0, T->Info, 7);
-        if (NT_SUCCESS(s)) {
+        s = MxtReadInfo(T, buf, &sure);
+        if (NT_SUCCESS(s)) {            /* the slow bus works, so it was not the chip */
             T->SlowBus = TRUE;
-            T550Log(&T->Log, "the fast bus gets no answer, the slow one does: staying slow");
+            T550Log(&T->Log, "the fast bus is not reliable (%s, 0x%08x): staying slow", NT_SUCCESS(fast) ? "wrong checksum" : "no answer", fast);
         }
     }
     if (!NT_SUCCESS(s)) {
-        T550Log(&T->Log, "no answer at 0x%02x (0x%08x)", MXT_ADDR, s);
         return s;
     }
-    T550Log(&T->Log, "family %02x variant %02x version %02x build %02x matrix %ux%u objects %u",
-            T->Info[0], T->Info[1], T->Info[2], T->Info[3], T->Info[4], T->Info[5], T->Info[6]);
-    if (T->Info[6] == 0 || T->Info[6] > MAX_OBJECTS) {
-        return STATUS_DEVICE_DATA_ERROR;
-    }
+    T550Log(&T->Log, "family %02x variant %02x version %02x build %02x matrix %ux%u objects %u, checksum %s",
+            T->Info[0], T->Info[1], T->Info[2], T->Info[3], T->Info[4], T->Info[5], T->Info[6], sure ? "right" : "WRONG");
     T->NObj = T->Info[6];
-    size = T->NObj * 6;
-    T550SleepMs(10);
-    for (off = 0; off < size; off += 16) {
-        ULONG chunk = min(16, size - off);
-
-        s = MxtReadRetry(T, (USHORT)(7 + off), buf + off, chunk);
-        if (!NT_SUCCESS(s)) {
-            T550Log(&T->Log, "object table read failed at %u", off);
-            T->NObj = 0;
-            return s;
-        }
-        T550SleepMs(2);
-    }
     for (i = 0; i < T->NObj; i++) {
-        UCHAR *p = &buf[i * 6];
+        UCHAR *p = &buf[7 + i * 6];
 
         T->Obj[i].Type = p[0];
         T->Obj[i].Start = (USHORT)(p[1] | (p[2] << 8));
@@ -1314,7 +1340,7 @@ static VOID TouchIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
             T550Text(&t, "Range          : %u x %u (cfg1 %02x), fingers down: %u\r\n", T->RangeX, T->RangeY,
                      T->Cfg1, active);
             if (T->Bus.Low != 0) {
-                T550Text(&t, "I2C            : exact timing, %u ns per bit, lines up after %u ns", T->Bus.BitNs, T->Bus.RiseNs);
+                T550Text(&t, "I2C            : exact timing (checksum right), %u ns per bit, lines up after %u ns", T->Bus.BitNs, T->Bus.RiseNs);
             } else {
                 T550Text(&t, "I2C            : %u us steps (lines up after %u ns)", T->Bus.HalfUs, T->Bus.RiseNs);
             }

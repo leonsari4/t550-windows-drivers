@@ -289,13 +289,21 @@ static HRESULT APIENTRY GetCaps(HANDLE Adapter, CONST D3DDDIARG_GETCAPS *A)
 
 /* ---- sending jobs ---- */
 
+static VOID DropPrivate(UM_DEVICE *D, UM_RESOURCE *R);
+static VOID Unmap(UM_DEVICE *D, UM_RESOURCE *R);
+
 HRESULT UmSend(UM_DEVICE *D)
 {
     D3DDDICB_RENDER c;
     HRESULT hr;
+    UINT i;
 
     if (D->CmdUsed == 0)
         return S_OK;
+    for (i = 0; i < UM_UPLOADS; i++) {              /* no job may use a surface that is still mapped */
+        if (D->Up[i].R)
+            Unmap(D, D->Up[i].R);
+    }
     ZeroMemory(&c, sizeof(c));
     c.CommandLength = D->CmdUsed;
     c.NumAllocations = D->ListUsed;
@@ -316,6 +324,14 @@ HRESULT UmSend(UM_DEVICE *D)
         D->ListSize = c.NewAllocationListSize;
         D->Patch = c.pNewPatchLocationList;
         D->PatchSize = c.NewPatchLocationListSize;
+    }
+    if ((D->Buffer & 127) == 0) {
+        for (i = 0; i < UM_UPLOADS; i++) {
+            if (D->Up[i].R && D->Buffer - D->Up[i].Last > UM_UPLOAD_KEEP) {
+                DropPrivate(D, D->Up[i].R);
+                D->Up[i].R = NULL;
+            }
+        }
     }
     return hr;
 }
@@ -401,8 +417,10 @@ UINT UmListed(UM_DEVICE *D, const UM_RESOURCE *R, BOOL Write)
         D->List[i].Value = 0;
         D->ListUsed++;
     }
-    if (Write)
+    if (Write) {
         D->List[i].WriteOperation = 1;
+        ((UM_RESOURCE *)R)->TwinState = TWIN_OFF;
+    }
     return i;
 }
 
@@ -579,8 +597,6 @@ static HRESULT APIENTRY OpenResource(HANDLE Device, D3DDDIARG_OPENRESOURCE *A)
     return S_OK;
 }
 
-static VOID DropPrivate(UM_DEVICE *D, UM_RESOURCE *R);
-
 static HRESULT APIENTRY DestroyResource(HANDLE Device, HANDLE Resource)
 {
     UM_DEVICE *d = Device;
@@ -598,6 +614,7 @@ static HRESULT APIENTRY DestroyResource(HANDLE Device, HANDLE Resource)
         (VOID)d->Cb.pfnDeallocateCb(d->Runtime, &c);
     }
     UmDrop(r->Own);
+    UmDrop(r->Twin);
     UmDrop(r);
     return S_OK;
 }
@@ -644,6 +661,8 @@ static VOID DropPrivate(UM_DEVICE *D, UM_RESOURCE *R)
 
     if (!R)
         return;
+    while (R->Locks != 0)
+        Unmap(D, R);
     if (Waiting(D, R))
         (VOID)UmSend(D);
     ZeroMemory(&c, sizeof(c));
@@ -682,6 +701,8 @@ static HRESULT Map(UM_DEVICE *D, UM_RESOURCE *R, D3DDDI_LOCKFLAGS F)
     D3DDDICB_LOCK c;
     HRESULT hr;
 
+    if (!F.ReadOnly)
+        R->TwinState = TWIN_OFF;
     if (!R->Alloc || R->Locks > 0) {
         R->Locks++;
         R->Changed |= !F.ReadOnly;
@@ -809,13 +830,146 @@ static VOID Pic(UM_DEVICE *D, const UM_RESOURCE *R, UINT Sub, BOOL Write, T550_P
     P->Height = s->Rows;
 }
 
+/*
+ * A place where the processor can write Bytes at once although the chip is at work: in the surface that collects the new
+ * pictures of the buffer being filled, or in one that the chip is done with. NULL = none is free (or no memory).
+ * One surface serves one buffer: Windows neither takes a job that uses a locked surface (C0262111), nor does it lock one
+ * without waiting while the chip uses it (IgnoreSync), unless it may lie in an aperture segment
+ */
+static UM_RESOURCE *UploadRoom(UM_DEVICE *D, UINT Bytes, UINT *At)
+{
+    UM_UPLOAD *u = &D->Up[D->UpNow];
+    D3DDDI_LOCKFLAGS f;
+    UINT n;
+
+    Bytes = (Bytes + 255) & ~255u;
+    f.Value = 0;
+    f.WriteOnly = 1;
+    if (!u->R || u->R->Locks == 0 || u->Used + Bytes > u->R->Bytes) {
+        if (u->R)
+            Unmap(D, u->R);
+        for (n = 1; n <= UM_UPLOADS; n++) {         /* the current one comes last: it may be free again, too */
+            const UINT i = (D->UpNow + n) % UM_UPLOADS;
+
+            u = &D->Up[i];
+            if (u->R && Waiting(D, u->R))
+                continue;
+            if (u->R && u->R->Bytes < Bytes) {      /* too small: Windows keeps it until the chip is done */
+                DropPrivate(D, u->R);
+                u->R = NULL;
+            }
+            f.DoNotWait = u->R != NULL;
+            if (!u->R)
+                u->R = Private(D, max(Bytes, UM_UPLOAD_LEAST), 1);
+            if (!u->R)
+                return NULL;
+            if (SUCCEEDED(Map(D, u->R, f))) {
+                D->UpNow = i;
+                break;
+            }
+        }
+        if (n > UM_UPLOADS)
+            return NULL;
+        u->Used = 0;
+    }
+    *At = u->Used;
+    u->Used += Bytes;
+    u->Last = D->Buffer;
+    return u->R;
+}
+
+/*
+ * A new picture for a surface that the chip may still be reading, as for every window whose content changes: Lock would
+ * wait until all the work before is done (32 ms, when a window opens). If the surface is free, the processor writes
+ * into it; if not, the picture goes into memory of its own and the chip copies it when its turn comes. FALSE = neither works
+ */
+static BOOL Upload(UM_DEVICE *Dev, UM_RESOURCE *D, UINT Ds, LONG To, LONG Row, const UCHAR *From, UINT Pitch, LONG Bytes, LONG Rows)
+{
+    const UM_SURFACE *d = &D->Surf[Ds];
+    T550_CMD_COPY_DATA *c;
+    D3DDDI_LOCKFLAGS f;
+    UM_RESOURCE *u;
+    UINT at, pitch;
+    UCHAR twin;
+    LONG y, wide;
+
+    /* the chip copies 4 bytes at a time: for pieces that begin or end between them it needs the bytes beside them */
+    if (D->TwinState == TWIN_NONE) {
+        D->TwinState = TWIN_OFF;
+        if (D->Bits < 32 && D->Block == 1 && !D->Far && !D->Auto && D->Bytes <= TWIN_MOST && (Bytes < (LONG)LineBytes(D, d->Width) || Rows < (LONG)d->Rows))
+            D->Twin = UmZero(D->Bytes);         /* as Windows hands out the surface */
+        if (D->Twin)
+            D->TwinState = TWIN_GOOD;
+    }
+    twin = D->TwinState;
+    if (twin == TWIN_GOOD) {
+        for (y = 0; y < Rows; y++)
+            CopyMemory(D->Twin + d->Offset + (SIZE_T)(Row + y) * d->Pitch + To, From + (SIZE_T)y * Pitch, Bytes);
+    } else if (D->Twin) {
+        UmDrop(D->Twin);
+        D->Twin = NULL;
+    }
+    f.Value = 0;
+    f.DoNotWait = 1;
+    if (!D->Far && (D->Locks > 0 || !Waiting(Dev, D)) && SUCCEEDED(Map(Dev, D, f))) {
+        for (y = 0; y < Rows; y++)
+            CopyMemory(At(D, Ds) + (SIZE_T)(Row + y) * d->Pitch + To, From + (SIZE_T)y * Pitch, Bytes);
+        Unmap(Dev, D);
+        D->TwinState = twin;
+        Dev->Stat.Straight++;
+        Trace("upload %ld bytes x %ld: written at once\r\n", Bytes, Rows);
+        return TRUE;
+    }
+    D->TwinState = twin;
+    wide = (Bytes + 3) & ~3;            /* a line has room for it: its length is a multiple of 128 */
+    if (((Bytes | To) & 3) != 0 && twin == TWIN_GOOD) {
+        const LONG left = To & ~3, right = (To + Bytes + 3) & ~3;
+
+        From = D->Twin + d->Offset + (SIZE_T)Row * d->Pitch + left;
+        Pitch = d->Pitch;
+        To = left;
+        wide = Bytes = right - left;
+    } else if ((To & 3) != 0 || (wide != Bytes && (UINT)(To + Bytes) < LineBytes(D, d->Width)))
+        return FALSE;                   /* only up to the right edge nothing lies beside it */
+    pitch = ((UINT)wide + 127) & ~127u;
+    if ((UINT64)pitch * (UINT)Rows > UM_UPLOAD_MOST)
+        return FALSE;
+    u = UploadRoom(Dev, pitch * (UINT)Rows, &at);
+    if (!u)
+        return FALSE;
+    for (y = 0; y < Rows; y++)
+        CopyMemory(u->Map + at + (SIZE_T)y * pitch, From + (SIZE_T)y * Pitch, Bytes);
+    MemoryBarrier();                    /* written before the job that reads it is on its way */
+    c = Job(Dev, T550_CMD_COPY, sizeof(*c));
+    if (!c)
+        return FALSE;
+    c->Src.Index = UmListed(Dev, u, FALSE);
+    c->Src.Offset = at;
+    c->Src.Pitch = pitch;
+    c->Src.Width = pitch / 4;
+    c->Src.Height = (UINT)Rows;
+    Pic(Dev, D, Ds, TRUE, &c->Dst);
+    D->TwinState = twin;                /* that was the same picture */
+    c->SrcRect.Right = wide / 4;
+    c->SrcRect.Bottom = Rows;
+    c->DstRect.Left = To / 4;
+    c->DstRect.Top = Row;
+    c->DstRect.Right = (To + wide) / 4;
+    c->DstRect.Bottom = Row + Rows;
+    Dev->Stat.Past++;
+    Trace("upload %ld bytes x %ld: by the chip, memory %u at %u of %u\r\n", Bytes, Rows, Dev->UpNow, at, u->Bytes);
+    return TRUE;
+}
+
 /* a rectangle, slice by slice for volumes; same format, no stretching. The chip does it if both are in its memory */
 static HRESULT CopyArea(UM_DEVICE *Dev, UM_RESOURCE *D, UINT Ds, LONG X, LONG Y, UM_RESOURCE *S, UINT Ss, const RECT *R)
 {
     const UM_SURFACE *d = &D->Surf[Ds], *s = &S->Surf[Ss];
     const LONG b = (LONG)S->Block, size = b * b * (LONG)S->Bits / 8;
     LONG w = min(R->right, (LONG)s->Width) - R->left, h = min(R->bottom, (LONG)s->Height) - R->top, y, rows, bytes, from, to;
+    LARGE_INTEGER t0 = {0};
     D3DDDI_LOCKFLAGS f;
+    UCHAR twin = TWIN_OFF;
     HRESULT hr;
     UINT z;
 
@@ -844,6 +998,12 @@ static HRESULT CopyArea(UM_DEVICE *Dev, UM_RESOURCE *D, UINT Ds, LONG X, LONG Y,
         c->DstRect.Bottom = Y / b + rows;
         return S_OK;
     }
+    if (!S->Alloc && D->Alloc && s->Depth == 1 && d->Depth == 1) {
+        if (Upload(Dev, D, Ds, to, Y / b, At(S, Ss) + (SIZE_T)(R->top / b) * s->Pitch + from, s->Pitch, bytes, rows))
+            return S_OK;
+        QueryPerformanceCounter(&t0);
+        twin = D->TwinState;            /* has got the picture already */
+    }
     f.Value = 0;
     f.ReadOnly = S != D;
     hr = Map(Dev, S, f);
@@ -851,6 +1011,15 @@ static HRESULT CopyArea(UM_DEVICE *Dev, UM_RESOURCE *D, UINT Ds, LONG X, LONG Y,
         return hr;
     f.Value = 0;
     hr = Map(Dev, D, f);
+    if (t0.QuadPart != 0) {
+        LARGE_INTEGER t1, fq;
+
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&fq);
+        Dev->Stat.Waited++;
+        Trace("upload %ld bytes x %ld: WAITED\r\n", bytes, rows);
+        Dev->Stat.WaitedUs += (UINT)((t1.QuadPart - t0.QuadPart) * 1000000 / fq.QuadPart);
+    }
     if (FAILED(hr)) {
         Unmap(Dev, S);
         return hr;
@@ -862,6 +1031,8 @@ static HRESULT CopyArea(UM_DEVICE *Dev, UM_RESOURCE *D, UINT Ds, LONG X, LONG Y,
             MoveMemory(At(D, Ds) + dz + (SIZE_T)(Y / b + y) * d->Pitch + to, At(S, Ss) + sz + (SIZE_T)(R->top / b + y) * s->Pitch + from, bytes);
     }
     Unmap(Dev, D);
+    if (t0.QuadPart != 0)
+        D->TwinState = twin;
     Unmap(Dev, S);
     return S_OK;
 }
@@ -1290,6 +1461,8 @@ static HRESULT APIENTRY DestroyDevice(HANDLE Device)
     UmDrawEnd(d);
     for (i = 0; i < 2; i++)
         DropPrivate(d, d->Empty[i]);
+    for (i = 0; i < UM_UPLOADS; i++)
+        DropPrivate(d, d->Up[i].R);
     if (d->Context) {
         D3DDDICB_DESTROYCONTEXT c;
 

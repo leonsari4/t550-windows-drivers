@@ -29,16 +29,20 @@ static __forceinline ULONG SclGet(PT550_I2C b)    { return T550TlmmGet(b->Tlmm, 
  */
 #ifndef T550_TICKS                      /* the test on the PC has its own */
 #if defined(_M_ARM64)
+#define T550_SETTLE()   __dsb(_ARM64_BARRIER_SY)     /* the write to the pin has left the processor */
 #define T550_TICKS()    (__isb(_ARM64_BARRIER_SY), (ULONGLONG)_ReadStatusReg(ARM64_CNTVCT))
 #else
+#define T550_SETTLE()   ((void)0)
 #define T550_TICKS()    0ULL
 #endif
 #endif
 
 static __forceinline VOID Ticks(ULONG n)
 {
-    const ULONGLONG t = T550_TICKS();
+    ULONGLONG t;
 
+    T550_SETTLE();
+    t = T550_TICKS();
     while (T550_TICKS() - t < n) {
         YieldProcessor();
     }

@@ -1613,8 +1613,9 @@ static void ApDrawing(const char *What, HKEY Root, const wchar_t *Key)
         for (i = 0; i < T550_STATS; i++) {
             if (s[i].Magic == T550_STAT_MAGIC) {
                 s[i].Name[sizeof(s[i].Name) - 1] = 0;
-                Ap("GPU program %s: %s: device %u, %u pictures, %u drawings, %u left out, %u of %u programs not translated (%u), %u send errors (%08x), %u with depth\r\n",
-                   What, s[i].Name, s[i].Devices, s[i].Shows, s[i].Draws, s[i].Skipped, s[i].BadPrograms, s[i].Programs, s[i].LastProgram, s[i].SendErrors, s[i].LastError, s[i].Depth);
+                Ap("GPU program %s: %s: device %u, %u pictures, %u drawings, %u left out, %u of %u programs not translated (%u), %u send errors (%08x), %u with depth; new pictures: %u written at once, %u handed to the chip, %u waited for (%u ms)\r\n",
+                   What, s[i].Name, s[i].Devices, s[i].Shows, s[i].Draws, s[i].Skipped, s[i].BadPrograms, s[i].Programs, s[i].LastProgram, s[i].SendErrors, s[i].LastError, s[i].Depth,
+                   s[i].Straight, s[i].Past, s[i].Waited, s[i].WaitedUs / 1000);
             }
         }
     }
@@ -1790,7 +1791,7 @@ static void ApGpuMode(void)
 {
     static const wchar_t *num[] = {L"FullMB", L"FullEarlyMem", L"FullJobs", L"FullOps", L"FullBad", L"FullLost", L"FullDraws", L"FullNoDraws", L"FullRestarts", L"FullHangValue", L"FullVsyncs", L"FullFlips",
                                    L"FullPreempts", L"FullResets", L"FullPagedKB", L"GpuOn", L"GpuWhy", L"GpuWhyValue",
-                                   L"GpuVersion", L"GpuOps", L"CpuOps", L"GpuBatches", L"GpuMs", L"GpuLongestUs", L"GpuIrqs",
+                                   L"GpuVersion", L"GpuOps", L"CpuOps", L"CanBlank", L"Blanks", L"BlankKB", L"GpuBatches", L"GpuMs", L"GpuLongestUs", L"GpuIrqs",
                                    L"GpuIrqErrors", L"GpuShows", L"GpuLongestShowUs", L"GpuShowMs", L"JobMs", L"JobLongestUs", L"CpuMs", L"CpuFills",
                                    L"CpuCopies", L"CpuKB", L"Gap20", L"Gap37", L"Gap54", L"Gap100", L"Gap500", L"Directs", L"BeatsLate", L"LeadUs", L"LeadSpread", L"LeadFixed", L"FlipTimes", L"FlipMs", L"Job4", L"Job8", L"Job12", L"Job17", L"JobMore", L"GpuMHz", L"FastTimes", L"FastBad", L"FastWhy", L"GpuDegC", L"MPixels", L"PsWork",
                                    L"LateTimes", L"LateMs", L"LateAskMs", L"LateDrawMs", L"HasTiles", L"HasDepth", L"TileRuns", L"TileBlend", L"TileJobs", L"Tiles", L"TileMs", L"TileLongestUs",
