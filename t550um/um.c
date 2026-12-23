@@ -422,33 +422,50 @@ static UINT LineBytes(const UM_RESOURCE *R, UINT Width)
     return (Width + R->Block - 1) / R->Block * R->Block * R->Block * R->Bits / 8;
 }
 
+/* the driver's number of the surface that Windows calls Sub */
+static UINT Surface(const UM_RESOURCE *R, UINT Sub)
+{
+    return R->Auto ? Sub * R->Levels : Sub;
+}
+
 static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *A)
 {
     UM_DEVICE *d = Device;
     UM_RESOURCE *r;
     UINT64 total = 0;
-    UINT i, bits, block;
+    UINT i, bits, block, count, levels;
+    BOOL own;
 
     Trace("CreateResource fmt %u pool %u flags %08x surf %u mip %u %ux%ux%u sys %p pitch %u source %u rotation %u\r\n", A->Format, A->Pool, A->Flags.Value, A->SurfCount, A->MipLevels,
           A->pSurfList[0].Width, A->pSurfList[0].Height, A->pSurfList[0].Depth, A->pSurfList[0].pSysMem, A->pSurfList[0].SysMemPitch, A->VidPnSourceId, (UINT)A->Rotation);
     if (!FormatSize(A->Format, &bits, &block) || A->SurfCount == 0 || A->SurfCount > 4096)
         return E_INVALIDARG;
-    r = UmZero(FIELD_OFFSET(UM_RESOURCE, Surf) + (SIZE_T)A->SurfCount * sizeof(UM_SURFACE));
+    count = A->SurfCount;
+    levels = A->Flags.CubeMap ? max(count / 6, 1) : count;
+    own = d->Old && A->Flags.AutogenMipmap && A->Flags.Texture && levels == 1 && A->Pool != D3DDDIPOOL_SYSTEMMEM && !A->pSurfList[0].pSysMem && !A->Flags.SharedResource && !A->Flags.Primary && block == 1;
+    if (own) {                          /* down to one pixel */
+        while (max(A->pSurfList[0].Width, A->pSurfList[0].Height) >> levels != 0)
+            levels++;
+        count *= levels;
+    }
+    r = UmZero(FIELD_OFFSET(UM_RESOURCE, Surf) + (SIZE_T)count * sizeof(UM_SURFACE));
     if (!r)
         return E_OUTOFMEMORY;
     r->Runtime = A->hResource;
     r->Format = A->Format;
     r->Flags = A->Flags.Value;
-    r->Count = A->SurfCount;
+    r->Count = count;
     r->Block = block;
     r->Bits = bits;
-    r->Levels = A->Flags.CubeMap ? max(A->SurfCount / 6, 1) : A->SurfCount;
-    for (i = 0; i < A->SurfCount; i++) {
-        const D3DDDI_SURFACEINFO *in = &A->pSurfList[i];
+    r->Levels = levels;
+    r->Auto = own;
+    for (i = 0; i < count; i++) {
+        const D3DDDI_SURFACEINFO *in = &A->pSurfList[own ? i / levels : i];
+        const UINT down = own ? i % levels : 0;
         UM_SURFACE *s = &r->Surf[i];
 
-        s->Width = in->Width;
-        s->Height = max(in->Height, 1);
+        s->Width = max(in->Width >> down, 1);
+        s->Height = max(in->Height >> down, 1);
         s->Depth = max(in->Depth, 1);
         s->Rows = (s->Height + block - 1) / block;
         if (in->pSysMem) {              /* the program's own memory */
@@ -458,8 +475,8 @@ static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *
         }
     }
     /* the order in memory: level by level, because the chip finds the sides of a cube by itself inside each one */
-    for (i = 0; i < A->SurfCount; i++) {
-        const UINT sides = A->SurfCount / r->Levels, level = i / sides, side = i % sides, unit = block * block * bits / 8;
+    for (i = 0; i < count; i++) {
+        const UINT sides = count / r->Levels, level = i / sides, side = i % sides, unit = block * block * bits / 8;
         UM_SURFACE *s = &r->Surf[side * r->Levels + level];
 
         if (s->Mem)
@@ -738,10 +755,13 @@ static HRESULT APIENTRY Lock(HANDLE Device, D3DDDIARG_LOCK *A)
     const UM_SURFACE *s;
     SIZE_T at = 0, slice;
     HRESULT hr;
+    UINT sub;
 
-    if (A->SubResourceIndex >= r->Count)
+    if (A->SubResourceIndex >= r->Count || (sub = Surface(r, A->SubResourceIndex)) >= r->Count)
         return E_INVALIDARG;
-    s = &r->Surf[A->SubResourceIndex];
+    s = &r->Surf[sub];
+    if (!A->Flags.ReadOnly)
+        r->Stale = r->Auto;
     slice = s->Slice ? s->Slice : (SIZE_T)s->Pitch * s->Rows;
     if (A->Flags.RangeValid)
         at = A->Range.Offset;
@@ -753,7 +773,7 @@ static HRESULT APIENTRY Lock(HANDLE Device, D3DDDIARG_LOCK *A)
     Trace("Lock sub %u flags %08x -> %08lx\r\n", A->SubResourceIndex, A->Flags.Value, hr);
     if (FAILED(hr))
         return hr;
-    A->pSurfData = A->Flags.NotifyOnly && !s->Mem ? NULL : At(r, A->SubResourceIndex) + at;
+    A->pSurfData = A->Flags.NotifyOnly && !s->Mem ? NULL : At(r, sub) + at;
     A->Pitch = s->Pitch;
     A->SlicePitch = (UINT)slice;
     return S_OK;
@@ -906,33 +926,39 @@ static HRESULT APIENTRY Blt(HANDLE Device, CONST D3DDDIARG_BLT *A)
     UM_RESOURCE *s = A->hSrcResource, *t = A->hDstResource;
     const RECT *a = &A->SrcRect, *b = &A->DstRect;
     HRESULT hr;
+    UINT from, to;
 
     if (A->SrcSubResourceIndex >= s->Count || A->DstSubResourceIndex >= t->Count)
         return E_INVALIDARG;
-    if (s->Surf[A->SrcSubResourceIndex].Offset & (T550_TEXTURE_UNIT - 1)) {
+    from = Surface(s, A->SrcSubResourceIndex);
+    to = Surface(t, A->DstSubResourceIndex);
+    if (from >= s->Count || to >= t->Count)
+        return E_INVALIDARG;
+    t->Stale = t->Auto;
+    if (s->Surf[from].Offset & (T550_TEXTURE_UNIT - 1)) {
         if (a->right - a->left != b->right - b->left || a->bottom - a->top != b->bottom - b->top || s->Format != t->Format)
-            return UmSlow(d, t, A->DstSubResourceIndex, b, s, A->SrcSubResourceIndex, a);
+            return UmSlow(d, t, to, b, s, from, a);
     }
     if (a->right - a->left == b->right - b->left && a->bottom - a->top == b->bottom - b->top) {
         if (s->Format == t->Format || (s->Bits == 32 && t->Bits == 32 && s->Block == 1 && t->Block == 1 && !Turned(s->Format, t->Format)))
-            hr = CopyArea(d, t, A->DstSubResourceIndex, b->left, b->top, s, A->SrcSubResourceIndex, a);
+            hr = CopyArea(d, t, to, b->left, b->top, s, from, a);
         else
-            hr = UmQuad(d, t, A->DstSubResourceIndex, b, s, A->SrcSubResourceIndex, a, FALSE, NULL);
+            hr = UmQuad(d, t, to, b, s, from, a, FALSE, NULL);
     } else if (s->Alloc && t->Alloc && s->Bits == 32 && t->Bits == 32 && !Turned(s->Format, t->Format) && !A->Flags.Linear) {
         T550_CMD_COPY_DATA *c = Job(d, T550_CMD_COPY, sizeof(*c));
 
         if (!c)
             return E_OUTOFMEMORY;
-        Pic(d, s, A->SrcSubResourceIndex, FALSE, &c->Src);
-        Pic(d, t, A->DstSubResourceIndex, TRUE, &c->Dst);
+        Pic(d, s, from, FALSE, &c->Src);
+        Pic(d, t, to, TRUE, &c->Dst);
         CopyMemory(&c->SrcRect, a, sizeof(*a));
         CopyMemory(&c->DstRect, b, sizeof(*b));
         hr = S_OK;
     } else {
-        hr = UmQuad(d, t, A->DstSubResourceIndex, b, s, A->SrcSubResourceIndex, a, A->Flags.Linear, NULL);
+        hr = UmQuad(d, t, to, b, s, from, a, A->Flags.Linear, NULL);
     }
-    Trace("Blt sub %u (%ld,%ld,%ld,%ld) -> sub %u (%ld,%ld,%ld,%ld) flags %08x -> %08lx\r\n", A->SrcSubResourceIndex, a->left, a->top, a->right, a->bottom,
-          A->DstSubResourceIndex, b->left, b->top, b->right, b->bottom, A->Flags.Value, hr);
+    Trace("Blt sub %u (%ld,%ld,%ld,%ld) -> sub %u (%ld,%ld,%ld,%ld) flags %08x -> %08lx\r\n", from, a->left, a->top, a->right, a->bottom,
+          to, b->left, b->top, b->right, b->bottom, A->Flags.Value, hr);
     return hr;
 }
 
@@ -943,6 +969,7 @@ static HRESULT APIENTRY TexBlt(HANDLE Device, CONST D3DDDIARG_TEXBLT *A)
     UINT i;
 
     Trace("TexBlt %u -> %u levels, (%ld,%ld,%ld,%ld) to %ld,%ld\r\n", s->Count, d->Count, A->SrcRect.left, A->SrcRect.top, A->SrcRect.right, A->SrcRect.bottom, A->DstPoint.x, A->DstPoint.y);
+    d->Stale = d->Auto;
     for (i = 0; i < min(d->Levels, s->Levels) && SUCCEEDED(hr); i++) {
         const UINT face = A->CubeMapFace < 6 && d->Count == 6 * d->Levels && s->Count == 6 * s->Levels ? A->CubeMapFace : 0;
         RECT r;
@@ -1021,10 +1048,16 @@ static HRESULT APIENTRY SetRenderTarget(HANDLE Device, CONST D3DDDIARG_SETRENDER
 
     if (A->RenderTargetIndex == 0) {
         d->Target = A->hRenderTarget;
-        d->TargetSub = A->SubResourceIndex;
+        d->TargetSub = d->Target ? Surface(d->Target, A->SubResourceIndex) : 0;
+        if (d->Target)
+            d->Target->Stale = d->Target->Auto;
     } else if (A->RenderTargetIndex < T550_TARGETS) {
-        d->Other[A->RenderTargetIndex - 1] = A->hRenderTarget;
-        d->OtherSub[A->RenderTargetIndex - 1] = A->SubResourceIndex;
+        UM_RESOURCE *const o = A->hRenderTarget;
+
+        d->Other[A->RenderTargetIndex - 1] = o;
+        d->OtherSub[A->RenderTargetIndex - 1] = o ? Surface(o, A->SubResourceIndex) : 0;
+        if (o)
+            o->Stale = o->Auto;
     }
     return S_OK;
 }
@@ -1066,7 +1099,10 @@ static HRESULT APIENTRY Clear(HANDLE Device, CONST D3DDDIARG_CLEAR *A, UINT Coun
 
 static HRESULT APIENTRY ColorFill(HANDLE Device, CONST D3DDDIARG_COLORFILL *A)
 {
-    return Fill(Device, A->hResource, A->SubResourceIndex, &A->DstRect, A->Color);
+    UM_RESOURCE *const r = A->hResource;
+
+    r->Stale = r->Auto;
+    return Fill(Device, r, Surface(r, A->SubResourceIndex), &A->DstRect, A->Color);
 }
 
 static HRESULT APIENTRY Flush(HANDLE Device)
@@ -1272,6 +1308,7 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
     if (!d)
         return E_OUTOFMEMORY;
     d->Adapter = ((UM_ADAPTER *)Adapter)->Runtime;
+    d->Old = ((UM_ADAPTER *)Adapter)->Old;
     d->Stat.Magic = T550_STAT_MAGIC;
 #ifdef UM_TRACE
     {

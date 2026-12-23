@@ -28,6 +28,8 @@ typedef struct _UM_RESOURCE {
     UCHAR        *Map;                  /* where, while it is */
     BOOL          Far;                  /* the processor cannot reach it (shared): the chip copies it to Near and back */
     BOOL          Changed;              /* Near has to go back */
+    BOOL          Auto;                 /* Direct3D 9 knows only the largest level, the others are made here (AUTOGENMIPMAP) */
+    BOOL          Stale;                /* ... and have to be made before the texture is read */
     struct _UM_RESOURCE *Near;
     UM_SURFACE    Surf[1];
 } UM_RESOURCE;
@@ -73,6 +75,7 @@ typedef struct _UM_STREAM {
 
 typedef struct _UM_DEVICE {
     HANDLE                    Runtime, Context;
+    BOOL                      Old;              /* as in UM_ADAPTER */
     D3DDDI_DEVICECALLBACKS    Cb;
     /* the buffer being filled */
     UCHAR                    *Cmd;
@@ -131,6 +134,7 @@ PVOID   UmJob(UM_DEVICE *D, UINT Kind, UINT Bytes);
 UINT    UmListed(UM_DEVICE *D, const UM_RESOURCE *R, BOOL Write);
 VOID    UmTell(UM_DEVICE *D);           /* numbers for the report */
 VOID    UmTellBad(UM_DEVICE *D, const UINT *Code, UINT Words, UINT Error);     /* a program that could not be translated */
+HRESULT UmLevels(UM_DEVICE *D, UM_RESOURCE *R);        /* makes the smaller levels of a texture */
 VOID    UmEscape(UM_DEVICE *D, PVOID Data, UINT Bytes);  /* something for the report, to the kernel part */
 UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube);
 HRESULT UmSlow(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From);     /* like UmQuad, by the processor */

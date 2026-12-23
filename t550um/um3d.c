@@ -1422,6 +1422,10 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
 
     if (C->Count == 0 || corners == 0 || C->Count > 0x100000)
         return S_OK;
+    for (i = 0; i < 16; i++) {
+        if (D->Tex[i] && D->Tex[i]->Stale && D->Tex[i]->Auto)
+            (VOID)UmLevels(D, D->Tex[i]);
+    }
     ZeroMemory(&p, sizeof(p));
     D->Stat.Draws++;
     if (D->Rs[D3DDDIRS_ZENABLE] && D->Depth)
@@ -1740,12 +1744,13 @@ HRESULT UmClear(UM_DEVICE *D, const RECT *To, UINT Flags, UINT Color, FLOAT Z, U
     return Quad(D, D->Target, D->TargetSub, To, NULL, 0, NULL, FALSE, &Color, &c);
 }
 
-static HRESULT APIENTRY GenerateMips(HANDLE Device, CONST D3DDDIARG_GENERATEMIPSUBLEVELS *A)
+HRESULT UmLevels(UM_DEVICE *D, UM_RESOURCE *R)
 {
-    UM_RESOURCE *r = A->hResource;
+    UM_RESOURCE *r = R;
     HRESULT hr = S_OK;
     UINT side, i;
 
+    r->Stale = FALSE;
     for (side = 0; side < r->Count / r->Levels; side++) {
         for (i = 1; i < r->Levels && SUCCEEDED(hr); i++) {
             const UINT s = side * r->Levels + i - 1;
@@ -1756,13 +1761,18 @@ static HRESULT APIENTRY GenerateMips(HANDLE Device, CONST D3DDDIARG_GENERATEMIPS
             to.right = (LONG)r->Surf[s + 1].Width;
             to.bottom = (LONG)r->Surf[s + 1].Height;
             if (r->Surf[s].Offset & (T550_TEXTURE_UNIT - 1))
-                hr = UmSlow(Device, r, s + 1, &to, r, s, &from);
+                hr = UmSlow(D, r, s + 1, &to, r, s, &from);
             else
-                hr = UmQuad(Device, r, s + 1, &to, r, s, &from, TRUE, NULL);
+                hr = UmQuad(D, r, s + 1, &to, r, s, &from, TRUE, NULL);
         }
     }
-    Trace("GenerateMips %u levels -> %08lx\r\n", r->Levels, hr);
+    Trace("Levels: %u -> %08lx\r\n", r->Levels, hr);
     return hr;
+}
+
+static HRESULT APIENTRY GenerateMips(HANDLE Device, CONST D3DDDIARG_GENERATEMIPSUBLEVELS *A)
+{
+    return UmLevels(Device, A->hResource);
 }
 
 /* ---- start and end ---- */
