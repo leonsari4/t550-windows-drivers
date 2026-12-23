@@ -4372,17 +4372,25 @@ static HANDLE        g_StepOn;          /* somebody needs steps */
 static volatile LONG g_StepSent;
 static BOOL          g_NoTap;           /* this finger has only stopped a glide: it presses no button */
 static int           g_Fingers;         /* on the screen now */
+static LONGLONG      g_FingerTime;      /* when the finger was where the message in work says: that can have waited a while */
 
 static void PaintPart(HDC Dc, int Kind, const RECT *R);
 static BOOL PanFilter(const MSG *M);
 
+static LONGLONG ToUs(LONGLONG Count)
+{
+    LARGE_INTEGER f;
+
+    QueryPerformanceFrequency(&f);
+    return (LONGLONG)((double)Count * 1000000.0 / (double)f.QuadPart);
+}
+
 static LONGLONG PanTime(void)
 {
-    LARGE_INTEGER t, f;
+    LARGE_INTEGER t;
 
     QueryPerformanceCounter(&t);
-    QueryPerformanceFrequency(&f);
-    return (LONGLONG)((double)t.QuadPart * 1000000.0 / (double)f.QuadPart);
+    return ToUs(t.QuadPart);
 }
 
 static int MaxScroll(int Kind)
@@ -4618,14 +4626,14 @@ static void PanMove(int Y)
     for (i = ARRAYSIZE(g_Pan.Way) - 1; i > 0; i--) {
         g_Pan.Way[i] = g_Pan.Way[i - 1];
     }
-    g_Pan.Way[0].T = PanTime();
+    g_Pan.Way[0].T = g_FingerTime;
     g_Pan.Way[0].Y = Y;
     g_Pan.Ways = min(g_Pan.Ways + 1, (int)ARRAYSIZE(g_Pan.Way));
 }
 
 static void PanRelease(void)
 {
-    const LONGLONG now = PanTime();
+    const LONGLONG now = g_FingerTime;
     int            i, k = 0;
 
     for (i = 1; i < g_Pan.Ways && now - g_Pan.Way[i].T < 120000; i++) {
@@ -4637,7 +4645,7 @@ static void PanRelease(void)
         g_Pan.Speed = (g_Pan.Way[k].Y - g_Pan.Way[0].Y) * 1000000.0 / (double)(g_Pan.Way[0].T - g_Pan.Way[k].T);
         g_Pan.Speed = max(-(double)S(5000), min(g_Pan.Speed, (double)S(5000)));
     }
-    g_Pan.Last = now;
+    g_Pan.Last = PanTime();
 }
 
 static void PanStep(void)
@@ -4707,6 +4715,11 @@ static BOOL PanGesture(int Kind, LPARAM Lp)
 /* messages of the program's queue; TRUE: this one is done */
 static BOOL PanFilter(const MSG *M)
 {
+    if (M->message == WM_POINTERDOWN || M->message == WM_POINTERUPDATE || M->message == WM_POINTERUP) {
+        POINTER_INFO i;
+
+        g_FingerTime = GetPointerInfo(GET_POINTERID_WPARAM(M->wParam), &i) && i.PerformanceCount != 0 ? ToUs((LONGLONG)i.PerformanceCount) : PanTime();
+    }
     if (M->message == WM_POINTERUP) {
         g_Fingers = max(0, g_Fingers - 1);
     } else if (M->message == WM_POINTERDOWN) {
