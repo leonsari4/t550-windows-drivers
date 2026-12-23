@@ -70,6 +70,7 @@ ULONG DrawWords(ULONG *Out, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items,
 
 typedef struct _TILE_JOB {
     USHORT L, T, R, B;                  /* what it can change */
+    USHORT SolidL, SolidT, SolidR, SolidB;      /* what it hides completely; empty = nothing */
     ULONG  At;                          /* its first word in the drawing list */
 } TILE_JOB;
 
@@ -80,7 +81,8 @@ typedef struct _DRAW_TILES {
     ULONG            BinW, BinH, ZBase;                         /* size of a tile, place of its depth in the small memory */
     T550_BOX         Box;                                       /* what the jobs so far can change */
     BOOLEAN          Color, Deep;                               /* some job writes the picture / the depth buffer: only then it is saved */
-    ULONG            Words, Jobs, Drawn;                        /* of the drawing list; tiles that were drawn */
+    ULONG            Words, Jobs, Drawn, Unloaded;              /* of the drawing list; tiles that were drawn, and of these without loading them first */
+    BOOLEAN          Trust;                                     /* what is left in the small memory belongs to the same program: a tile that is hidden completely need not be loaded */
     TILE_JOB        *Job;                                       /* TILE_JOBS of them */
 } DRAW_TILES;
 
@@ -97,8 +99,10 @@ ULONG   DrawTilesLoad(ULONG *Out, const DRAW_TILES *T, BOOLEAN Depth);
 ULONG   DrawTilesSave(ULONG *Out, const DRAW_TILES *T);
 ULONG   DrawTilesBegin(ULONG *Out, const DRAW_TILES *T);                /* for the ring, after DrawBegin */
 BOOLEAN DrawTilesPlace(const DRAW_TILES *T, ULONG N, T550_BOX *Box);    /* tile N; FALSE = no more */
-ULONG   DrawTilesPieces(ULONG *Out, const DRAW_TILES *T, const T550_BOX *Box, ULONG Pa);        /* parts of the drawing list that the tile needs, 0 = none; Out NULL = only count */
-ULONG   DrawTilesOne(ULONG *Out, const DRAW_TILES *T, const T550_BOX *Box, const ULONG *Pa, const ULONG *Words);
+/* the parts of the drawing list that the tile needs: their number, 0 = none; Out NULL = only count. *Hidden: a job hides everything that was in the tile before */
+ULONG   DrawTilesPieces(ULONG *Out, const DRAW_TILES *T, const T550_BOX *Box, ULONG Pa, BOOLEAN *Hidden);
+ULONG   DrawTilesOne(ULONG *Out, const DRAW_TILES *T, const T550_BOX *Box, const ULONG *Pa, const ULONG *Words, BOOLEAN Hidden);
+BOOLEAN DrawSolid(const T550_CMD_DRAW_DATA *D, const DRAW_CODE *Ps);   /* can the job hide what is behind it (Solid)? */
 
 /* where the lists lie in their piece of memory; the drawing list is the last one and takes the rest */
 #define TILE_LIST_COLOR 0x0000

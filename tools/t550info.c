@@ -125,6 +125,8 @@
 #define IDC_REPORT      123
 #define IDC_DISPSW      130     /* T550 screen driver on / off */
 #define IDC_FULLSW      190     /* its GPU mode on / off */
+#define IDC_CUBE        191     /* 3D test: a turning cube, as an ARM64 program */
+#define IDC_CUBE32      192     /* the same as a normal PC program (x86) */
 #define IDC_BTNRESET    131
 #define IDC_HOLDMS      132
 #define IDC_LONGMS      133
@@ -252,7 +254,7 @@ enum { C_CPU, C_BATT, C_USB, C_ROT, C_TOUCH, C_SYS, C_DRV, NCARD };
 static RECT g_CardRc[NCARD];
 
 static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BtnList[T550_BTN_COUNT], g_BtnHold, g_BtnLong, g_BtnReset, g_BtnNote, g_DispNow, g_DispSw, g_FullNow, g_FullSw,
-            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset, g_MemFast, g_MemKhz;
+            g_Readme, g_GpuTest, g_Cube, g_Cube32, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset, g_MemFast, g_MemKhz;
 static char g_SdResult[256];         /* last SD card measurement, for the report */
 #define NLBL 22     /* 12..19 = the buttons, 20 and 21 = the hold times */
 static HWND g_Lbl[NLBL];
@@ -1753,7 +1755,7 @@ static void ApGpuMode(void)
                                    L"GpuIrqErrors", L"GpuShows", L"GpuLongestShowUs", L"GpuShowMs", L"JobMs", L"JobLongestUs", L"CpuMs", L"CpuFills",
                                    L"CpuCopies", L"CpuKB", L"Gap20", L"Gap37", L"Gap54", L"Gap100", L"Gap500", L"Directs", L"BeatsLate", L"FlipTimes", L"FlipMs", L"Job4", L"Job8", L"Job12", L"Job17", L"JobMore", L"GpuMHz", L"FastTimes", L"FastBad", L"FastWhy", L"GpuDegC", L"MPixels", L"PsWork",
                                    L"LateTimes", L"LateMs", L"LateAskMs", L"LateDrawMs", L"HasTiles", L"HasDepth", L"TileRuns", L"TileBlend", L"TileJobs", L"Tiles", L"TileMs", L"TileLongestUs",
-                                   L"TileSavedMs", L"TileKinds", L"TileHangs", L"CostTimes", L"CostOpaque", L"CostBlend", L"CostLayer", L"CostTile", L"CostJob"};
+                                   L"TileSavedMs", L"TileKinds", L"TileHangs", L"CostTimes", L"CostOpaque", L"CostBlend", L"CostLayer", L"CostTile", L"CostJob", L"CostLoad", L"Unloaded"};
     static const wchar_t *more[] = {L"Boot", L"Seconds", L"Status", L"Active", L"Visible", L"Rotation", L"FlipOn", L"FlipWhy",
                                     L"Flips"};
     static DWORD trace[96 * 3];
@@ -2071,6 +2073,67 @@ static void CopyReport(void)
     MessageBoxW(g_Wnd, L"The report is in the clipboard.", L"T550 Drivers", MB_ICONINFORMATION);
 }
 
+/* the 3D test for three seconds: what does Direct3D give this kind of program, and how fast is it? */
+static void Ap3DTest(const wchar_t *Exe, const char *What)
+{
+    wchar_t             dir[MAX_PATH], log[MAX_PATH + 32], cmd[3 * MAX_PATH], *slash;
+    char                b[400];
+    STARTUPINFOW        si;
+    PROCESS_INFORMATION pi;
+    HANDLE              f;
+    DWORD               n = GetModuleFileNameW(NULL, dir, MAX_PATH), got = 0, code = 0;
+    ULONGLONG           end;
+
+    if (n == 0 || n >= MAX_PATH || (slash = wcsrchr(dir, L'\\')) == NULL || GetTempPathW(MAX_PATH, log) == 0) {
+        return;
+    }
+    *slash = 0;
+    wcscat_s(log, ARRAYSIZE(log), L"t550cube.txt");
+    (void)DeleteFileW(log);
+    swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\\%s\" /test 3 %s", dir, Exe, log);
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        Ap("3D test %s: did not start (error %lu)\r\n", What, GetLastError());
+        return;
+    }
+    end = GetTickCount64() + 20000;
+    while (GetTickCount64() < end && MsgWaitForMultipleObjects(1, &pi.hProcess, FALSE, 1000, QS_ALLINPUT) != WAIT_OBJECT_0) {
+        MSG m;
+
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {      /* the window is switched off, but it goes on drawing itself */
+            if (m.message == WM_QUIT) {
+                PostQuitMessage((int)m.wParam);
+                end = 0;
+                break;
+            }
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    if (WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0) {
+        (void)TerminateProcess(pi.hProcess, 0x7550DEAD);
+        (void)WaitForSingleObject(pi.hProcess, 2000);
+    }
+    (void)GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    f = CreateFileW(log, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        (void)ReadFile(f, b, sizeof(b) - 1, &got, NULL);
+        CloseHandle(f);
+        (void)DeleteFileW(log);
+    }
+    while (got > 0 && (b[got - 1] == '\n' || b[got - 1] == '\r')) {
+        got--;
+    }
+    b[got] = 0;
+    Ap("3D test %s: %s%s", What, got ? b : code == 0x7550DEAD ? "did not end" : "no result", code != 0 ? "" : "\r\n");
+    if (code != 0) {
+        Ap(", exit code %08lx\r\n", code);
+    }
+}
+
 static void SaveReport(void)
 {
     wchar_t    dir[MAX_PATH], path[MAX_PATH + 64], msg[MAX_PATH + 128];
@@ -2080,6 +2143,16 @@ static void SaveReport(void)
     BOOL       ok;
 
     BuildReport();
+    if (DispGet(L"FullOn", TRUE)) {     /* after everything else, so that the numbers above are the desktop's */
+        HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
+
+        EnableWindow(g_Wnd, FALSE);
+        Ap3DTest(L"t550cube.exe", "(ARM64)    ");
+        Ap3DTest(L"t550cube32.exe", "(PC program)");
+        EnableWindow(g_Wnd, TRUE);
+        SetForegroundWindow(g_Wnd);
+        SetCursor(old);
+    }
     if (FAILED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, dir))) {
         MessageBoxW(g_Wnd, L"The desktop folder was not found.", L"T550 Drivers", MB_ICONWARNING);
         return;
@@ -2871,6 +2944,8 @@ static void CreateSettings(HWND P)
     g_DispSw = Ctl(P, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, IDC_DISPSW);
     g_FullNow = Ctl(P, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1);
     g_FullSw = Ctl(P, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, IDC_FULLSW);
+    g_Cube = Ctl(P, L"BUTTON", L"3D test", BS_PUSHBUTTON | WS_TABSTOP, IDC_CUBE);
+    g_Cube32 = Ctl(P, L"BUTTON", L"3D test as a PC program (x86)", BS_PUSHBUTTON | WS_TABSTOP, IDC_CUBE32);
     g_Charge = Combo(P, IDC_CHARGE, g_ChargeNames, ARRAYSIZE(g_ChargeNames));
     g_Otg = Ctl(P, L"BUTTON", L"Power USB devices automatically when an OTG adapter is plugged in",
                 BS_AUTOCHECKBOX | WS_TABSTOP, IDC_OTG);
@@ -3083,6 +3158,9 @@ static void LayoutSettings(void)
     y += S(50);
     dw = Place(dw, g_FullSw, cx + pad, y, min(cardW - 2 * pad, S(400)), ctlH);
     y += rowH;
+    dw = Place(dw, g_Cube, cx + pad, y, S(130), ctlH);
+    dw = Place(dw, g_Cube32, cx + pad + S(142), y, S(258), ctlH);
+    y += rowH;
     dw = Place(dw, g_Lbl[10], cx + pad, y, lblW, ctlH);
     dw = Place(dw, g_GpuMode, ctlX, y, ctlW, S(200));
     y += rowH;
@@ -3288,18 +3366,18 @@ static void LoadSettings(void)
     g_Loading = FALSE;
 }
 
-static void OpenReadme(void)
+/* opens a file that the installer has put next to this app */
+static void OpenNext(const wchar_t *Name, const wchar_t *Missing)
 {
-    static const wchar_t name[] = L"README-T550-Drivers.txt";
-    wchar_t              path[MAX_PATH + 32], *slash;
-    DWORD                n = GetModuleFileNameW(NULL, path, MAX_PATH);
+    wchar_t path[MAX_PATH + 32], *slash;
+    DWORD   n = GetModuleFileNameW(NULL, path, MAX_PATH);
 
     if (n == 0 || n >= MAX_PATH || (slash = wcsrchr(path, L'\\')) == NULL) {
         return;
     }
-    wcscpy_s(slash + 1, ARRAYSIZE(path) - (size_t)(slash + 1 - path), name);
+    wcscpy_s(slash + 1, ARRAYSIZE(path) - (size_t)(slash + 1 - path), Name);
     if ((INT_PTR)ShellExecuteW(g_Wnd, L"open", path, NULL, NULL, SW_SHOWNORMAL) <= 32) {
-        MessageBoxW(g_Wnd, L"The README was not found next to this app.", L"T550 Drivers", MB_ICONWARNING);
+        MessageBoxW(g_Wnd, Missing, L"T550 Drivers", MB_ICONWARNING);
     }
 }
 
@@ -4057,6 +4135,12 @@ static void OnCommand(int Id, int Code)
     case IDC_FULLSW:
         SwitchFull();
         break;
+    case IDC_CUBE:
+        OpenNext(L"t550cube.exe", L"The 3D test was not found next to this app.");
+        break;
+    case IDC_CUBE32:
+        OpenNext(L"t550cube32.exe", L"The 3D test was not found next to this app.");
+        break;
     case IDC_OTG:
         (void)SetValue(&GUID_T550_BATT, T550_KEY_BATT_OTG, SendMessageW(g_Otg, BM_GETCHECK, 0, 0) == BST_CHECKED);
         RefreshAll(FALSE);              /* and show what the driver made of it */
@@ -4095,7 +4179,7 @@ static void OnCommand(int Id, int Code)
         MeasureSd();
         break;
     case IDC_README:
-        OpenReadme();
+        OpenNext(L"README-T550-Drivers.txt", L"The README was not found next to this app.");
         break;
     case IDC_COPY:
         PollDrivers();

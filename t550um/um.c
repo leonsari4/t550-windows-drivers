@@ -8,6 +8,9 @@
  * Textures and pictures live in graphics memory, one allocation each. Jobs are collected and sent together; whatever
  * the chip cannot do yet, the processor does in the same memory after the chip is done with it.
  *
+ * Two builds: t550um.dll for ARM64 programs (System32) and t550um32.dll for normal PC programs (x86, SysWOW64); the jobs
+ * for the driver look the same in both.
+ *
  * This file: resources, copies, clearing, showing. um3d.c: drawing. sm2.c: the translator.
  */
 #define D3D_UMD_INTERFACE_VERSION D3D_UMD_INTERFACE_VERSION_WIN8
@@ -41,7 +44,7 @@ VOID UmTrace(PCSTR Format, ...)
     (VOID)WriteFile(f, t, n, &n, NULL);
 }
 static const char *const g_Name[] = {
-#define X(i, n) #n,
+#define X(i, n, p) #n,
 #include "names.h"
 #undef X
 };
@@ -1114,22 +1117,31 @@ static HRESULT APIENTRY GetQueryData(HANDLE Device, CONST D3DDDIARG_GETQUERYDATA
 
 /* everything without a function of its own: remembered in the trace, accepted */
 #ifdef UM_TRACE
-#define X(i, n) static HRESULT APIENTRY Rest##i(HANDLE D, UINT64 A, UINT64 B, UINT64 C) { (VOID)D; Trace("%s %I64x %I64x %I64x\r\n", g_Name[i], A, B, C); return S_OK; }
+#define X(i, n, p) static HRESULT APIENTRY Rest##i(HANDLE D, UINT64 A, UINT64 B, UINT64 C) { (VOID)D; Trace("%s %I64x %I64x %I64x\r\n", g_Name[i], A, B, C); return S_OK; }
 #include "names.h"
 #undef X
 static PVOID const g_Rest[] = {
-#define X(i, n) (PVOID)Rest##i,
+#define X(i, n, p) (PVOID)Rest##i,
 #include "names.h"
 #undef X
 };
-C_ASSERT(ARRAYSIZE(g_Rest) == NFUNC);
 #else
-static HRESULT APIENTRY Rest(HANDLE D)
-{
-    (VOID)D;
-    return S_OK;
-}
+/* under x86 the function that is called takes its parameters off the stack: there is one for every number of them */
+static HRESULT APIENTRY Rest1(PVOID a) { (VOID)a; return S_OK; }
+static HRESULT APIENTRY Rest2(PVOID a, PVOID b) { (VOID)a; (VOID)b; return S_OK; }
+static HRESULT APIENTRY Rest3(PVOID a, PVOID b, PVOID c) { (VOID)a; (VOID)b; (VOID)c; return S_OK; }
+static HRESULT APIENTRY Rest4(PVOID a, PVOID b, PVOID c, PVOID d) { (VOID)a; (VOID)b; (VOID)c; (VOID)d; return S_OK; }
+static HRESULT APIENTRY Rest5(PVOID a, PVOID b, PVOID c, PVOID d, PVOID e) { (VOID)a; (VOID)b; (VOID)c; (VOID)d; (VOID)e; return S_OK; }
+static PVOID const g_Rest[] = {
+#define X(i, n, p) (PVOID)Rest##p,
+#include "names.h"
+#undef X
+};
 #endif
+C_ASSERT(ARRAYSIZE(g_Rest) == NFUNC);
+#define X(i, n, p) C_ASSERT(FIELD_OFFSET(D3DDDI_DEVICEFUNCS, pfn##n) == (i) * sizeof(PVOID));
+#include "names.h"
+#undef X
 
 static HRESULT APIENTRY DestroyDevice(HANDLE Device)
 {
@@ -1164,6 +1176,13 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
         return E_OUTOFMEMORY;
     d->Adapter = ((UM_ADAPTER *)Adapter)->Runtime;
     d->Stat.Magic = T550_STAT_MAGIC;
+#ifdef UM_TRACE
+    {
+        char x[4];
+
+        d->NoPlace = GetEnvironmentVariableA("T550_NOPLACE", x, sizeof(x)) != 0;
+    }
+#endif
     d->Stat.Devices = (UINT)InterlockedIncrement(&g_Devices);
     {
         WCHAR path[MAX_PATH];
@@ -1194,11 +1213,7 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
     d->Patch = c.pPatchLocationList;
     d->PatchSize = c.PatchLocationListSize;
     for (i = 0; i < NFUNC; i++)
-#ifdef UM_TRACE
         ((PVOID *)f)[i] = g_Rest[i];
-#else
-        ((PVOID *)f)[i] = (PVOID)Rest;
-#endif
     /* newer forms that this driver does not have: Windows then uses the old ones */
     f->pfnVolBlt1 = NULL;
     f->pfnBufBlt1 = NULL;

@@ -154,23 +154,49 @@ VOID LiveReport(SCREEN *s, NTSTATUS Status)
     ZwClose(k);
 }
 
+/* what programs like dxdiag are told about the graphics chip (the name of the device comes from the .inf file) */
+static VOID NameChip(HANDLE K)
+{
+    static const struct {
+        PCWSTR Name, Text;
+    } info[] = {
+        {L"HardwareInformation.AdapterString", L"Qualcomm Adreno 306 T550"},
+        {L"HardwareInformation.ChipType", L"Adreno 306"},
+        {L"HardwareInformation.DacType", L"Internal"},
+        {L"HardwareInformation.BiosString", L"None"},
+    };
+    UNICODE_STRING n;
+    ULONG i;
+
+    for (i = 0; i < ARRAYSIZE(info); i++) {
+        RtlInitUnicodeString(&n, info[i].Name);
+        (VOID)ZwSetValueKey(K, &n, 0, REG_SZ, (PVOID)info[i].Text, (ULONG)(wcslen(info[i].Text) + 1) * sizeof(WCHAR));
+    }
+}
+
 /*
- * Windows refuses a full driver without UserModeDriverName (the Direct3D part, t550um.dll in System32). For the
- * display-only mode the entry goes again, so that nothing looks for that file.
+ * Windows refuses a full driver without UserModeDriverName (the Direct3D part, t550um.dll in System32); normal PC
+ * programs (x86) get t550um32.dll in SysWOW64. For the display-only mode the entries go again, so that nothing looks for
+ * these files.
  */
 VOID NameUserDriver(SCREEN *s, BOOLEAN Full)
 {
-    static const WCHAR name[] = L"t550um.dll\0";       /* a list of strings: two zeros at the end */
-    UNICODE_STRING n;
+    static const WCHAR name[] = L"t550um.dll\0", name32[] = L"t550um32.dll\0";        /* lists of strings: two zeros at the end */
+    UNICODE_STRING n, n32;
     HANDLE k;
 
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(s->Pdo, PLUGPLAY_REGKEY_DRIVER, KEY_READ | KEY_WRITE, &k)))
         return;
+    NameChip(k);
     RtlInitUnicodeString(&n, L"UserModeDriverName");
-    if (Full)
+    RtlInitUnicodeString(&n32, L"UserModeDriverNameWow");
+    if (Full) {
         (VOID)ZwSetValueKey(k, &n, 0, REG_MULTI_SZ, (PVOID)name, sizeof(name));
-    else
+        (VOID)ZwSetValueKey(k, &n32, 0, REG_MULTI_SZ, (PVOID)name32, sizeof(name32));
+    } else {
         (VOID)ZwDeleteValueKey(k, &n);
+        (VOID)ZwDeleteValueKey(k, &n32);
+    }
     ZwClose(k);
 }
 

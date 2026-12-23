@@ -79,7 +79,7 @@ static UM_SHADER *Translate(CONST UINT *Tokens, UINT Bytes, BOOL Pixel)
     e = ShTranslate(Tokens, Bytes / 4, &p);
     if (e != SH_OK)
         p.Count = p.Consts = 0;
-    s = UmZero(sizeof(*s) + 16 + p.Count * sizeof(p.Code[0]) + p.Consts * sizeof(s->Const[0]));
+    s = UmZero(sizeof(*s) + 16 + p.Count * sizeof(p.Code[0]) + p.Consts * sizeof(s->Const[0]) + (Pixel || e != SH_OK ? 0 : Bytes));
     if (s) {
         s->Pixel = Pixel;
         s->Error = e;
@@ -98,6 +98,7 @@ static UM_SHADER *Translate(CONST UINT *Tokens, UINT Bytes, BOOL Pixel)
             s->Input[i].Usage = p.Input[i].Usage;
             s->Input[i].Index = p.Input[i].Index;
             s->Input[i].Reg = p.Input[i].Reg;
+            s->Input[i].Number = p.Input[i].Number;
         }
         s->Code = (unsigned long long *)(((ULONG_PTR)(s + 1) + 15) & ~(ULONG_PTR)15);
         CopyMemory(s->Code, p.Code, p.Count * sizeof(p.Code[0]));
@@ -106,6 +107,11 @@ static UM_SHADER *Translate(CONST UINT *Tokens, UINT Bytes, BOOL Pixel)
             s->Const[i].From = p.Const[i].From;
             for (k = 0; k < 4; k++)
                 s->Const[i].Num[k] = p.Const[i].Num[k];
+        }
+        if (!Pixel && e == SH_OK) {
+            s->Tokens = (UINT *)(s->Const + p.Consts);
+            CopyMemory(s->Tokens, Tokens, Bytes);
+            ShPlaceFind(s->Tokens, Bytes / 4, &s->Place);
         }
     }
     ReleaseSRWLockExclusive(&g_Lock);
@@ -887,6 +893,164 @@ static UINT Number(const CALL *C, UINT N)       /* corner at place N */
     return i + (UINT)C->Base;           /* a wrong number ends up beyond the buffer: zeros */
 }
 
+/* ---- where does a drawing end up on the screen? ---- */
+
+static float FromHalf(UINT V)
+{
+    union { UINT U; float F; } x;
+    const UINT e = V >> 10 & 31;
+
+    if (e == 0)
+        return 0;                       /* too small to matter here */
+    x.U = (V & 0x8000) << 16 | (e == 31 ? 255 : e + 112) << 23 | (V & 0x3FF) << 13;
+    return x.F;
+}
+
+/* one input of a vertex program as four numbers, like the chip reads it (draw.c, g_Type). FALSE = a kind that is not known here, or beyond the end */
+static BOOL Fetch(const UCHAR *P, UINT64 Left, UINT Type, float *Out)
+{
+    static const UCHAR bytes[17] = {4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 0, 0, 4, 8};
+    SHORT  s[4];
+    float  f[4];
+    UINT   i, n;
+
+    if (Type >= ARRAYSIZE(bytes) || bytes[Type] == 0 || Left < bytes[Type])
+        return FALSE;
+    Out[0] = Out[1] = Out[2] = 0;
+    Out[3] = 1.0f;
+    switch (Type) {
+    case D3DDECLTYPE_FLOAT1: case D3DDECLTYPE_FLOAT2: case D3DDECLTYPE_FLOAT3: case D3DDECLTYPE_FLOAT4:
+        CopyMemory(f, P, bytes[Type]);
+        for (i = 0; i <= Type; i++)
+            Out[i] = f[i];
+        break;
+    case D3DDECLTYPE_D3DCOLOR:
+        for (i = 0; i < 4; i++)
+            Out[i] = (float)P[i == 3 ? 3 : 2 - i] / 255.0f;
+        break;
+    case D3DDECLTYPE_UBYTE4: case D3DDECLTYPE_UBYTE4N:
+        for (i = 0; i < 4; i++)
+            Out[i] = (float)P[i] / (Type == D3DDECLTYPE_UBYTE4 ? 1.0f : 255.0f);
+        break;
+    default:                            /* two or four numbers of 16 bits */
+        n = bytes[Type] / 2;
+        CopyMemory(s, P, bytes[Type]);
+        for (i = 0; i < n; i++)
+            Out[i] = Type == D3DDECLTYPE_FLOAT16_2 || Type == D3DDECLTYPE_FLOAT16_4 ? FromHalf((USHORT)s[i]) :
+                     Type == D3DDECLTYPE_USHORT2N || Type == D3DDECLTYPE_USHORT4N ? (float)(USHORT)s[i] / 65535.0f :
+                     Type == D3DDECLTYPE_SHORT2N || Type == D3DDECLTYPE_SHORT4N ? max((float)s[i] / 32767.0f, -1.0f) : (float)s[i];
+        break;
+    }
+    return TRUE;
+}
+
+#define PLACE_CORNERS   64              /* larger drawings are not worth the processor's time */
+
+typedef struct _CORNER { float X, Y; BOOL Inside; } CORNER;     /* pixels, their centres at whole numbers; Inside: not cut off in front or behind */
+
+static BOOL Near(float A, float B)
+{
+    return A - B < 0.01f && B - A < 0.01f;
+}
+
+/* are A, B, C three of the four corners of the rectangle, and which one is missing (bit 0 right, bit 1 below)? 4 = no. Also: does the chip draw this side? */
+static UINT HalfRect(const PLAN *P, const CORNER *A, const CORNER *B, const CORNER *C, const float *R)
+{
+    const CORNER *v[3];
+    UINT i, seen = 0;
+    const BOOL clockwise = (B->X - A->X) * (C->Y - A->Y) - (C->X - A->X) * (B->Y - A->Y) > 0;
+
+    if (P->D.SuMode & (clockwise ? A3_GRAS_SU_MODE_CONTROL_CULL_FRONT : A3_GRAS_SU_MODE_CONTROL_CULL_BACK))     /* FRONT_CW is always set */
+        return 4;
+    v[0] = A;
+    v[1] = B;
+    v[2] = C;
+    for (i = 0; i < 3; i++) {
+        const BOOL right = Near(v[i]->X, R[2]), below = Near(v[i]->Y, R[3]);
+
+        if (!v[i]->Inside || !(right || Near(v[i]->X, R[0])) || !(below || Near(v[i]->Y, R[1])))
+            return 4;
+        seen |= 1u << (right + 2 * below);
+    }
+    for (i = 0; i < 4 && seen != (15u ^ 1u << i); i++) {
+    }
+    return i;
+}
+
+static LONG Floor(float V)              /* |V| below 2^23 */
+{
+    const LONG n = (LONG)V;
+
+    return (float)n > V ? n - 1 : n;
+}
+
+/*
+ * The processor works out where the corners of a small drawing end up: Windows often gives the whole screen as the area
+ * of a narrow strip, and the chip would look at it in every tile. Clip gets as small as it can be; Solid is what the
+ * drawing hides for sure. FALSE = it lies completely outside.
+ */
+static DECLSPEC_NOINLINE BOOL Tighten(PLAN *P, const SOURCE *S, const CALL *C, UINT Low, UINT Corners, UINT Count)
+{
+    T550_CMD_DRAW_DATA *d = &P->D;
+    float   view[4];
+    CORNER  c[PLACE_CORNERS];
+    float   in[16][4] = {{0}}, p[4], r[4] = {1e6f, 1e6f, -1e6f, -1e6f};
+    const T550_BOX was = d->Clip;
+    UINT    n, i;
+
+    if (P->Vs->Place.Count == 0 || Corners > PLACE_CORNERS || d->Prim == D3DPT_POINTLIST)
+        return TRUE;
+    for (i = 0; i < 4; i++)
+        view[i] = AsFloat(d->View[i]);
+    for (n = 0; n < Corners; n++) {
+        for (i = 0; i < d->Streams; i++) {
+            float *to = in[P->Vs->Input[i].Number & 15];
+            const UINT64 at = (UINT64)(Low + n) * S[i].Stride + d->Stream[i].Offset;
+
+            if (!S[i].Mem) {
+                to[3] = 1.0f;
+                continue;
+            }
+            if (S[i].Bytes < at || !Fetch(S[i].Mem + at, S[i].Bytes - at, d->Stream[i].Type, to))
+                return TRUE;
+        }
+        if (!ShPlace(&P->Vs->Place, P->Vs->Tokens, in, P->Vc, p) || !(p[3] > 1e-4f))
+            return TRUE;                /* not known, or behind the eye */
+        c[n].X = view[0] + view[1] * p[0] / p[3];
+        c[n].Y = view[2] + view[3] * p[1] / p[3];
+        c[n].Inside = p[2] == 0 || (p[2] > 1e-5f * p[3] && p[2] < 0.99999f * p[3]) || p[2] == p[3];
+        r[0] = min(r[0], c[n].X);
+        r[1] = min(r[1], c[n].Y);
+        r[2] = max(r[2], c[n].X);
+        r[3] = max(r[3], c[n].Y);
+    }
+    if (!(r[0] >= -1e6f && r[1] >= -1e6f && r[2] <= 1e6f && r[3] <= 1e6f && r[0] <= r[2] && r[1] <= r[3]))
+        return TRUE;
+    /* one pixel more on every side: the chip rounds a little differently */
+    if (!Cut(&d->Clip, Floor(r[0]) - 1, Floor(r[1]) - 1, Floor(r[2]) + 3, Floor(r[3]) + 3)) {
+        d->Clip = was;
+        return FALSE;
+    }
+    if ((d->Blend & (A3_RB_MRT0_CONTROL_READ_DEST_ENABLE | A3_RB_MRT0_CONTROL_COMPONENT_ENABLE_MASK)) == A3_RB_MRT0_CONTROL_COMPONENT_ENABLE(15) &&
+        !(d->RenderControl & A3_RB_RENDER_CONTROL_ALPHA_TEST) && !P->Ps->Kills && d->DepthControl == 0 && d->StencilControl == 0 && d->More == 0 &&
+        ((d->Prim == D3DPT_TRIANGLESTRIP && Count == 4) || (d->Prim == D3DPT_TRIANGLELIST && Count == 6))) {
+        static const UCHAR strip[6] = {0, 1, 2, 1, 3, 2};
+        const CORNER *v[6];
+        UINT a, b;
+
+        for (i = 0; i < 6; i++)
+            v[i] = &c[Number(C, Count == 4 ? strip[i] : i) - Low];
+        a = HalfRect(P, v[0], v[1], v[2], r);
+        b = HalfRect(P, v[3], v[4], v[5], r);
+        if (a < 4 && b < 4 && (a ^ b) == 3) {           /* two halves with the missing corners opposite each other */
+            d->Solid = d->Clip;
+            if (!Cut(&d->Solid, Floor(r[0] + 0.02f) + 1, Floor(r[1] + 0.02f) + 1, -Floor(0.02f - r[2]), -Floor(0.02f - r[3])))
+                ZeroMemory(&d->Solid, sizeof(d->Solid));
+        }
+    }
+    return TRUE;
+}
+
 #define BYTES_MOST  40000               /* corners and indices of one job; a buffer has 64 KB */
 
 static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
@@ -977,7 +1141,12 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
             for (n = 0; n < corners; n++)
                 ix[n] = (USHORT)(Number(C, n) - low);
         }
-        hr = Emit(D, &p, s, low, NULL, high - low + 1, ix, corners, D->VcSerial, D->PcSerial);
+#ifdef UM_TRACE
+        if (D->NoPlace || Tighten(&p, s, C, low, high - low + 1, corners))
+#else
+        if (Tighten(&p, s, C, low, high - low + 1, corners))
+#endif
+            hr = Emit(D, &p, s, low, NULL, high - low + 1, ix, corners, D->VcSerial, D->PcSerial);
         UmDrop(ix);
         Trace("draw: type %u, %u corners of %u..%u -> %08lx\r\n", C->Prim, corners, low, high, hr);
         return hr;
@@ -1162,6 +1331,8 @@ static HRESULT Quad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RE
     SetBlend(&p.D, rs);
     if (p.NoColor || (Clear && !(Clear->Flags & D3DCLEAR_TARGET)))
         SetColorOff(&p.D);
+    if (p.D.Blend == A3_RB_MRT0_CONTROL_COMPONENT_ENABLE(15) && p.D.DepthControl == 0 && p.D.StencilControl == 0)
+        p.D.Solid = p.D.Clip;           /* the rectangle has whole numbers as its edges */
     SetLinks(&p, FALSE);
     p.D.Streams = 2;
     for (i = 0; i < 2; i++) {

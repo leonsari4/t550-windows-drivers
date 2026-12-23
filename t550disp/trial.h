@@ -60,6 +60,7 @@ typedef struct _DRAW_COST {             /* also in the registry (Cost*) */
     ULONG Opaque, Blend;                /* straight into memory: ns per 1024 pixels of a layer without / with transparency */
     ULONG Layer, Tile;                  /* through the small memory: ns per 1024 pixels of a layer; ns per tile for loading and saving */
     ULONG Job;                          /* ns per drawing job, whatever its size */
+    ULONG Load;                         /* the part of Tile that a tile without loading saves */
     ULONG Measured;                     /* how often; 0 = only a guess */
 } DRAW_COST;
 typedef ULONGLONG (*BENCH_CLOCK)(VOID); /* microseconds */

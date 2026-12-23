@@ -65,6 +65,8 @@ jobs:
           if ($failed.Count -gt 0) { throw "failed to build: $($failed -join ', ')" }
           cmd /c "tools\build-tools.cmd um"        # the Direct3D part of t550disp
           if ($LASTEXITCODE -ne 0) { throw "t550um build failed" }
+          cmd /c "tools\build-tools.cmd um32"      # and for normal PC programs (x86)
+          if ($LASTEXITCODE -ne 0) { throw "t550um32 build failed" }
           Get-ChildItem out -Recurse -Include *.sys,*.dll | ForEach-Object { Write-Host "$($_.FullName) $($_.Length) bytes" }
 
       - name: Package and sign
@@ -85,9 +87,9 @@ jobs:
             if ($d -eq 't550disp') {     # the graphics chip's microcode belongs to the driver package
               Copy-Item gpu\a300_pm4.fw "$p\t550pm4.bin"
               Copy-Item gpu\a300_pfp.fw "$p\t550pfp.bin"
-              Copy-Item out\t550um\t550um.dll $p
-              & $signtool sign /q /fd sha256 /sha1 $cert.Thumbprint /s My "$p\t550um.dll"
-              if ($LASTEXITCODE -ne 0) { throw "signing t550um.dll failed" }
+              Copy-Item out\t550um\t550um.dll, out\t550um32\t550um32.dll $p
+              & $signtool sign /q /fd sha256 /sha1 $cert.Thumbprint /s My "$p\t550um.dll" "$p\t550um32.dll"
+              if ($LASTEXITCODE -ne 0) { throw "signing the Direct3D part failed" }
             }
             $inf = Get-Content "$d\$d.inf" -Raw
             $inf = $inf -replace 'DriverVer\s*=\s*[^\r\n]*', "DriverVer   = $env:DRVDATE,$env:DRVVER"
@@ -120,6 +122,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "t550info build failed" }
           & $signtool sign /q /fd sha256 /sha1 $env:CERTTHUMB /s My out\t550info.exe
           Copy-Item out\t550info.exe pkg\
+          foreach ($c in 'cube', 'cube32') {          # the 3D test, for ARM64 and x86
+            cmd /c "tools\build-tools.cmd $c"
+            if ($LASTEXITCODE -ne 0) { throw "$c build failed" }
+            & $signtool sign /q /fd sha256 /sha1 $env:CERTTHUMB /s My "out\t550$c.exe"
+            Copy-Item "out\t550$c.exe" pkg\
+          }
           # embed every package file: files.rc (RCDATA) + files.h (id -> path)
           $root = (Resolve-Path pkg).Path
           $id = 101

@@ -87,12 +87,15 @@ typedef struct _OPENED {                /* an allocation as one device sees it *
 
 typedef struct _RCONTEXT {
     struct _RDEVICE *Device;
+    ULONG            Number;            /* never 0; no two contexts of this start have the same one */
 } RCONTEXT;
 
 typedef struct _RDEVICE {
     SCREEN *Screen;
     HANDLE  Handle;
 } RDEVICE;
+
+static volatile LONG g_Contexts;
 
 /* ---- orders ---- */
 
@@ -154,6 +157,7 @@ typedef struct _JOB {
     ULONG     Fence, Bytes;
     UCHAR    *Ops;
     ULONGLONG AskedUs;                  /* when Windows gave it */
+    ULONG     Owner;                    /* number of the program's context, 0 = Windows itself */
 } JOB;
 
 typedef struct _PLAN {                  /* the picture that is being timed */
@@ -225,6 +229,8 @@ typedef struct _RENDER {
     DRAW_ITEM        Own[TILE_OWN];
     DRAW_TILES       Tile;
     TILE_JOB         TileList[TILE_JOBS];
+    ULONG            Owner, TileOwner;  /* of this job; of what is left in the chip's own memory */
+    ULONG            Unloaded;          /* tiles that did not have to be loaded */
     ULONG            TileRuns, TileJobs, Tiles, LongestTileUs;
     ULONGLONG        TileUs;
     /* where the time goes, in microseconds */
@@ -592,6 +598,8 @@ static VOID TileRun(RENDER *R)
     Learn(R);
     R->TileRuns++;
     R->Tiles += R->Tile.Drawn;
+    R->Unloaded += R->Tile.Unloaded;
+    R->TileOwner = R->Owner;
     n = (ULONG)(TimeUs() - t0);
     R->TileUs += n;
     R->LongestTileUs = max(R->LongestTileUs, n);
@@ -657,7 +665,7 @@ static BOOLEAN WantTiles(RENDER *R, const DRAW_OP *o, const UCHAR *End, BOOLEAN 
     const UCHAR  *p = (const UCHAR *)o;
     ULONGLONG     fixed[2] = {0}, areas[2] = {0}, ns[2];        /* straight, tiles */
     ULONG         key = 0, i;
-    T550_BOX      box = o->D.Clip;
+    T550_BOX      box = o->D.Clip, solid = {0, 0, 0, 0};
     DRAW_TILES    t;
     T550_KIND    *kind;
     ULONG         way, kpixels = 0;
@@ -684,6 +692,11 @@ static BOOLEAN WantTiles(RENDER *R, const DRAW_OP *o, const UCHAR *End, BOOLEAN 
         }
         if (!can)
             continue;
+        /* a job that hides everything so far: in the tiles that is not drawn at all, and nothing has to be loaded there */
+        if (d->Solid.Left < d->Solid.Right && d->Solid.Left <= box.Left && d->Solid.Top <= box.Top && d->Solid.Right >= box.Right && d->Solid.Bottom >= box.Bottom && !DrawBlends(d)) {
+            fixed[1] = areas[1] = 0;
+            solid = d->Solid;
+        }
         w = (ULONG)(d->Clip.Right - d->Clip.Left);
         h = (ULONG)(d->Clip.Bottom - d->Clip.Top);
         job = R->Cost.Job + (ULONGLONG)d->Count * CORNER_NS;    /* once more in every tile */
@@ -700,7 +713,7 @@ static BOOLEAN WantTiles(RENDER *R, const DRAW_OP *o, const UCHAR *End, BOOLEAN 
     }
     if (!can || fixed[0] + areas[0] < 1000000)  /* below 1 ms it does not matter */
         return FALSE;
-    fixed[1] += (ULONGLONG)DrawTilesCount(&t, &box) * R->Cost.Tile;
+    fixed[1] += (ULONGLONG)DrawTilesCount(&t, &box) * (R->Cost.Tile - (solid.Left <= box.Left && solid.Top <= box.Top && solid.Right >= box.Right && solid.Bottom >= box.Bottom ? R->Cost.Load : 0));
     kind = KindOf(R, key);
     kind->Seen++;
     kind->KPixels = kpixels;
@@ -762,6 +775,7 @@ static BOOLEAN TileJob(RENDER *R, const DRAW_OP *o, const UCHAR *End, ULONG Bord
             return FALSE;
         R->Straight = 0;
         R->TileBlend += !deep;
+        R->Tile.Trust = R->Owner != 0 && R->Owner == R->TileOwner;   /* no program may see what another one has drawn */
         DrawTilesHead(list, &R->Tile);
         R->TileOpen = TRUE;
     }
@@ -882,6 +896,7 @@ static VOID DoJob(const SCREEN *s, const JOB *j)
     R->Items = R->Uploaded = R->WordCount = 0;
     R->TileOpen = FALSE;
     R->Straight = R->LastTarget = R->Borders = 0;
+    R->Owner = j->Owner;
     R->Broken = FALSE;
     R->Plan.Kind = NULL;
     RtlZeroMemory(&R->Now, sizeof(R->Now));
@@ -1050,6 +1065,7 @@ static NTSTATUS APIENTRY RSubmit(const HANDLE Adapter, const DXGKARG_SUBMITCOMMA
 
         j->Fence = A->SubmissionFenceId;
         j->AskedUs = TimeUs();
+        j->Owner = A->hContext ? ((const RCONTEXT *)A->hContext)->Number : 0;
         j->Bytes = 0;
         j->Ops = NULL;
         if (A->pDmaBufferPrivateData &&
@@ -1285,6 +1301,8 @@ static VOID FullReport(RENDER *R, HANDLE k)
     RegPut(k, L"CostLayer", R->Cost.Layer);
     RegPut(k, L"CostTile", R->Cost.Tile);
     RegPut(k, L"CostJob", R->Cost.Job);
+    RegPut(k, L"CostLoad", R->Cost.Load);
+    RegPut(k, L"Unloaded", R->Unloaded);
     RegPut(k, L"CostTimes", R->Cost.Measured);
     RegPut(k, L"TileJobs", R->TileJobs);
     RegPut(k, L"Tiles", R->Tiles);
@@ -1912,6 +1930,9 @@ static NTSTATUS APIENTRY RCreateContext(const HANDLE Device, DXGKARG_CREATECONTE
     if (!c)
         return STATUS_NO_MEMORY;
     c->Device = Device;
+    c->Number = (ULONG)InterlockedIncrement(&g_Contexts);
+    if (c->Number == 0)
+        c->Number = (ULONG)InterlockedIncrement(&g_Contexts);
     A->hContext = c;
     RtlZeroMemory(&A->ContextInfo, sizeof(A->ContextInfo));
     A->ContextInfo.DmaBufferSize = DMA_BYTES;
@@ -2766,6 +2787,7 @@ static BOOLEAN StartDepth(RENDER *R)
     R->Cost.Layer = 2700;
     R->Cost.Tile = 150000;
     R->Cost.Job = 10000;
+    R->Cost.Load = 100000;
     if (R->HasChip && !R->Chip.On && !StartChip(R))
         return FALSE;
     if (!FormatTrial(R->Upload, R->UploadPa, R->Own, R->Words, TrialRun, R, &R->FormatTrial) && R->HasChip && !R->Chip.On)
