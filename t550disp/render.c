@@ -1013,6 +1013,7 @@ static VOID Beat(PVOID Context)
         LARGE_INTEGER t;
         ULONGLONG now = TimeUs();
         ULONG shown;
+        BOOLEAN direct;
         NOTE n;
 
         w[0] = &R->Quit;
@@ -1053,9 +1054,10 @@ static VOID Beat(PVOID Context)
             counting = FALSE;
             next = next + VSYNC_100NS / 10 > now ? next + VSYNC_100NS / 10 : now + VSYNC_100NS / 10;
         }
+        direct = s->Flip.Direct != 0;
         shown = FlipTaken(&s->Flip);
-        if (R->LastTaken != 0 && s->Flip.Direct == 0)
-            (VOID)InterlockedExchange(&R->Dirty, 1);    /* no longer shown directly: the copy is missing */
+        if (direct && s->Flip.Direct == 0)
+            (VOID)InterlockedExchange(&R->Dirty, 1);    /* given up: the picture has to be copied */
         if (shown != 0 && shown != R->LastTaken) {
             R->Directs++;
             CountShow(R);
