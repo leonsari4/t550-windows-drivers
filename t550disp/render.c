@@ -178,6 +178,9 @@ typedef struct _RENDER {
     /* drawing; only for the worker thread */
     ULONG            Draws, NoDraws, Restarts, HangValue;
     TRIAL_RESULT     Trial;
+    /* where the time goes, in microseconds */
+    ULONGLONG        CpuUs, JobUs, ShowUs, LastShow;
+    ULONG            CpuFills, CpuCopies, CpuKB, LongestJobUs, Gap[5];      /* Gap: time between two pictures: up to 20, 37, 54, 100, 500 ms */
     T550_STAT        Stat[T550_STATS];  /* Spin protects it */
     ULONG            Items, Uploaded, WordCount, LastTarget;
     DRAW_ITEM        Item[T550_ITEMS_MAX];
@@ -345,6 +348,31 @@ static BOOLEAN DoOp(RENDER *R, const OP *o)
 
 static BOOLEAN StartChip(RENDER *R);
 
+static ULONGLONG TimeUs(VOID)
+{
+    LARGE_INTEGER f, t = KeQueryPerformanceCounter(&f);
+
+    return (ULONGLONG)t.QuadPart / (ULONGLONG)f.QuadPart * 1000000 + (ULONGLONG)t.QuadPart % (ULONGLONG)f.QuadPart * 1000000 / (ULONGLONG)f.QuadPart;
+}
+
+/* an order for the processor, with its time */
+static BOOLEAN CpuOp(RENDER *R, const OP *o)
+{
+    const ULONGLONG t0 = TimeUs();
+    const BOOLEAN   ok = DoOp(R, o);
+
+    R->CpuUs += TimeUs() - t0;
+    R->CpuOps++;
+    if (o->Kind == OP_FILL || o->Kind == OP_COPY) {
+        if (o->Kind == OP_FILL)
+            R->CpuFills++;
+        else
+            R->CpuCopies++;
+        R->CpuKB += (ULONG)(o->Rect.Clip.right - o->Rect.Clip.left) * (ULONG)(o->Rect.Clip.bottom - o->Rect.Clip.top) / 256;
+    }
+    return ok;
+}
+
 static VOID LockChip(RENDER *R)
 {
     KeEnterCriticalRegion();
@@ -397,8 +425,7 @@ static VOID ChipRun(RENDER *R, const AD_COPY *c, const OP *const *o, ULONG n)
         return;
     }
     for (i = 0; i < n; i++) {
-        R->CpuOps++;
-        if (!DoOp(R, o[i]) && R->Bad++ == 0)
+        if (!CpuOp(R, o[i]) && R->Bad++ == 0)
             R->FirstBad = *o[i];
     }
 }
@@ -560,8 +587,7 @@ static VOID DoJob(const SCREEN *s, const JOB *j)
         } else {
             ChipRun(R, batch, from, n); /* in the order given */
             n = 0;
-            R->CpuOps++;
-            if (!DoOp(R, o) && R->Bad++ == 0)
+            if (!CpuOp(R, o) && R->Bad++ == 0)
                 R->FirstBad = *o;
         }
         R->Ops++;
@@ -616,7 +642,15 @@ static VOID Worker(PVOID Context)
             KeClearEvent(&R->Idle);
             KeReleaseInStackQueuedSpinLock(&q);
 
-            DoJob(s, &j);
+            {
+                const ULONGLONG t0 = TimeUs();
+                ULONGLONG       us;
+
+                DoJob(s, &j);
+                us = TimeUs() - t0;
+                R->JobUs += us;
+                R->LongestJobUs = max(R->LongestJobUs, (ULONG)us);
+            }
             KeMemoryBarrier();
             R->Jobs++;
 
@@ -751,6 +785,14 @@ static BOOLEAN ShowByChip(SCREEN *s, LONGLONG Show)
         FlipShow(&s->Flip);
     t1 = KeQueryPerformanceCounter(NULL);
     R->Shows++;
+    R->ShowUs += (ULONGLONG)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart);
+    {
+        const ULONGLONG now = TimeUs(), gap = now - R->LastShow;
+
+        if (R->LastShow != 0 && gap < 500000)
+            R->Gap[gap < 20000 ? 0 : gap < 37000 ? 1 : gap < 54000 ? 2 : gap < 100000 ? 3 : 4]++;
+        R->LastShow = now;
+    }
     R->LongestShowUs = max(R->LongestShowUs, (ULONG)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart));
     return TRUE;
 }
@@ -809,6 +851,18 @@ static VOID FullReport(RENDER *R, HANDLE k)
     RegPut(k, L"GpuIrqs", R->Chip.Irqs);
     RegPut(k, L"GpuIrqErrors", R->Chip.IrqErrors);
     RegPut(k, L"GpuShows", R->Shows);
+    RegPut(k, L"GpuShowMs", (ULONG)(R->ShowUs / 1000));
+    RegPut(k, L"JobMs", (ULONG)(R->JobUs / 1000));
+    RegPut(k, L"JobLongestUs", R->LongestJobUs);
+    RegPut(k, L"CpuMs", (ULONG)(R->CpuUs / 1000));
+    RegPut(k, L"CpuFills", R->CpuFills);
+    RegPut(k, L"CpuCopies", R->CpuCopies);
+    RegPut(k, L"CpuKB", R->CpuKB);
+    RegPut(k, L"Gap20", R->Gap[0]);
+    RegPut(k, L"Gap37", R->Gap[1]);
+    RegPut(k, L"Gap54", R->Gap[2]);
+    RegPut(k, L"Gap100", R->Gap[3]);
+    RegPut(k, L"Gap500", R->Gap[4]);
     RegPut(k, L"GpuLongestShowUs", R->LongestShowUs);
     RegPut(k, L"FullPagedKB", (ULONG)(R->PagedBytes >> 10));
     TracePut(k);

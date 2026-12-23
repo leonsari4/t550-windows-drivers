@@ -849,9 +849,10 @@ static HRESULT Fill(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, const RECT *Rect, UI
     r.bottom = min(Rect->bottom, (LONG)s->Height);
     if (r.left >= r.right || r.top >= r.bottom)
         return S_OK;
-    if (R->Bits != 32 || (R->Format != D3DDDIFMT_A8R8G8B8 && R->Format != D3DDDIFMT_X8R8G8B8 && R->Format != D3DDDIFMT_A8B8G8R8 && R->Format != D3DDDIFMT_X8B8G8R8))
-        return UmQuad(D, R, Sub, &r, NULL, 0, NULL, FALSE, &Color);
-    if (!R->Alloc)
+    /* drawn by the chip together with what follows; as a job of its own the processor would do it while the chip waits */
+    if (R->Alloc && SUCCEEDED(UmQuad(D, R, Sub, &r, NULL, 0, NULL, FALSE, &Color)))
+        return S_OK;
+    if (R->Bits != 32 || (R->Format != D3DDDIFMT_A8R8G8B8 && R->Format != D3DDDIFMT_X8R8G8B8 && R->Format != D3DDDIFMT_A8B8G8R8 && R->Format != D3DDDIFMT_X8B8G8R8) || !R->Alloc)
         return E_NOTIMPL;
     if (R->Format == D3DDDIFMT_A8B8G8R8 || R->Format == D3DDDIFMT_X8B8G8R8)
         Color = (Color & 0xFF00FF00) | (Color >> 16 & 0xFF) | (Color & 0xFF) << 16;
