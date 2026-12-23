@@ -33,6 +33,9 @@
 #define DMA_USED        16              /* a buffer without a single byte would not be submitted */
 #define PRIV_BYTES      (DMA_BYTES + T550_CMDS_MAX * 160)       /* a job becomes an order that is at most this much longer */
 #define UPLOAD_BYTES    0x40000         /* at the end of the segment: what the drawing jobs of one buffer bring with them */
+#define LISTS_BYTES     0x60000         /* behind it: lists of the chip for drawing with the depth test (draw.h, tiles), before them our own programs */
+#define LISTS_AT        TILE_OWN_BYTES
+#define LIST_WORDS      ((LISTS_BYTES - LISTS_AT - TILE_LIST_DRAW) / 4)         /* room for the drawing list */
 #define QUEUE           64
 #define THREADS         3
 #define CHUNK           0x10000         /* most bytes per paging order: 16 pages */
@@ -134,10 +137,11 @@ typedef struct _DRAW_OP {
     ULONG              Kind, Size;
     ULONGLONG          Src, Dst;        /* Dst: start of the target's allocation */
     ULONG              Tex[T550_TEXTURES];      /* of the textures' allocations */
+    ULONG              Z, Pad;          /* start of the depth buffer's allocation */
     T550_CMD_DRAW_DATA D;               /* and its textures */
 } DRAW_OP;
 
-C_ASSERT(TRIAL_BYTES <= UPLOAD_BYTES && DRAW_BEGIN_MAX + DRAW_WORDS_MAX <= AD_WORDS);
+C_ASSERT(TRIAL_BYTES <= UPLOAD_BYTES && DEPTH_BYTES <= UPLOAD_BYTES && DRAW_BEGIN_MAX + DRAW_WORDS_MAX <= AD_WORDS && LIST_WORDS > TILE_HEAD_MAX + 8 * DRAW_WORDS_MAX);
 C_ASSERT(FIELD_OFFSET(ITEM_OP, Dst) == FIELD_OFFSET(OP, Dst) && FIELD_OFFSET(DRAW_OP, Dst) == FIELD_OFFSET(OP, Dst) && sizeof(DRAW_OP) >= sizeof(OP));
 C_ASSERT(FIELD_OFFSET(ITEM_OP, Data) - sizeof(T550_CMD_ITEM_DATA) + 16 <= 160 && FIELD_OFFSET(DRAW_OP, D) <= 160 && sizeof(OP) <= 160);
 
@@ -153,6 +157,8 @@ typedef struct _RENDER {
     SIZE_T           Size;
     UCHAR           *Upload;            /* the block's last UPLOAD_BYTES bytes, behind the segment; only the chip reads them */
     ULONG            UploadPa;
+    UCHAR           *Lists;             /* LISTS_BYTES bytes behind that */
+    ULONG            ListsPa;
     BOOLEAN          Reserved;          /* belongs to t550pep, which took it at boot: never freed here */
     /* the queue; Spin also protects the fences and the preemption request */
     KSPIN_LOCK       Spin;
@@ -188,6 +194,14 @@ typedef struct _RENDER {
     /* drawing; only for the worker thread */
     ULONG            Draws, NoDraws, Restarts, HangValue;
     TRIAL_RESULT     Trial;
+    /* drawing with the depth test, tile by tile; only for the worker thread */
+    BOOLEAN          HasDepth, NoDepth; /* its trial was right; registry: never */
+    BOOLEAN          TileOpen;          /* jobs are being collected for Tile */
+    DEPTH_RESULT     DepthTrial;
+    DRAW_ITEM        Own[TILE_OWN];
+    DRAW_TILES       Tile;
+    ULONG            TileWords, TileRuns, TileJobs, Tiles, LongestTileUs;
+    ULONGLONG        TileUs;
     /* where the time goes, in microseconds */
     ULONGLONG        CpuUs, JobUs, ShowUs, LastShow;
     ULONG            CpuFills, CpuCopies, CpuKB, LongestJobUs, Gap[5];      /* Gap: time between two pictures: up to 20, 37, 54, 100, 500 ms */
@@ -454,6 +468,8 @@ static UCHAR *SimMem(PVOID Context, unsigned int Pa, unsigned int Bytes)
 
     if (Pa >= R->UploadPa && Bytes <= UPLOAD_BYTES && Pa - R->UploadPa <= UPLOAD_BYTES - Bytes)
         return R->Upload + (Pa - R->UploadPa);
+    if (Pa >= R->ListsPa && Bytes <= LISTS_BYTES && Pa - R->ListsPa <= LISTS_BYTES - Bytes)
+        return R->Lists + (Pa - R->ListsPa);
     return Seg(R, Pa, Bytes);
 }
 #endif
@@ -518,6 +534,48 @@ static VOID DrawRun(RENDER *R)
     R->WordCount = 0;
 }
 
+/* draws the collected jobs with the depth test: for every tile the same lists */
+static VOID TileRun(RENDER *R)
+{
+    const ULONGLONG t0 = TimeUs();
+    ULONG           pa[TILE_LISTS], words[TILE_LISTS], tile = 0, n;
+
+    if (!R->TileOpen)
+        return;
+    R->TileOpen = FALSE;
+    DrawTilesLists(R->Lists + LISTS_AT, R->ListsPa + LISTS_AT, &R->Tile, R->TileWords, pa, words);
+    while ((n = DrawTilesRing(R->Words, AD_WORDS, &R->Tile, &tile, pa, words)) != 0) {
+        R->WordCount = n;
+        DrawRun(R);
+    }
+    R->TileRuns++;
+    R->Tiles += tile;
+    n = (ULONG)(TimeUs() - t0);
+    R->TileUs += n;
+    R->LongestTileUs = max(R->LongestTileUs, n);
+}
+
+/* a job for the tiles; the first one opens them. FALSE = draw it straight into memory, without a depth test */
+static BOOLEAN TileJob(RENDER *R, const DRAW_OP *o)
+{
+    ULONG *list = (ULONG *)(R->Lists + LISTS_AT + TILE_LIST_DRAW);
+
+    if (R->TileOpen && (!DrawTilesSame(&R->Tile, &o->D, (ULONG)o->Dst, o->Z) || R->TileWords > LIST_WORDS - DRAW_WORDS_MAX))
+        TileRun(R);
+    if (!R->TileOpen) {
+        if (!R->HasDepth || !DrawDepth(&o->D))
+            return FALSE;
+        DrawRun(R);                     /* what came before it */
+        if (!DrawTilesFor(&R->Tile, &o->D, (ULONG)o->Dst, o->Z, R->Own))
+            return FALSE;
+        R->TileWords = DrawTilesHead(list, &R->Tile);
+        R->TileOpen = TRUE;
+    }
+    R->TileWords += DrawTilesJob(list + R->TileWords, &R->Tile, &o->D, R->Item, o->Tex);
+    R->TileJobs++;
+    return TRUE;
+}
+
 /* numbers or a program: into the memory that only the chip reads, for the drawing orders of the same buffer */
 static BOOLEAN DoItem(RENDER *R, const ITEM_OP *o)
 {
@@ -573,11 +631,17 @@ static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o)
     ULONG               i;
 
     /* the places come from Windows; the sizes were compared with the allocations when the job was made */
-    if (!Seg(R, o->Dst, DrawTargetEnd(&o->D)))
+    if (!Seg(R, o->Dst, DrawTargetEnd(&o->D)) || (o->D.ZFormat != 0 && !Seg(R, o->Z, DrawDepthEnd(&o->D))))
         return FALSE;
     for (i = 0; i < o->D.Textures; i++) {
         if (!Seg(R, o->Tex[i], DrawTextureEnd(&t[i])))
             return FALSE;
+    }
+    if (TileJob(R, o)) {
+        NoteDraw(R, o);
+        R->LastTarget = (ULONG)o->Dst + o->D.Offset;
+        R->Draws++;
+        return TRUE;
     }
     if (R->WordCount > AD_WORDS - DRAW_SYNC_MAX - DRAW_WORDS_MAX)
         DrawRun(R);
@@ -604,6 +668,7 @@ static VOID DoJob(const SCREEN *s, const JOB *j)
 
     C_ASSERT(AD_WORDS > DRAW_BEGIN_MAX + DRAW_SYNC_MAX + DRAW_WORDS_MAX);
     R->Items = R->Uploaded = R->WordCount = 0;
+    R->TileOpen = FALSE;
     RtlZeroMemory(&R->Now, sizeof(R->Now));
     while (j->Bytes - at >= sizeof(OP)) {
         const OP *o = (const OP *)(j->Ops + at);
@@ -628,6 +693,7 @@ static VOID DoJob(const SCREEN *s, const JOB *j)
             at += o->Size;
             continue;
         }
+        TileRun(R);
         DrawRun(R);
         if (ForChip(R, o, &batch[n])) {
             from[n++] = o;
@@ -645,6 +711,7 @@ static VOID DoJob(const SCREEN *s, const JOB *j)
         at += o->Size;
     }
     ChipRun(R, batch, from, n);
+    TileRun(R);
     DrawRun(R);
     if (dirty)
         (VOID)InterlockedExchange(&R->Dirty, 1);
@@ -879,7 +946,7 @@ static VOID ShowByCpu(SCREEN *s, const UCHAR *From, LONGLONG Show)
 /* the numbers of this mode for the report */
 static VOID FullReport(RENDER *R, HANDLE k)
 {
-    RegPut(k, L"FullMB", (ULONG)((R->Size + UPLOAD_BYTES) >> 20));
+    RegPut(k, L"FullMB", (ULONG)((R->Size + UPLOAD_BYTES + LISTS_BYTES) >> 20));
     RegPut(k, L"FullEarlyMem", R->Reserved);
     RegPut(k, L"FullJobs", R->Jobs);
     RegPut(k, L"FullOps", R->Ops);
@@ -901,6 +968,8 @@ static VOID FullReport(RENDER *R, HANDLE k)
         KeAcquireInStackQueuedSpinLock(&R->Spin, &q);
         RtlCopyMemory(stat, R->Stat, sizeof(stat));
         KeReleaseInStackQueuedSpinLock(&q);
+        RtlInitUnicodeString(&v, L"GpuDepth");
+        (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->DepthTrial, sizeof(R->DepthTrial));
         RtlInitUnicodeString(&v, L"GpuSlow");
         (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->Slow, sizeof(R->Slow));
         RtlInitUnicodeString(&v, L"GpuPrograms");
@@ -933,6 +1002,12 @@ static VOID FullReport(RENDER *R, HANDLE k)
     RegPut(k, L"Gap54", R->Gap[2]);
     RegPut(k, L"Gap100", R->Gap[3]);
     RegPut(k, L"Gap500", R->Gap[4]);
+    RegPut(k, L"HasDepth", R->HasDepth);
+    RegPut(k, L"TileRuns", R->TileRuns);
+    RegPut(k, L"TileJobs", R->TileJobs);
+    RegPut(k, L"Tiles", R->Tiles);
+    RegPut(k, L"TileMs", (ULONG)(R->TileUs / 1000));
+    RegPut(k, L"TileLongestUs", R->LongestTileUs);
     RegPut(k, L"Directs", R->Directs);
     RegPut(k, L"GpuMHz", R->Chip.On ? (R->Chip.Fast ? 400 : 266) : 0);
     RegPut(k, L"FastTimes", R->FastTimes);
@@ -1809,6 +1884,11 @@ static NTSTATUS APIENTRY RPatch(const HANDLE Adapter, const DXGKARG_PATCH *A)
             if (w->D.Index >= A->AllocationListSize)
                 return STATUS_INVALID_PARAMETER;
             w->Dst = (ULONGLONG)A->pAllocationList[w->D.Index].PhysicalAddress.QuadPart;
+            if (w->D.ZFormat != 0) {
+                if (w->D.ZIndex >= A->AllocationListSize)
+                    return STATUS_INVALID_PARAMETER;
+                w->Z = (ULONG)A->pAllocationList[w->D.ZIndex].PhysicalAddress.QuadPart;
+            }
             for (i = 0; i < w->D.Textures; i++) {
                 if (t[i].Index >= A->AllocationListSize)
                     return STATUS_INVALID_PARAMETER;
@@ -1930,6 +2010,12 @@ static BOOLEAN MakeDraw(const DXGKARG_RENDER *A, DRAW_OP *o, ULONG Bytes, const 
     if (!l)
         return FALSE;
     o->Dst = (ULONGLONG)l->PhysicalAddress.QuadPart;
+    if (o->D.ZFormat != 0) {
+        l = ListIn(A, o->D.ZIndex, DrawDepthEnd(&o->D));
+        if (!l)
+            return FALSE;
+        o->Z = (ULONG)l->PhysicalAddress.QuadPart;
+    }
     for (i = 0; i < o->D.Textures; i++) {
         l = ListIn(A, t[i].Index, DrawTextureEnd(&t[i]));
         if (!l)
@@ -2005,6 +2091,8 @@ static NTSTATUS RenderJobs(DXGKARG_RENDER *A, UCHAR *Priv, UCHAR **End, DRAW_ITE
             if (!MakeDraw(A, o, bytes, *Items, items))
                 return STATUS_ILLEGAL_INSTRUCTION;
             USE(o->D.Index);
+            if (o->D.ZFormat != 0)
+                USE(o->D.ZIndex);
             for (i = 0; i < o->D.Textures; i++)
                 USE(((const T550_TEXTURE *)(&o->D + 1))[i].Index);
         } else {
@@ -2157,7 +2245,7 @@ static VOID RenderStop(SCREEN *s)
     if (R->Chip.LeftOn)
         return;                         /* the chip did not stop and may still write: nothing is given back */
     if (R->Mem && !R->Reserved)
-        MmFreeContiguousMemorySpecifyCache(R->Mem, R->Size + (R->Upload ? UPLOAD_BYTES : 0), MmWriteCombined);
+        MmFreeContiguousMemorySpecifyCache(R->Mem, R->Size + (R->Upload ? UPLOAD_BYTES + LISTS_BYTES : 0), MmWriteCombined);
     ExFreePoolWithTag(R, R_TAG);
 }
 
@@ -2329,6 +2417,21 @@ static VOID SimSpeed(RENDER *R)
 }
 #endif
 
+/*
+ * The depth test is tried on its own: if it is wrong or the chip hangs, programs draw without it, as before, and the
+ * desktop, which does not need it, is not touched by that. FALSE = the chip does not come back after a hang.
+ */
+static BOOLEAN StartDepth(RENDER *R)
+{
+    C_ASSERT(LISTS_BYTES - LISTS_AT >= TILE_LIST_DRAW + 8 * DRAW_WORDS_MAX * 4);
+    if (R->NoDepth || !DrawOwn(R->Lists, R->ListsPa, R->Own))
+        return TRUE;
+    R->HasDepth = DepthTrial(R->Upload, R->UploadPa, R->Lists + LISTS_AT, R->ListsPa + LISTS_AT, R->Own, R->Words, AD_WORDS, TrialRun, R, &R->DepthTrial);
+    if (R->HasDepth || !R->HasChip || R->Chip.On)
+        return TRUE;
+    return StartChip(R);
+}
+
 static NTSTATUS RenderStart(SCREEN *s)
 {
     static const ULONG mb[] = {64, 48, 32, 24, 16};
@@ -2356,6 +2459,7 @@ static NTSTATUS RenderStart(SCREEN *s)
 
         R->NoDirect = RegGet(k, L"NoDirect") != 0;
         R->NoFast = RegGet(k, L"NoFast") != 0;
+        R->NoDepth = RegGet(k, L"NoDepth") != 0;
         if (k)
             ZwClose(k);
     }
@@ -2372,9 +2476,11 @@ static NTSTATUS RenderStart(SCREEN *s)
         if (!R->Reserved)
             R->Pa = MmGetPhysicalAddress(R->Mem);
         RtlZeroMemory(R->Mem, R->Size);                 /* nothing of other programs may show up in it */
-        R->Size -= UPLOAD_BYTES;
+        R->Size -= UPLOAD_BYTES + LISTS_BYTES;
         R->Upload = R->Mem + R->Size;
         R->UploadPa = (ULONG)R->Pa.QuadPart + (ULONG)R->Size;
+        R->Lists = R->Upload + UPLOAD_BYTES;
+        R->ListsPa = R->UploadPa + UPLOAD_BYTES;
     }
     R->Mdl = IoAllocateMdl(NULL, CHUNK, FALSE, FALSE, NULL);
     R->MapVa = MmAllocateMappingAddress(CHUNK, R_TAG);
@@ -2391,6 +2497,8 @@ static NTSTATUS RenderStart(SCREEN *s)
             }
             R->HasChip = FALSE;
         }
+        if (R->HasChip && !StartDepth(R))
+            R->HasChip = FALSE;
         if (!R->HasChip) {
             HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
 
@@ -2409,6 +2517,8 @@ static NTSTATUS RenderStart(SCREEN *s)
     SimSpeed(R);
     if (!R->HasChip)
         (VOID)DrawTrial(R->Upload, R->UploadPa, R->Words, TrialRun, R, &R->Trial);
+    if (!R->HasChip)
+        (VOID)StartDepth(R);
 #endif
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     for (i = 0; i < THREADS; i++) {

@@ -15,6 +15,7 @@
 #endif
 #include "draw.h"
 #include "../common/a3xx.h"
+#include "tile_gen.h"
 
 /* ---- programs ---- */
 
@@ -194,6 +195,7 @@ BOOLEAN DrawReadCode(const ULONGLONG *Code, ULONG Bytes, BOOLEAN Pixel, DRAW_COD
 #define I_ A3XX_TEX_ONE
 #define SW(x, y, z, w) (A3_TEX_CONST0_SWIZ_X(x) | A3_TEX_CONST0_SWIZ_Y(y) | A3_TEX_CONST0_SWIZ_Z(z) | A3_TEX_CONST0_SWIZ_W(w))
 #define NO 0xFF
+#define RAW_88 0x38385752u              /* no format of Direct3D */
 
 /* fd3_format.c; Out = what the pixel program writes (fd3_fs_output_format) */
 static const struct {
@@ -217,6 +219,7 @@ static const struct {
     {34, 4, 1, TFMT_16_16_UNORM, RB_R16G16_UNORM, A3_WZYX, RB_R16G16_UNORM, SW(X_, Y_, I_, I_)},        /* G16R16 */
     {112, 4, 1, TFMT_16_16_FLOAT, RB_R16G16_FLOAT, A3_WZYX, RB_R16G16B16A16_FLOAT, SW(X_, Y_, I_, I_)}, /* G16R16F */
     {113, 8, 1, TFMT_16_16_16_16_FLOAT, RB_R16G16B16A16_FLOAT, A3_WZYX, RB_R16G16B16A16_FLOAT, SW(X_, Y_, Z_, W_)}, /* A16B16G16R16F */
+    {RAW_88, 2, 1, TFMT_8_8_UNORM, RB_R8G8_UNORM, A3_WZYX, RB_R8G8_UNORM, SW(X_, Y_, I_, I_)},          /* two bytes as they are */
     {0x31545844, 8, 4, TFMT_DXT1, NO, 0, 0, SW(X_, Y_, Z_, W_)},
     {0x32545844, 16, 4, TFMT_DXT3, NO, 0, 0, SW(X_, Y_, Z_, W_)},       /* DXT2 is stored like DXT3, 4 like 5 */
     {0x33545844, 16, 4, TFMT_DXT3, NO, 0, 0, SW(X_, Y_, Z_, W_)},
@@ -266,6 +269,16 @@ ULONGLONG DrawTargetEnd(const T550_CMD_DRAW_DATA *D)
         (D->Offset & 127) != 0)
         return 0;
     return D->Offset + (ULONGLONG)D->Pitch * D->Height;
+}
+
+ULONGLONG DrawDepthEnd(const T550_CMD_DRAW_DATA *D)
+{
+    const ULONG unit = T550_DEPTH_BYTES(D->ZFormat);
+
+    if (unit == 0 || D->ZPitch < T550_PITCH(D->Width * unit, unit) || D->ZPitch > 0x20000 || (D->ZPitch & (T550_PITCH_UNIT(unit) - 1)) != 0 ||
+        (D->ZOffset & 255) != 0)
+        return 0;
+    return D->ZOffset + (ULONGLONG)D->ZPitch * D->Height;
 }
 
 ULONGLONG DrawTextureEnd(const T550_TEXTURE *T)
@@ -689,35 +702,74 @@ static ULONG *Corners(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *It
     return One(o, REG_VFD_VS_THREADING_THRESHOLD, A3_VFD_VS_THREADING_THRESHOLD_REGID_THRESHOLD(15) | A3_VFD_VS_THREADING_THRESHOLD_REGID_VTXCNT(UNUSED));
 }
 
+/* does the job need the depth buffer? */
+BOOLEAN DrawDepth(const T550_CMD_DRAW_DATA *D)
+{
+    return D->ZFormat != 0 && ((D->DepthControl & (A3_RB_DEPTH_CONTROL_Z_TEST_ENABLE | A3_RB_DEPTH_CONTROL_Z_WRITE_ENABLE)) != 0 ||
+                               (D->ZFormat == 75 && (D->StencilControl & A3_RB_STENCIL_CONTROL_STENCIL_ENABLE) != 0));
+}
+
+/* emit_mrt. Tiled: in the chip's own small memory; Base is a place there and Pitch the length of a tile's line */
+static ULONG *Surface(ULONG *o, ULONG Fmt, ULONG Srgb, BOOLEAN Tiled, ULONG Pitch, ULONG Base)
+{
+    ULONG i;
+
+    for (i = 0; i < 4; i++) {
+        o = Two(o, REG_RB_MRT0_BUF_INFO + 4 * i, i != 0 ? 0 : A3_RB_MRT0_BUF_INFO_COLOR_FORMAT(g_Fmt[Fmt].Color) | A3_RB_MRT0_BUF_INFO_COLOR_TILE_MODE(Tiled ? A3_TILE_32X32 : A3_LINEAR) |
+                A3_RB_MRT0_BUF_INFO_COLOR_BUF_PITCH(Pitch) | A3_RB_MRT0_BUF_INFO_COLOR_SWAP(g_Fmt[Fmt].Swap) | (Srgb ? A3_RB_MRT0_BUF_INFO_COLOR_SRGB : 0),
+                i != 0 ? 0 : A3_RB_MRT0_BUF_BASE_COLOR_BUF_BASE(Base));
+        o = One(o, REG_SP_FS_IMAGE_OUTPUT0_REG + i, i != 0 ? 0 : A3_SP_FS_IMAGE_OUTPUT0_REG_MRTFORMAT(Srgb ? RB_R16G16B16A16_FLOAT : g_Fmt[Fmt].Out));
+    }
+    return o;
+}
+
+static ULONG *State(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex, ULONG BinW);
+
 ULONG DrawWords(ULONG *Out, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, ULONG Target, const ULONG *Tex)
+{
+    ULONG *o = Out;
+
+    /* fd3_emit_sysmem_prep: straight into memory, not through the small memory on the chip */
+    o = One(o, REG_RB_FRAME_BUFFER_DIMENSION, A3_RB_FRAME_BUFFER_DIMENSION_WIDTH(D->Width) | A3_RB_FRAME_BUFFER_DIMENSION_HEIGHT(D->Height));
+    o = Surface(o, Format(D->Format), D->Srgb, FALSE, D->Pitch, Target + D->Offset);
+    o = One(o, REG_RB_WINDOW_OFFSET, 0);
+    o = Two(o, REG_GRAS_SC_SCREEN_SCISSOR_TL, 0, A3_GRAS_SC_SCREEN_SCISSOR_BR_X(D->Width - 1) | A3_GRAS_SC_SCREEN_SCISSOR_BR_Y(D->Height - 1));
+    o = One(o, REG_RB_MODE_CONTROL, A3_RB_MODE_CONTROL_RENDER_MODE(RB_RENDERING_PASS) | A3_RB_MODE_CONTROL_GMEM_BYPASS | A3_RB_MODE_CONTROL_MARB_CACHE_SPLIT_MODE |
+            A3_RB_MODE_CONTROL_MRT(0));
+    return (ULONG)(State(o, D, Items, Tex, 0) - Out);
+}
+
+/* the empty draw for this version of the chip, then the real one (draw_impl, fd_draw) */
+static ULONG *Kick(ULONG *o, ULONG Prim, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items)
+{
+    o = DrawInit(o, DI_PT_POINTLIST_PSIZE, DI_SRC_SEL_AUTO_INDEX, 0, A3_USE_VISIBILITY, 0, 3);
+    o = One(o, REG_HLSQ_CONST_VSPRESV_RANGE_REG, 0);
+    if (D->IndexItem == T550_NO_ITEM)
+        return DrawInit(o, Prim, DI_SRC_SEL_AUTO_INDEX, 0, A3_IGNORE_VISIBILITY, D->Count, 3);
+    o = DrawInit(o, Prim, DI_SRC_SEL_DMA, D->IndexBytes == 4 ? INDEX_SIZE_32_BIT : INDEX_SIZE_16_BIT, A3_IGNORE_VISIBILITY, D->Count, 5);
+    *o++ = Items[D->IndexItem].Pa + D->IndexOffset;
+    *o++ = D->Count * D->IndexBytes;
+    return o;
+}
+
+/* fd3_emit_state and the drawing itself. BinW: width of a tile in the small memory, 0 = straight into memory: there the chip has no depth test */
+static ULONG *State(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex, ULONG BinW)
 {
     static const UCHAR prim[7] = {0, DI_PT_POINTLIST, DI_PT_LINELIST, DI_PT_LINESTRIP, DI_PT_TRILIST, DI_PT_TRISTRIP, DI_PT_TRIFAN};     /* by D3DPRIMITIVETYPE */
     const ULONG        fmt = Format(D->Format), values = LinkValues(D);
     const DRAW_ITEM   *vs = &Items[D->VsCode], *ps = &Items[D->PsCode];
     const BOOLEAN      isfloat = g_Fmt[fmt].Color == RB_R16G16_FLOAT || g_Fmt[fmt].Color == RB_R16G16B16A16_FLOAT, sized = D->PointReg != T550_NO_REG;
-    ULONG             *o = Out, i;
+    const BOOLEAN      depth = BinW != 0 && DrawDepth(D), stencil = depth && D->ZFormat == 75 && (D->StencilControl & A3_RB_STENCIL_CONTROL_STENCIL_ENABLE) != 0;
+    ULONG              i;
 
-    /* fd3_emit_sysmem_prep: straight into memory, not through the small memory on the chip */
-    o = One(o, REG_RB_FRAME_BUFFER_DIMENSION, A3_RB_FRAME_BUFFER_DIMENSION_WIDTH(D->Width) | A3_RB_FRAME_BUFFER_DIMENSION_HEIGHT(D->Height));
-    for (i = 0; i < 4; i++) {
-        o = Two(o, REG_RB_MRT0_BUF_INFO + 4 * i, i != 0 ? 0 : A3_RB_MRT0_BUF_INFO_COLOR_FORMAT(g_Fmt[fmt].Color) | A3_RB_MRT0_BUF_INFO_COLOR_TILE_MODE(A3_LINEAR) |
-                A3_RB_MRT0_BUF_INFO_COLOR_BUF_PITCH(D->Pitch) | A3_RB_MRT0_BUF_INFO_COLOR_SWAP(g_Fmt[fmt].Swap) | (D->Srgb ? A3_RB_MRT0_BUF_INFO_COLOR_SRGB : 0),
-                i != 0 ? 0 : A3_RB_MRT0_BUF_BASE_COLOR_BUF_BASE(Target + D->Offset));
-        o = One(o, REG_SP_FS_IMAGE_OUTPUT0_REG + i, i != 0 ? 0 : A3_SP_FS_IMAGE_OUTPUT0_REG_MRTFORMAT(D->Srgb ? RB_R16G16B16A16_FLOAT : g_Fmt[fmt].Out));
-    }
-    o = One(o, REG_RB_WINDOW_OFFSET, 0);
-    o = Two(o, REG_GRAS_SC_SCREEN_SCISSOR_TL, 0, A3_GRAS_SC_SCREEN_SCISSOR_BR_X(D->Width - 1) | A3_GRAS_SC_SCREEN_SCISSOR_BR_Y(D->Height - 1));
-    o = One(o, REG_RB_MODE_CONTROL, A3_RB_MODE_CONTROL_RENDER_MODE(RB_RENDERING_PASS) | A3_RB_MODE_CONTROL_GMEM_BYPASS | A3_RB_MODE_CONTROL_MARB_CACHE_SPLIT_MODE |
-            A3_RB_MODE_CONTROL_MRT(0));
-
-    /* fd3_emit_state */
     o = One(o, REG_RB_MSAA_CONTROL, A3_RB_MSAA_CONTROL_DISABLE | A3_RB_MSAA_CONTROL_SAMPLES(A3_MSAA_ONE) | A3_RB_MSAA_CONTROL_SAMPLE_MASK(0xFFFF));
-    o = One(o, REG_RB_RENDER_CONTROL, A3_RB_RENDER_CONTROL_BIN_WIDTH((D->Width + 31) & ~31u) |
+    o = One(o, REG_RB_RENDER_CONTROL, (BinW ? A3_RB_RENDER_CONTROL_ENABLE_GMEM | A3_RB_RENDER_CONTROL_BIN_WIDTH(BinW) : A3_RB_RENDER_CONTROL_BIN_WIDTH((D->Width + 31) & ~31u)) |
             (D->RenderControl & (A3_RB_RENDER_CONTROL_ALPHA_TEST | A3_RB_RENDER_CONTROL_ALPHA_TEST_FUNC_MASK)));
     o = One(o, REG_RB_ALPHA_REF, D->AlphaRef & (A3_RB_ALPHA_REF_UINT_MASK | A3_RB_ALPHA_REF_FLOAT_MASK));
-    o = One(o, REG_RB_STENCIL_CONTROL, 0);
-    o = Zeros(o, REG_RB_STENCILREFMASK, 2);
-    o = One(o, REG_RB_DEPTH_CONTROL, A3_RB_DEPTH_CONTROL_ZFUNC(FUNC_NEVER) |
+    o = One(o, REG_RB_STENCIL_CONTROL, stencil ? D->StencilControl : 0);
+    o = Two(o, REG_RB_STENCILREFMASK, stencil ? 0xFF000000 | D->StencilMask[0] : 0, stencil ? 0xFF000000 | D->StencilMask[1] : 0);
+    o = One(o, REG_RB_DEPTH_CONTROL, (depth ? D->DepthControl & (A3_RB_DEPTH_CONTROL_Z_TEST_ENABLE | A3_RB_DEPTH_CONTROL_Z_WRITE_ENABLE | A3_RB_DEPTH_CONTROL_Z_READ_ENABLE |
+                                                                 A3_RB_DEPTH_CONTROL_ZFUNC_MASK) : A3_RB_DEPTH_CONTROL_ZFUNC(FUNC_NEVER)) |
             (ps->Code.Kills || (D->RenderControl & A3_RB_RENDER_CONTROL_ALPHA_TEST) ? A3_RB_DEPTH_CONTROL_EARLY_Z_DISABLE : 0));
     o = One(o, REG_GRAS_SU_MODE_CONTROL, A3_GRAS_SU_MODE_CONTROL_LINEHALFWIDTH(2) |      /* half a pixel, two bits after the point */
             (D->SuMode & (A3_GRAS_SU_MODE_CONTROL_CULL_FRONT | A3_GRAS_SU_MODE_CONTROL_CULL_BACK | A3_GRAS_SU_MODE_CONTROL_FRONT_CW | A3_GRAS_SU_MODE_CONTROL_POLY_OFFSET)));
@@ -763,7 +815,6 @@ ULONG DrawWords(ULONG *Out, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items,
     }
     o = Corners(o, D, Items);
 
-    /* draw_impl and fd_draw, with the empty draw for this version of the chip */
     o = One(o, REG_PC_VERTEX_REUSE_BLOCK_CNTL, 0xB);
     *o++ = P0(REG_VFD_INDEX_MIN, 4);
     *o++ = 0;
@@ -771,15 +822,320 @@ ULONG DrawWords(ULONG *Out, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items,
     *o++ = 0;
     *o++ = 0;
     o = One(o, REG_PC_RESTART_INDEX, 0xFFFFFFFF);
-    o = DrawInit(o, DI_PT_POINTLIST_PSIZE, DI_SRC_SEL_AUTO_INDEX, 0, A3_USE_VISIBILITY, 0, 3);
-    o = One(o, REG_HLSQ_CONST_VSPRESV_RANGE_REG, 0);
-    i = D->Prim == 1 && sized ? DI_PT_POINTLIST_PSIZE : prim[D->Prim];
-    if (D->IndexItem == T550_NO_ITEM) {
-        o = DrawInit(o, i, DI_SRC_SEL_AUTO_INDEX, 0, A3_IGNORE_VISIBILITY, D->Count, 3);
-    } else {
-        o = DrawInit(o, i, DI_SRC_SEL_DMA, D->IndexBytes == 4 ? INDEX_SIZE_32_BIT : INDEX_SIZE_16_BIT, A3_IGNORE_VISIBILITY, D->Count, 5);
-        *o++ = Items[D->IndexItem].Pa + D->IndexOffset;
-        *o++ = D->Count * D->IndexBytes;
+    return Kick(o, D->Prim == 1 && sized ? DI_PT_POINTLIST_PSIZE : prim[D->Prim], D, Items);
+}
+
+/* ---- depth: through the chip's own small memory (fd3_gmem.c) ---- */
+
+#define SMALL_MEMORY    0x20000         /* 128 KB: a306 */
+#define SMALL_ALIGN     0x4000
+
+/* N / 2 as a floating point number; 0 < N < 2^24. The kernel part does without floating point */
+static ULONG HalfOf(ULONG N)
+{
+    const ULONG k = Log2(N);
+
+    return N == 0 ? 0 : (126 + k) << 23 | (N << (23 - k) & 0x7FFFFF);
+}
+
+#define F_ONE   0x3F800000u
+#define F_MINUS 0xBF800000u
+
+BOOLEAN DrawOwn(volatile UCHAR *Mem, ULONG Pa, DRAW_ITEM *Own)
+{
+    static const DECLSPEC_ALIGN(16) ULONG zero[4] = {0};
+    static const DECLSPEC_ALIGN(16) ULONG quad[32] = {                  /* place, then place in the texture */
+        F_MINUS, F_MINUS, 0, F_ONE, 0, 0, 0, 0,             F_ONE, F_MINUS, 0, F_ONE, F_ONE, 0, 0, 0,
+        F_MINUS, F_ONE, 0, F_ONE, 0, F_ONE, 0, 0,           F_ONE, F_ONE, 0, F_ONE, F_ONE, F_ONE, 0, 0};
+    static const DECLSPEC_ALIGN(16) ULONG rect[16] = {                  /* a rectangle by two corners */
+        F_MINUS, F_ONE, F_ONE, F_ONE, 0, 0, 0, 0,           F_ONE, F_MINUS, F_ONE, F_ONE, 0, 0, 0, 0};
+    static const struct { const ULONG *Data; ULONG Bytes; BOOLEAN IsCode, Pixel; } own[TILE_OWN] = {
+        {s_TileVs, sizeof(s_TileVs), TRUE, FALSE}, {s_TileCopy, sizeof(s_TileCopy), TRUE, TRUE}, {s_TileFill, sizeof(s_TileFill), TRUE, TRUE},
+        {zero, sizeof(zero), FALSE, FALSE}, {quad, sizeof(quad), FALSE, FALSE}, {rect, sizeof(rect), FALSE, FALSE}};
+    ULONG i, k, at = 0;
+
+    for (i = 0; i < TILE_OWN; i++) {
+        volatile ULONG *to = (volatile ULONG *)(Mem + at);
+
+        if (at + own[i].Bytes > TILE_OWN_BYTES)
+            return FALSE;
+        for (k = 0; k < own[i].Bytes / 4; k++)
+            to[k] = own[i].Data[k];
+        Own[i].Data = (const UCHAR *)own[i].Data;
+        Own[i].Bytes = own[i].Bytes;
+        Own[i].Pa = Pa + at;
+        Own[i].IsCode = own[i].IsCode;
+        if (own[i].IsCode && !DrawReadCode((const ULONGLONG *)own[i].Data, own[i].Bytes, own[i].Pixel, &Own[i].Code))
+            return FALSE;
+        at = (at + own[i].Bytes + 255) & ~255u;
     }
+    return TRUE;
+}
+
+BOOLEAN DrawTilesFor(DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, ULONG Target, ULONG Depth, const DRAW_ITEM *Own)
+{
+    const ULONG c = g_Fmt[Format(D->Format)].Unit, z = T550_DEPTH_BYTES(D->ZFormat);
+    ULONG       w, h, best = ~0u;
+
+    if (z == 0)
+        return FALSE;
+    RtlZeroMemory(T, sizeof(*T));
+    T->Own = Own;
+    T->Format = D->Format;
+    T->Srgb = D->Srgb != 0;
+    T->Width = D->Width;
+    T->Height = D->Height;
+    T->Pitch = D->Pitch;
+    T->Pa = Target + D->Offset;
+    T->ZFormat = D->ZFormat;
+    T->ZPitch = D->ZPitch;
+    T->ZPa = Depth + D->ZOffset;
+    T->Box.Left = T->Box.Top = SIZE_LIMIT;
+    /* the size of tile that needs the fewest; both sides are multiples of 32 */
+    for (w = 32; w <= 512; w += 32) {
+        for (h = 32; h <= 512; h += 32) {
+            const ULONG base = (w * h * c + SMALL_ALIGN - 1) & ~(SMALL_ALIGN - 1), n = ((D->Width + w - 1) / w) * ((D->Height + h - 1) / h);
+
+            if (base + w * h * z > SMALL_MEMORY || n >= best)
+                continue;
+            best = n;
+            T->BinW = w;
+            T->BinH = h;
+            T->ZBase = base;
+        }
+    }
+    return TRUE;
+}
+
+BOOLEAN DrawTilesSame(const DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, ULONG Target, ULONG Depth)
+{
+    return Target + D->Offset == T->Pa && D->Format == T->Format && (D->Srgb != 0) == (T->Srgb != 0) && D->Width == T->Width && D->Height == T->Height &&
+           D->Pitch == T->Pitch && (!DrawDepth(D) || (Depth + D->ZOffset == T->ZPa && D->ZFormat == T->ZFormat && D->ZPitch == T->ZPitch));
+}
+
+/* a job of the driver itself, over the whole picture */
+VOID DrawOwnJob(T550_CMD_DRAW_DATA *D, ULONG Width, ULONG Height, ULONG Fmt, ULONG Ps, ULONG Corners, ULONG Count, const DRAW_ITEM *Own)
+{
+    ULONG i;
+
+    RtlZeroMemory(D, sizeof(*D));
+    D->Prim = 5;
+    D->Count = D->Vertices = Count;
+    D->IndexItem = T550_NO_ITEM;
+    D->PsCode = (USHORT)Ps;
+    D->VsConst = T550_NO_ITEM;
+    D->PsConst = 3;
+    D->PsConsts = Own[Ps].Code.Consts;
+    D->Format = Fmt;
+    D->Width = Width;
+    D->Height = Height;
+    D->Clip.Right = (int)Width;
+    D->Clip.Bottom = (int)Height;
+    D->SuMode = A3_GRAS_SU_MODE_CONTROL_FRONT_CW;
+    D->Blend = A3_RB_MRT0_CONTROL_COMPONENT_ENABLE(15);
+    D->BlendControl = A3_RB_MRT0_BLEND_CONTROL_RGB_SRC_FACTOR(FACTOR_ONE) | A3_RB_MRT0_BLEND_CONTROL_ALPHA_SRC_FACTOR(FACTOR_ONE);
+    D->PointSize = 16;
+    D->View[0] = HalfOf(Width - 1);  /* the corners lie on the edges of the pixels, the chip counts from their centres */
+    D->View[1] = HalfOf(Width);
+    D->View[2] = HalfOf(Height - 1);
+    D->View[3] = HalfOf(Height);
+    D->View[5] = F_ONE;
+    D->Position = TILE_POS_OUT;
+    D->PointReg = T550_NO_REG;
+    D->Streams = 2;
+    for (i = 0; i < 2; i++) {
+        D->Stream[i].Item = (USHORT)Corners;
+        D->Stream[i].Stride = 32;
+        D->Stream[i].Offset = 16 * i;
+        D->Stream[i].Type = 3;          /* four floating point numbers */
+        D->Stream[i].Reg = i ? TILE_UV_IN : TILE_POS_IN;
+    }
+}
+
+/* the format that moves all bits of a picture unchanged */
+static ULONG Plain(ULONG F)
+{
+    return F == 22 ? 21 : F == 33 || F == 75 || F == 77 ? 32 : F == 51 || F == 80 ? RAW_88 : F;
+}
+
+ULONG DrawTilesHead(ULONG *Out, const DRAW_TILES *T)
+{
+    ULONG      *o = Out;
+    const ULONG f = Format(T->Format);
+
+    o = Two(o, REG_RB_DEPTH_INFO, A3_RB_DEPTH_INFO_DEPTH_BASE(T->ZBase) | A3_RB_DEPTH_INFO_DEPTH_FORMAT(T->ZFormat == 80 ? A3_DEPTHX_16 : A3_DEPTHX_24_8),
+            T->BinW * T550_DEPTH_BYTES(T->ZFormat) >> 3);
+    o = Two(o, REG_RB_STENCIL_INFO, 0, 0);
+    o = Surface(o, f, T->Srgb, TRUE, T->BinW * g_Fmt[f].Unit, 0);
     return (ULONG)(o - Out);
+}
+
+ULONG DrawTilesJob(ULONG *Out, DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex)
+{
+    T->Box.Left = min(T->Box.Left, D->Clip.Left);
+    T->Box.Top = min(T->Box.Top, D->Clip.Top);
+    T->Box.Right = max(T->Box.Right, D->Clip.Right);
+    T->Box.Bottom = max(T->Box.Bottom, D->Clip.Bottom);
+    if ((D->Blend & A3_RB_MRT0_CONTROL_COMPONENT_ENABLE_MASK) != 0)
+        T->Color = TRUE;
+    return (ULONG)(State(Out, D, Items, Tex, T->BinW) - Out);
+}
+
+/* the whole picture as a texture onto itself; of it only the tile gets through. The depth buffer goes in as if it were a picture (fd3_emit_tile_mem2gmem) */
+ULONG DrawTilesLoad(ULONG *Out, const DRAW_TILES *T, BOOLEAN Depth)
+{
+    struct { T550_CMD_DRAW_DATA D; T550_TEXTURE T; } q;
+    const ULONG plain = Plain(Depth ? T->ZFormat : T->Format), f = Format(plain), pa = Depth ? T->ZPa : T->Pa;
+    ULONG      *o = Out;
+
+    DrawOwnJob(&q.D, T->Width, T->Height, plain, 1, 4, 4, T->Own);
+    q.D.Color = TILE_COPY_COLOR;
+    q.D.Links = 1;
+    q.D.Link[0].Reg = TILE_UV_OUT;
+    q.D.Link[0].Mask = 3;
+    q.D.Textures = 1;
+    RtlZeroMemory(&q.T, sizeof(q.T));
+    q.T.Format = plain;
+    q.T.Width = T->Width;
+    q.T.Height = T->Height;
+    q.T.Pitch = Depth ? T->ZPitch : T->Pitch;
+    q.T.Levels = 1;
+    q.T.Samp0 = A3_TEX_SAMP0_WRAP_S(A3XX_TEX_CLAMP_TO_EDGE) | A3_TEX_SAMP0_WRAP_T(A3XX_TEX_CLAMP_TO_EDGE) | A3_TEX_SAMP0_WRAP_R(A3XX_TEX_CLAMP_TO_EDGE);
+    q.T.Samp1 = A3_TEX_SAMP1_MAX_LOD(8);
+    o = Two(o, REG_RB_DEPTH_INFO, 0, 0);
+    o = Surface(o, f, 0, TRUE, T->BinW * g_Fmt[f].Unit, Depth ? T->ZBase : 0);
+    return (ULONG)(State(o, &q.D, T->Own, &pa, T->BinW) - Out);
+}
+
+static ULONG *Save(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_TILES *T, ULONG Mode, ULONG Small, ULONG Pa, ULONG Pitch, ULONG F)
+{
+    *o++ = P0(REG_RB_COPY_CONTROL, 4);
+    *o++ = A3_RB_COPY_CONTROL_MSAA_RESOLVE(A3_MSAA_ONE) | A3_RB_COPY_CONTROL_MODE(Mode) | A3_RB_COPY_CONTROL_GMEM_BASE(Small);
+    *o++ = A3_RB_COPY_DEST_BASE_BASE(Pa);
+    *o++ = A3_RB_COPY_DEST_PITCH_PITCH(Pitch);
+    *o++ = A3_RB_COPY_DEST_INFO_TILE(A3_LINEAR) | A3_RB_COPY_DEST_INFO_FORMAT(g_Fmt[F].Color) | A3_RB_COPY_DEST_INFO_COMPONENT_ENABLE(15) | A3_RB_COPY_DEST_INFO_SWAP(g_Fmt[F].Swap);
+    return Kick(o, DI_PT_RECTLIST, D, T->Own);
+}
+
+/* fd3_emit_tile_gmem2mem */
+ULONG DrawTilesSave(ULONG *Out, const DRAW_TILES *T)
+{
+    const ULONG        keep = A3_RB_STENCIL_CONTROL_FUNC(FUNC_NEVER) | A3_RB_STENCIL_CONTROL_FAIL(A3_STENCIL_KEEP) | A3_RB_STENCIL_CONTROL_ZPASS(A3_STENCIL_KEEP) |
+                              A3_RB_STENCIL_CONTROL_ZFAIL(A3_STENCIL_KEEP) | A3_RB_STENCIL_CONTROL_FUNC_BF(FUNC_NEVER) | A3_RB_STENCIL_CONTROL_FAIL_BF(A3_STENCIL_KEEP) |
+                              A3_RB_STENCIL_CONTROL_ZPASS_BF(A3_STENCIL_KEEP) | A3_RB_STENCIL_CONTROL_ZFAIL_BF(A3_STENCIL_KEEP);
+    const ULONG        mask = 0xFF000000 | A3_RB_STENCILREFMASK_STENCILWRITEMASK(0xFF);
+    T550_CMD_DRAW_DATA d;
+    ULONG             *o = Out, i;
+
+    DrawOwnJob(&d, T->Width, T->Height, T->Format, 2, 5, 2, T->Own);
+    d.Color = TILE_FILL_COLOR;
+    d.View[3] |= 0x80000000;            /* y upwards */
+    o = One(o, REG_RB_DEPTH_CONTROL, A3_RB_DEPTH_CONTROL_ZFUNC(FUNC_NEVER));
+    o = One(o, REG_RB_STENCIL_CONTROL, keep);
+    o = Two(o, REG_RB_STENCILREFMASK, mask, mask);
+    o = One(o, REG_GRAS_SU_MODE_CONTROL, A3_GRAS_SU_MODE_CONTROL_LINEHALFWIDTH(0));
+    o = One(o, REG_GRAS_CL_CLIP_CNTL, 0);
+    o = Cmd(o, CP_WAIT_FOR_IDLE, 0);
+    *o++ = P0(REG_GRAS_CL_VPORT_XOFFSET, 6);
+    for (i = 0; i < 6; i++)
+        *o++ = d.View[i];
+    o = One(o, REG_RB_MODE_CONTROL, A3_RB_MODE_CONTROL_RENDER_MODE(RB_RESOLVE_PASS) | A3_RB_MODE_CONTROL_MARB_CACHE_SPLIT_MODE | A3_RB_MODE_CONTROL_MRT(0));
+    o = One(o, REG_RB_RENDER_CONTROL, A3_RB_RENDER_CONTROL_DISABLE_COLOR_PIPE | A3_RB_RENDER_CONTROL_ENABLE_GMEM | A3_RB_RENDER_CONTROL_ALPHA_TEST_FUNC(FUNC_NEVER) |
+            A3_RB_RENDER_CONTROL_BIN_WIDTH(T->BinW));
+    o = One(o, REG_GRAS_SC_CONTROL, A3_GRAS_SC_CONTROL_RENDER_MODE(RB_RESOLVE_PASS) | A3_GRAS_SC_CONTROL_MSAA_SAMPLES(A3_MSAA_ONE) | A3_GRAS_SC_CONTROL_RASTER_MODE(1));
+    o = One(o, REG_PC_PRIM_VTX_CNTL, A3_PC_PRIM_VTX_CNTL_STRIDE_IN_VPC(0) | A3_PC_PRIM_VTX_CNTL_POLYMODE_FRONT_PTYPE(A3_PC_DRAW_TRIANGLES) |
+            A3_PC_PRIM_VTX_CNTL_POLYMODE_BACK_PTYPE(A3_PC_DRAW_TRIANGLES) | A3_PC_PRIM_VTX_CNTL_PROVOKING_VTX_LAST);
+    o = Two(o, REG_GRAS_SC_WINDOW_SCISSOR_TL, 0, A3_GRAS_SC_WINDOW_SCISSOR_BR_X(T->Width - 1) | A3_GRAS_SC_WINDOW_SCISSOR_BR_Y(T->Height - 1));
+    *o++ = P0(REG_VFD_INDEX_MIN, 4);
+    *o++ = 0;
+    *o++ = 2;
+    *o++ = 0;
+    *o++ = 0;
+    o = Programs(o, &d, &T->Own[0], &T->Own[2]);
+    o = Cmd(o, CP_EVENT_WRITE, EV_HLSQ_FLUSH);
+    o = Cmd(o, CP_WAIT_FOR_IDLE, 0);
+    o = Load(o, A3_SB_FRAG_SHADER, A3_ST_CONSTANTS, d.PsConsts * 2, T->Own[3].Pa);
+    o = Corners(o, &d, T->Own);
+    o = Save(o, &d, T, RB_COPY_DEPTH_STENCIL, T->ZBase, T->ZPa, T->ZPitch, Format(Plain(T->ZFormat)));
+    if (T->Color)
+        o = Save(o, &d, T, RB_COPY_RESOLVE, 0, T->Pa, T->Pitch, Format(T->Format));
+    o = One(o, REG_RB_MODE_CONTROL, A3_RB_MODE_CONTROL_RENDER_MODE(RB_RENDERING_PASS) | A3_RB_MODE_CONTROL_MARB_CACHE_SPLIT_MODE | A3_RB_MODE_CONTROL_MRT(0));
+    o = One(o, REG_GRAS_SC_CONTROL, A3_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) | A3_GRAS_SC_CONTROL_MSAA_SAMPLES(A3_MSAA_ONE) | A3_GRAS_SC_CONTROL_RASTER_MODE(0));
+    return (ULONG)(o - Out);
+}
+
+/* fd3_emit_tile_init */
+ULONG DrawTilesBegin(ULONG *Out, const DRAW_TILES *T)
+{
+    ULONG *o = Out;
+
+    o = One(o, REG_VSC_BIN_SIZE, A3_VSC_BIN_SIZE_WIDTH(T->BinW) | A3_VSC_BIN_SIZE_HEIGHT(T->BinH));
+    o = Cmd(o, CP_WAIT_FOR_IDLE, 0);
+    o = One(o, REG_RB_FRAME_BUFFER_DIMENSION, A3_RB_FRAME_BUFFER_DIMENSION_WIDTH(T->Width) | A3_RB_FRAME_BUFFER_DIMENSION_HEIGHT(T->Height));
+    return (ULONG)(o - Out);
+}
+
+/* fd3_emit_tile_prep, fd3_emit_tile_renderprep; tiles that no job can change are left out */
+ULONG DrawTilesOne(ULONG *Out, const DRAW_TILES *T, ULONG N, const ULONG *Pa, const ULONG *Words)
+{
+    ULONG *o = Out, i, left, top, across, x1, y1, x2, y2;
+
+    if (T->Box.Left < 0 || T->Box.Top < 0 || T->Box.Left >= T->Box.Right || T->Box.Top >= T->Box.Bottom || (ULONG)T->Box.Right > T->Width || (ULONG)T->Box.Bottom > T->Height)
+        return 0;
+    left = (ULONG)T->Box.Left / T->BinW;
+    top = (ULONG)T->Box.Top / T->BinH;
+    across = ((ULONG)T->Box.Right - 1) / T->BinW + 1 - left;
+    if (N >= across * (((ULONG)T->Box.Bottom - 1) / T->BinH + 1 - top))
+        return 0;
+    x1 = (left + N % across) * T->BinW;
+    y1 = (top + N / across) * T->BinH;
+    x2 = min(x1 + T->BinW, T->Width) - 1;
+    y2 = min(y1 + T->BinH, T->Height) - 1;
+    o = One(o, REG_RB_MODE_CONTROL, A3_RB_MODE_CONTROL_RENDER_MODE(RB_RENDERING_PASS) | A3_RB_MODE_CONTROL_MARB_CACHE_SPLIT_MODE | A3_RB_MODE_CONTROL_MRT(0));
+    o = One(o, REG_PC_VSTREAM_CONTROL, 0);
+    *o++ = P3(CP_SET_BIN, 3);
+    *o++ = 0;
+    *o++ = x1 | y1 << 16;
+    *o++ = x2 | y2 << 16;
+    o = One(o, REG_RB_WINDOW_OFFSET, A3_RB_WINDOW_OFFSET_X(x1) | A3_RB_WINDOW_OFFSET_Y(y1));
+    o = Two(o, REG_GRAS_SC_SCREEN_SCISSOR_TL, A3_GRAS_SC_SCREEN_SCISSOR_TL_X(x1) | A3_GRAS_SC_SCREEN_SCISSOR_TL_Y(y1),
+            A3_GRAS_SC_SCREEN_SCISSOR_BR_X(x2) | A3_GRAS_SC_SCREEN_SCISSOR_BR_Y(y2));
+    for (i = 0; i < TILE_LISTS; i++) {
+        if (Words[i] == 0)
+            continue;
+        *o++ = P3(CP_INDIRECT_BUFFER_PFE, 2);
+        *o++ = Pa[i];
+        *o++ = Words[i];
+        *o++ = 0x80000000;              /* OUT_PKT2 */
+    }
+    o = Cmd(o, CP_WAIT_FOR_IDLE, 0);
+    return (ULONG)(o - Out);
+}
+
+VOID DrawTilesLists(UCHAR *Mem, ULONG Pa, const DRAW_TILES *T, ULONG Drawing, ULONG *ListPa, ULONG *ListWords)
+{
+    C_ASSERT(TILE_LOAD_MAX * 4 <= TILE_LIST_DEPTH - TILE_LIST_COLOR && TILE_LOAD_MAX * 4 <= TILE_LIST_SAVE - TILE_LIST_DEPTH && TILE_SAVE_MAX * 4 <= TILE_LIST_DRAW - TILE_LIST_SAVE);
+    ListPa[0] = Pa + TILE_LIST_COLOR;
+    ListPa[1] = Pa + TILE_LIST_DEPTH;
+    ListPa[2] = Pa + TILE_LIST_DRAW;
+    ListPa[3] = Pa + TILE_LIST_SAVE;
+    ListWords[0] = T->Color ? DrawTilesLoad((ULONG *)(Mem + TILE_LIST_COLOR), T, FALSE) : 0;
+    ListWords[1] = DrawTilesLoad((ULONG *)(Mem + TILE_LIST_DEPTH), T, TRUE);
+    ListWords[2] = Drawing;
+    ListWords[3] = DrawTilesSave((ULONG *)(Mem + TILE_LIST_SAVE), T);
+}
+
+ULONG DrawTilesRing(ULONG *Out, ULONG Room, const DRAW_TILES *T, ULONG *Tile, const ULONG *ListPa, const ULONG *ListWords)
+{
+    ULONG n = DrawBegin(Out), one, some = 0;
+
+    n += DrawTilesBegin(Out + n, T);
+    while (n + TILE_ONE_MAX + 3 <= Room && (one = DrawTilesOne(Out + n, T, *Tile, ListPa, ListWords)) != 0) {
+        n += one;
+        some++;
+        (*Tile)++;
+    }
+    if (some)                           /* later drawing goes straight into memory and has no depth buffer */
+        n = (ULONG)(Two(Out + n, REG_RB_DEPTH_INFO, 0, 0) - Out);
+    return some ? n : 0;
 }

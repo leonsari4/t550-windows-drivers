@@ -5,7 +5,7 @@
  * everything it needs: the corners that are really used, indices, constants and the translated programs. What the
  * jobs of one buffer have in common goes into the buffer only once.
  *
- * Not yet: depth and stencil (drawn as if they were off), volume textures, the colour around a texture (edge instead).
+ * Not yet: volume textures, the colour around a texture (edge instead).
  */
 #define D3D_UMD_INTERFACE_VERSION D3D_UMD_INTERFACE_VERSION_WIN8
 #include <windows.h>
@@ -22,7 +22,8 @@ typedef struct _PLAN {                  /* a drawing job before it goes into the
     T550_CMD_DRAW_DATA D;
     T550_TEXTURE       T[T550_TEXTURES];
     UM_RESOURCE       *Tex[T550_TEXTURES];
-    UM_RESOURCE       *Target;
+    UM_RESOURCE       *Target, *Depth;
+    BOOL               NoColor;         /* there is no picture, only a depth buffer: it stands for the target and no colour is written */
     UM_SHADER         *Vs, *Ps;
     const FLOAT      (*Vc)[4], (*Pc)[4];
 } PLAN;
@@ -181,6 +182,8 @@ VOID UmForget(UM_DEVICE *D, const VOID *Thing)
         D->Index = NULL;
     if (D->Target == Thing)
         D->Target = NULL;
+    if (D->Depth == Thing)
+        D->Depth = NULL;
     if (D->Vs == Thing)
         D->Vs = NULL;
     if (D->Ps == Thing)
@@ -454,6 +457,86 @@ static BOOL SetTarget(PLAN *P, UM_RESOURCE *T, UINT Sub)
     return TRUE;
 }
 
+/* ---- depth and stencil ---- */
+
+static UINT Compare(UINT F)             /* D3DCMPFUNC */
+{
+    return F >= 1 && F <= 8 ? F - 1 : FUNC_ALWAYS;
+}
+
+static UINT StencilOp(UINT O)           /* D3DSTENCILOP: the same order as in the chip */
+{
+    return O >= 1 && O <= 8 ? O - 1 : A3_STENCIL_KEEP;
+}
+
+/* names the depth buffer in the job. Also when the job does not use it: then the kernel part can keep the jobs of a picture together */
+static BOOL UseDepth(PLAN *P, UM_RESOURCE *Z)
+{
+    if (!Z || !Z->Alloc || T550_DEPTH_BYTES(Z->Format) == 0 || Z->Surf[0].Width < P->D.Width || Z->Surf[0].Height < P->D.Height)
+        return FALSE;
+    P->Depth = Z;
+    P->D.ZFormat = Z->Format;
+    P->D.ZOffset = Z->Surf[0].Offset;
+    P->D.ZPitch = Z->Surf[0].Pitch;
+    return TRUE;
+}
+
+static VOID SetDepth(PLAN *P, UM_RESOURCE *Z, const UINT *Rs)
+{
+    T550_CMD_DRAW_DATA *d = &P->D;
+
+    if (!UseDepth(P, Z))
+        return;
+    if (Rs[D3DDDIRS_ZENABLE]) {
+        float slope = AsFloat(Rs[D3DDDIRS_SLOPESCALEDEPTHBIAS]), bias = AsFloat(Rs[D3DDDIRS_DEPTHBIAS]);
+
+        d->DepthControl = A3_RB_DEPTH_CONTROL_Z_TEST_ENABLE | A3_RB_DEPTH_CONTROL_Z_READ_ENABLE | A3_RB_DEPTH_CONTROL_ZFUNC(Compare(Rs[D3DDDIRS_ZFUNC])) |
+                          (Rs[D3DDDIRS_ZWRITEENABLE] ? A3_RB_DEPTH_CONTROL_Z_WRITE_ENABLE : 0);
+        if (d->Prim >= D3DPT_TRIANGLELIST) {
+            if (bias > -1.0f && bias < 1.0f)    /* the chip's own constant would only reach 256 steps: the view has room for all */
+                d->View[4] = AsWord(AsFloat(d->View[4]) + bias);
+            if (slope != 0.0f && slope > -8.0f && slope < 8.0f) {
+                d->SuMode |= A3_GRAS_SU_MODE_CONTROL_POLY_OFFSET;
+                d->PolyOffset[0] = (UINT)(INT)(slope * 1048576.0f) & A3_GRAS_SU_POLY_OFFSET_SCALE_VAL_MASK;
+            }
+        }
+    }
+    if (Rs[D3DDDIRS_STENCILENABLE] && Z->Format == D3DDDIFMT_D24S8) {
+        d->StencilControl = A3_RB_STENCIL_CONTROL_STENCIL_ENABLE | A3_RB_STENCIL_CONTROL_STENCIL_READ | A3_RB_STENCIL_CONTROL_FUNC(Compare(Rs[D3DDDIRS_STENCILFUNC])) |
+                            A3_RB_STENCIL_CONTROL_FAIL(StencilOp(Rs[D3DDDIRS_STENCILFAIL])) | A3_RB_STENCIL_CONTROL_ZPASS(StencilOp(Rs[D3DDDIRS_STENCILPASS])) |
+                            A3_RB_STENCIL_CONTROL_ZFAIL(StencilOp(Rs[D3DDDIRS_STENCILZFAIL]));
+        if (Rs[D3DDDIRS_TWOSIDEDSTENCILMODE])       /* the other side of the triangles: corners against the clock */
+            d->StencilControl |= A3_RB_STENCIL_CONTROL_STENCIL_ENABLE_BF | A3_RB_STENCIL_CONTROL_FUNC_BF(Compare(Rs[D3DDDIRS_CCW_STENCILFUNC])) |
+                                 A3_RB_STENCIL_CONTROL_FAIL_BF(StencilOp(Rs[D3DDDIRS_CCW_STENCILFAIL])) | A3_RB_STENCIL_CONTROL_ZPASS_BF(StencilOp(Rs[D3DDDIRS_CCW_STENCILPASS])) |
+                                 A3_RB_STENCIL_CONTROL_ZFAIL_BF(StencilOp(Rs[D3DDDIRS_CCW_STENCILZFAIL]));
+        d->StencilMask[0] = d->StencilMask[1] = A3_RB_STENCILREFMASK_STENCILREF(Rs[D3DDDIRS_STENCILREF]) | A3_RB_STENCILREFMASK_STENCILMASK(Rs[D3DDDIRS_STENCILMASK]) |
+                                                A3_RB_STENCILREFMASK_STENCILWRITEMASK(Rs[D3DDDIRS_STENCILWRITEMASK]);
+    }
+}
+
+/* only a depth buffer, no picture (shadows): it takes the target's place */
+static BOOL DepthOnly(PLAN *P, UM_RESOURCE *Z)
+{
+    const UINT bytes = Z ? T550_DEPTH_BYTES(Z->Format) : 0;
+
+    if (bytes == 0 || !Z->Alloc)
+        return FALSE;
+    P->Target = Z;
+    P->NoColor = TRUE;
+    P->D.Format = bytes == 4 ? D3DDDIFMT_A8B8G8R8 : D3DDDIFMT_A8L8;
+    P->D.Offset = Z->Surf[0].Offset;
+    P->D.Pitch = Z->Surf[0].Pitch;
+    P->D.Width = Z->Surf[0].Width;
+    P->D.Height = Z->Surf[0].Height;
+    return TRUE;
+}
+
+static VOID SetColorOff(T550_CMD_DRAW_DATA *D)
+{
+    D->Blend = 0;
+    D->BlendControl = A3_RB_MRT0_BLEND_CONTROL_RGB_SRC_FACTOR(FACTOR_ONE) | A3_RB_MRT0_BLEND_CONTROL_ALPHA_SRC_FACTOR(FACTOR_ONE);
+}
+
 /* which values go from the corners to the pixels: in the order in which the pixel program numbers them */
 static VOID SetLinks(PLAN *P, BOOL Flat)
 {
@@ -495,14 +578,15 @@ static BOOL PlanState(UM_DEVICE *D, PLAN *P)
     P->Ps = D->Ps;
     P->Vc = (const FLOAT (*)[4])D->Vc;
     P->Pc = (const FLOAT (*)[4])D->Pc;
-    if (!P->Vs || !P->Ps || !D->Decl || P->Vs->Error || P->Ps->Error || P->Vs->Inputs == 0 || P->Vs->Position == SH_NONE || P->Ps->Color == SH_NONE || !SetTarget(P, D->Target, D->TargetSub))
+    if (!P->Vs || !P->Ps || !D->Decl || P->Vs->Error || P->Ps->Error || P->Vs->Inputs == 0 || P->Vs->Position == SH_NONE || P->Ps->Color == SH_NONE ||
+        !(D->Target ? SetTarget(P, D->Target, D->TargetSub) : DepthOnly(P, D->Depth)))
         return FALSE;
     d->Clip.Right = (int)d->Width;
     d->Clip.Bottom = (int)d->Height;
     if (!Cut(&d->Clip, (LONG)D->View.X, (LONG)D->View.Y, (LONG)(D->View.X + D->View.Width), (LONG)(D->View.Y + D->View.Height)) ||
         (rs[D3DDDIRS_SCISSORTESTENABLE] && !Cut(&d->Clip, D->Scissor.left, D->Scissor.top, D->Scissor.right, D->Scissor.bottom)))
         return FALSE;
-    d->Srgb = rs[D3DDDIRS_SRGBWRITEENABLE] != 0 && D->Target->Bits == 32 && D->Target->Format <= D3DDDIFMT_X8B8G8R8;
+    d->Srgb = !P->NoColor && rs[D3DDDIRS_SRGBWRITEENABLE] != 0 && P->Target->Bits == 32 && P->Target->Format <= D3DDDIFMT_X8B8G8R8;
     d->View[0] = AsWord((float)D->View.X + (float)D->View.Width * 0.5f);        /* Direct3D 9: pixel centres at whole numbers, as in the chip */
     d->View[1] = AsWord((float)D->View.Width * 0.5f);
     d->View[2] = AsWord((float)D->View.Y + (float)D->View.Height * 0.5f);
@@ -518,6 +602,8 @@ static BOOL PlanState(UM_DEVICE *D, PLAN *P)
     d->SuMode = A3_GRAS_SU_MODE_CONTROL_FRONT_CW | (rs[D3DDDIRS_CULLMODE] == D3DCULL_CW ? A3_GRAS_SU_MODE_CONTROL_CULL_FRONT : rs[D3DDDIRS_CULLMODE] == D3DCULL_CCW ? A3_GRAS_SU_MODE_CONTROL_CULL_BACK : 0);
     d->PointSize = 16;                  /* one pixel, four bits after the point */
     SetBlend(d, rs);
+    if (P->NoColor)
+        SetColorOff(d);
     SetLinks(P, rs[D3DDDIRS_SHADEMODE] == D3DSHADE_FLAT);
     for (i = 0; i < 16; i++) {
         UM_RESOURCE *t = D->Tex[i];
@@ -599,7 +685,7 @@ static HRESULT Emit(UM_DEVICE *D, PLAN *P, const SOURCE *Streams, UINT First, co
         if (k == i)
             bytes += (Streams[i].Mem && Streams[i].Stride ? Streams[i].Stride * Corners : 16) + 48;
     }
-    if (!UmRoom(D, bytes, inputs + 6, inputs + 5, P->D.Textures + 1)) {
+    if (!UmRoom(D, bytes, inputs + 6, inputs + 5, P->D.Textures + 2)) {
         Trace("draw: %u bytes do not fit into a buffer\r\n", bytes);
         return S_OK;
     }
@@ -659,6 +745,8 @@ static HRESULT Emit(UM_DEVICE *D, PLAN *P, const SOURCE *Streams, UINT First, co
     P->D.VsConsts = P->Vs->Consts;
     P->D.PsConsts = P->Ps->Consts;
     P->D.Index = UmListed(D, P->Target, TRUE);
+    if (P->Depth)
+        P->D.ZIndex = UmListed(D, P->Depth, TRUE);
     for (i = 0; i < P->D.Textures; i++)
         P->T[i].Index = UmListed(D, P->Tex[i], FALSE);
     c = UmJob(D, T550_CMD_DRAW, (UINT)(sizeof(*c) + P->D.Textures * sizeof(T550_TEXTURE)));
@@ -745,6 +833,7 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
         return S_OK;
     }
     p.D.Prim = C->Prim;
+    SetDepth(&p, D->Depth, D->Rs);
     p.D.PointReg = C->Prim == D3DPT_POINTLIST ? p.Vs->PointSize : T550_NO_REG;
     /* where every input of the vertex program comes from */
     for (i = 0; i < p.Vs->Inputs && i < T550_STREAMS; i++) {
@@ -909,7 +998,12 @@ static const UINT g_QuadCopy[] = {0xFFFF0200, 0x0200001F, 0x80000000, 0xB0030000
 /* ps_2_0: mov oC0, c0 */
 static const UINT g_QuadFill[] = {0xFFFF0200, 0x02000001, 0x800F0800, 0xA0E40000, 0x0000FFFF};
 
-HRESULT UmQuad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From, BOOL Smooth, const UINT *Color)
+typedef struct _ZCLEAR {                /* clear the depth buffer that is set as well */
+    UINT  Flags, Stencil;               /* D3DCLEAR_* */
+    FLOAT Z;
+} ZCLEAR;
+
+static HRESULT Quad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From, BOOL Smooth, const UINT *Color, const ZCLEAR *Clear)
 {
     float v[4][8] = {{0}}, c[1][4];
     UINT rs[256] = {0}, sampler[36] = {0}, i;
@@ -927,8 +1021,19 @@ HRESULT UmQuad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURC
     p.Ps = Color ? D->QuadFill : D->QuadCopy;
     if (!p.Vs || !p.Ps || p.Vs->Error || p.Ps->Error || p.Vs->Inputs != 2)
         return E_FAIL;
-    if (!SetTarget(&p, T, Ts))
+    if (!(T ? SetTarget(&p, T, Ts) : Clear && DepthOnly(&p, D->Depth)))
         return E_NOTIMPL;
+    if (Clear) {
+        if (!UseDepth(&p, D->Depth))
+            return E_NOTIMPL;
+        if (Clear->Flags & D3DCLEAR_ZBUFFER)
+            p.D.DepthControl = A3_RB_DEPTH_CONTROL_Z_TEST_ENABLE | A3_RB_DEPTH_CONTROL_Z_READ_ENABLE | A3_RB_DEPTH_CONTROL_Z_WRITE_ENABLE | A3_RB_DEPTH_CONTROL_ZFUNC(FUNC_ALWAYS);
+        if ((Clear->Flags & D3DCLEAR_STENCIL) && p.D.ZFormat == D3DDDIFMT_D24S8) {
+            p.D.StencilControl = A3_RB_STENCIL_CONTROL_STENCIL_ENABLE | A3_RB_STENCIL_CONTROL_STENCIL_READ | A3_RB_STENCIL_CONTROL_FUNC(FUNC_ALWAYS) |
+                                 A3_RB_STENCIL_CONTROL_FAIL(A3_STENCIL_REPLACE) | A3_RB_STENCIL_CONTROL_ZPASS(A3_STENCIL_REPLACE) | A3_RB_STENCIL_CONTROL_ZFAIL(A3_STENCIL_REPLACE);
+            p.D.StencilMask[0] = p.D.StencilMask[1] = A3_RB_STENCILREFMASK_STENCILREF(Clear->Stencil) | A3_RB_STENCILREFMASK_STENCILMASK(0xFF) | A3_RB_STENCILREFMASK_STENCILWRITEMASK(0xFF);
+        }
+    }
     p.D.Clip.Right = (int)p.D.Width;
     p.D.Clip.Bottom = (int)p.D.Height;
     if (!Cut(&p.D.Clip, To->left, To->top, To->right, To->bottom))
@@ -952,6 +1057,7 @@ HRESULT UmQuad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURC
     for (i = 0; i < 4; i++) {
         v[i][0] = (float)(i & 1 ? To->right : To->left) * 2.0f / (float)p.D.Width - 1.0f;
         v[i][1] = (float)(i & 2 ? To->bottom : To->top) * 2.0f / (float)p.D.Height - 1.0f;
+        v[i][2] = Clear ? (Clear->Z < 0.0f ? 0.0f : Clear->Z > 1.0f ? 1.0f : Clear->Z) : 0.0f;
         v[i][3] = 1.0f;
         if (S && From) {
             v[i][4] = (float)(i & 1 ? From->right : From->left) / (float)S->Surf[Ss].Width;
@@ -964,6 +1070,8 @@ HRESULT UmQuad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURC
     p.D.SuMode = A3_GRAS_SU_MODE_CONTROL_FRONT_CW;
     rs[D3DDDIRS_COLORWRITEENABLE] = 15;
     SetBlend(&p.D, rs);
+    if (p.NoColor || (Clear && !(Clear->Flags & D3DCLEAR_TARGET)))
+        SetColorOff(&p.D);
     SetLinks(&p, FALSE);
     p.D.Streams = 2;
     for (i = 0; i < 2; i++) {
@@ -976,6 +1084,21 @@ HRESULT UmQuad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURC
     }
     p.Ps->ConstBuffer = 0;
     return Emit(D, &p, s, 0, NULL, 4, NULL, 4, 0, 0);
+}
+
+HRESULT UmQuad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From, BOOL Smooth, const UINT *Color)
+{
+    return Quad(D, T, Ts, To, S, Ss, From, Smooth, Color, NULL);
+}
+
+HRESULT UmClear(UM_DEVICE *D, const RECT *To, UINT Flags, UINT Color, FLOAT Z, UINT Stencil)
+{
+    ZCLEAR c;
+
+    c.Flags = Flags;
+    c.Stencil = Stencil;
+    c.Z = Z;
+    return Quad(D, D->Target, D->TargetSub, To, NULL, 0, NULL, FALSE, &Color, &c);
 }
 
 static HRESULT APIENTRY GenerateMips(HANDLE Device, CONST D3DDDIARG_GENERATEMIPSUBLEVELS *A)
@@ -1015,6 +1138,12 @@ VOID UmDrawInit(UM_DEVICE *D)
     D->Rs[D3DDDIRS_CULLMODE] = D3DCULL_CCW;
     D->Rs[D3DDDIRS_SHADEMODE] = D3DSHADE_GOURAUD;
     D->Rs[D3DDDIRS_ALPHAFUNC] = D3DCMP_ALWAYS;
+    D->Rs[D3DDDIRS_ZWRITEENABLE] = TRUE;
+    D->Rs[D3DDDIRS_ZFUNC] = D3DCMP_LESSEQUAL;
+    D->Rs[D3DDDIRS_STENCILFUNC] = D->Rs[D3DDDIRS_CCW_STENCILFUNC] = D3DCMP_ALWAYS;
+    D->Rs[D3DDDIRS_STENCILFAIL] = D->Rs[D3DDDIRS_STENCILZFAIL] = D->Rs[D3DDDIRS_STENCILPASS] = D3DSTENCILOP_KEEP;
+    D->Rs[D3DDDIRS_CCW_STENCILFAIL] = D->Rs[D3DDDIRS_CCW_STENCILZFAIL] = D->Rs[D3DDDIRS_CCW_STENCILPASS] = D3DSTENCILOP_KEEP;
+    D->Rs[D3DDDIRS_STENCILMASK] = D->Rs[D3DDDIRS_STENCILWRITEMASK] = 0xFFFFFFFF;
     D->Rs[D3DDDIRS_BLENDFACTOR] = 0xFFFFFFFF;
     for (i = 0; i < 16; i++) {
         D->Tss[i][D3DDDITSS_ADDRESSU] = D->Tss[i][D3DDDITSS_ADDRESSV] = D->Tss[i][D3DDDITSS_ADDRESSW] = D3DTADDRESS_WRAP;

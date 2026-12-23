@@ -70,7 +70,7 @@ typedef struct _UM_DEVICE {
     UINT                      PatchSize;
     /* state */
     UM_RESOURCE              *Target;
-    HANDLE                    Depth;            /* only for the numbers: no depth test yet */
+    UM_RESOURCE              *Depth;            /* depth buffer, NULL = none */
     UINT                      TargetSub;
     D3DDDIARG_VIEWPORTINFO    View;
     FLOAT                     MinZ, MaxZ;
@@ -116,5 +116,6 @@ VOID    UmDrawFuncs(D3DDDI_DEVICEFUNCS *F);
 VOID    UmDrawEnd(UM_DEVICE *D);
 VOID    UmForget(UM_DEVICE *D, const VOID *Thing);      /* a resource or program that goes away */
 HRESULT UmQuad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From, BOOL Smooth, const UINT *Color);
+HRESULT UmClear(UM_DEVICE *D, const RECT *To, UINT Flags, UINT Color, FLOAT Z, UINT Stencil);      /* D3DCLEAR_*, with the depth buffer that is set */
 
 #endif

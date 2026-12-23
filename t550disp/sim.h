@@ -7,7 +7,9 @@ typedef struct _SIM {
     unsigned int  Samp[16][2], Tex[16][4], Mip[16 * 14];
     unsigned int  Vs[2048], Fs[2048];           /* programs that were loaded */
     float         ConstV[512][4], ConstF[512][4];
-    unsigned int  Draws, Pixels;
+    unsigned int  Draws, Pixels, Tiles;
+    unsigned char Small[0x20000];               /* the chip's own memory; lines one after the other, the real order inside a tile does not matter */
+    int           Depth;                        /* lists inside lists */
     int           Drawn;                        /* since the last flush: textures of that memory are stale */
     unsigned char *(*Mem)(void *Context, unsigned int Pa, unsigned int Bytes);      /* NULL = not allowed */
     void         *Context;

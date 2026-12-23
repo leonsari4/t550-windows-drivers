@@ -16,12 +16,13 @@ GRAS_SC_WINDOW_SCISSOR_BR GRAS_CL_VPORT_XOFFSET RB_Z_CLAMP_MIN HLSQ_CONTROL_0_RE
 HLSQ_VS_CONTROL_REG HLSQ_FS_CONTROL_REG SP_SP_CTRL_REG SP_VS_LENGTH_REG SP_VS_CTRL_REG0 SP_VS_CTRL_REG1 SP_VS_PARAM_REG SP_VS_OUT0_REG SP_VS_VPC_DST0_REG
 SP_VS_OBJ_OFFSET_REG SP_VS_PVT_MEM_PARAM_REG SP_FS_LENGTH_REG SP_FS_CTRL_REG0 SP_FS_CTRL_REG1 SP_FS_OBJ_OFFSET_REG SP_FS_PVT_MEM_PARAM_REG SP_FS_OUTPUT_REG
 SP_FS_MRT0_REG VPC_ATTR VPC_PACK VPC_VARYING_INTERP0_MODE VPC_VARYING_PS_REPL0_MODE SP_FS_FLAT_SHAD_MODE_REG_0 VFD_PERFCOUNTER0_SELECT VFD_FETCH0_INSTR_0
-VFD_DECODE0_INSTR VFD_CONTROL_0 VFD_CONTROL_1 VFD_VS_THREADING_THRESHOLD VFD_INDEX_MIN'''.split()
+VFD_DECODE0_INSTR VFD_CONTROL_0 VFD_CONTROL_1 VFD_VS_THREADING_THRESHOLD VFD_INDEX_MIN
+RB_DEPTH_INFO RB_DEPTH_PITCH RB_STENCIL_INFO RB_STENCIL_PITCH RB_STENCILREFMASK_BF RB_COPY_CONTROL RB_COPY_DEST_BASE RB_COPY_DEST_PITCH RB_COPY_DEST_INFO VSC_BIN_SIZE'''.split()
 ENUMS = ['a3xx_render_mode', 'a3xx_msaa_samples', 'a3xx_cache_opcode', 'a3xx_tile_mode', 'a3xx_color_fmt', 'a3xx_color_swap', 'a3xx_vtx_fmt', 'a3xx_tex_fmt', 'a3xx_tex_filter',
          'a3xx_tex_clamp', 'a3xx_tex_swiz', 'a3xx_tex_type', 'a3xx_rb_blend_opcode', 'adreno_rb_blend_factor', 'a3xx_rop_code', 'adreno_compare_func', 'a3xx_threadsize',
          'a3xx_threadmode', 'a3xx_instrbuffermode', 'a3xx_intp_mode', 'adreno_pa_su_sc_draw', 'pc_di_primtype', 'pc_di_index_size', 'pc_di_src_sel', 'pc_di_vis_cull_mode',
-         'adreno_state_block', 'adreno_state_type', 'adreno_state_src']
-PM4 = ['CP_NOP', 'CP_WAIT_FOR_IDLE', 'CP_INVALIDATE_STATE', 'CP_LOAD_STATE', 'CP_EVENT_WRITE', 'CP_DRAW_INDX']
+         'adreno_state_block', 'adreno_state_type', 'adreno_state_src', 'adreno_rb_depth_format', 'adreno_stencil_op', 'adreno_rb_copy_control_mode']
+PM4 = ['CP_NOP', 'CP_WAIT_FOR_IDLE', 'CP_INVALIDATE_STATE', 'CP_LOAD_STATE', 'CP_EVENT_WRITE', 'CP_DRAW_INDX', 'CP_SET_BIN', 'CP_INDIRECT_BUFFER_PFE']
 EVENTS = ['CACHE_FLUSH', 'HLSQ_FLUSH', 'CACHE_FLUSH_TS']
 seen, out = {}, []
 def d(name, text, args=''):

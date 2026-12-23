@@ -890,8 +890,6 @@ static HRESULT APIENTRY Clear(HANDLE Device, CONST D3DDDIARG_CLEAR *A, UINT Coun
     UINT i;
 
     Trace("Clear flags %x colour %08x, %u rectangles\r\n", A->Flags, A->FillColor, Count);
-    if (!(A->Flags & D3DCLEAR_TARGET) || !d->Target)
-        return S_OK;                    /* depth: comes with the draw calls */
     if (Count == 0) {
         all.left = (LONG)d->View.X;
         all.top = (LONG)d->View.Y;
@@ -900,8 +898,12 @@ static HRESULT APIENTRY Clear(HANDLE Device, CONST D3DDDIARG_CLEAR *A, UINT Coun
         Rects = &all;
         Count = 1;
     }
-    for (i = 0; i < Count && SUCCEEDED(hr); i++)
-        hr = Fill(d, d->Target, d->TargetSub, &Rects[i], A->FillColor);
+    for (i = 0; i < Count && SUCCEEDED(hr); i++) {
+        if ((A->Flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) && d->Depth && SUCCEEDED(UmClear(d, &Rects[i], A->Flags, A->FillColor, A->FillDepth, A->FillStencil)))
+            continue;                   /* picture and depth together */
+        if ((A->Flags & D3DCLEAR_TARGET) && d->Target)
+            hr = Fill(d, d->Target, d->TargetSub, &Rects[i], A->FillColor);
+    }
     return hr;
 }
 
