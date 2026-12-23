@@ -544,14 +544,19 @@ static BOOL TestSigningActive(void)
 /* "T550 Drivers" shortcut in the Start menu and on the desktop (all users) */
 static void Shortcuts(BOOL Create)
 {
-    const KNOWNFOLDERID *where[2] = {&FOLDERID_CommonPrograms, &FOLDERID_PublicDesktop};
-    wchar_t              lnk[MAX_PATH], exe[MAX_PATH];
+    /* the last two: a way out of the GPU mode that needs no administrator rights (SvcAskedOff in t550info.c) */
+    const KNOWNFOLDERID *where[4] = {&FOLDERID_CommonPrograms, &FOLDERID_PublicDesktop, &FOLDERID_CommonPrograms, &FOLDERID_PublicDesktop};
+    wchar_t              lnk[MAX_PATH], exe[MAX_PATH], cmd[MAX_PATH];
     BOOL                 com;
     int                  i;
 
     swprintf(exe, MAX_PATH, L"%s\\t550info.exe", g_Dir);
+    if (GetSystemDirectoryW(cmd, MAX_PATH - 16) == 0) {
+        wcscpy_s(cmd, MAX_PATH, L"C:\\Windows\\System32");
+    }
+    wcscat_s(cmd, MAX_PATH, L"\\cmd.exe");
     com = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 4; i++) {
         PWSTR         folder = NULL;
         IShellLinkW  *sl = NULL;
         IPersistFile *pf = NULL;
@@ -559,7 +564,7 @@ static void Shortcuts(BOOL Create)
         if (FAILED(SHGetKnownFolderPath(where[i], 0, NULL, &folder))) {
             continue;
         }
-        swprintf(lnk, MAX_PATH, L"%s\\T550 Drivers.lnk", folder);
+        swprintf(lnk, MAX_PATH, i < 2 ? L"%s\\T550 Drivers.lnk" : L"%s\\Switch GPU mode off.lnk", folder);
         CoTaskMemFree(folder);
         if (!Create) {
             if (DeleteFileW(lnk)) {
@@ -568,8 +573,12 @@ static void Shortcuts(BOOL Create)
             continue;
         }
         if (SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&sl))) {
-            sl->lpVtbl->SetPath(sl, exe);
-            sl->lpVtbl->SetDescription(sl, L"Status and settings of the SM-T550 drivers");
+            sl->lpVtbl->SetPath(sl, i < 2 ? exe : cmd);
+            sl->lpVtbl->SetDescription(sl, i < 2 ? L"Status and settings of the SM-T550 drivers" : L"T550: back to the normal screen mode, without administrator rights");
+            if (i >= 2) {
+                sl->lpVtbl->SetArguments(sl, L"/c md \"%ProgramData%\\T550\" 2>nul & echo off>\"%ProgramData%\\T550\\gpu-off\"");
+                sl->lpVtbl->SetShowCmd(sl, SW_SHOWMINNOACTIVE);
+            }
             sl->lpVtbl->SetWorkingDirectory(sl, g_Dir);
             sl->lpVtbl->SetIconLocation(sl, exe, 0);
             if (SUCCEEDED(sl->lpVtbl->QueryInterface(sl, &IID_IPersistFile, (void **)&pf))) {

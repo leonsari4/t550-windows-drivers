@@ -1548,7 +1548,8 @@ static void ApGpuMode(void)
     static const wchar_t *num[] = {L"FullMB", L"FullEarlyMem", L"FullJobs", L"FullOps", L"FullBad", L"FullLost", L"FullDraws", L"FullNoDraws", L"FullRestarts", L"FullHangValue", L"FullVsyncs", L"FullFlips",
                                    L"FullPreempts", L"FullResets", L"FullPagedKB", L"GpuOn", L"GpuWhy", L"GpuWhyValue",
                                    L"GpuVersion", L"GpuOps", L"CpuOps", L"GpuBatches", L"GpuMs", L"GpuLongestUs", L"GpuIrqs",
-                                   L"GpuIrqErrors", L"GpuShows", L"GpuLongestShowUs"};
+                                   L"GpuIrqErrors", L"GpuShows", L"GpuLongestShowUs", L"GpuShowMs", L"JobMs", L"JobLongestUs", L"CpuMs", L"CpuFills",
+                                   L"CpuCopies", L"CpuKB", L"Gap20", L"Gap37", L"Gap54", L"Gap100", L"Gap500"};
     static const wchar_t *more[] = {L"Boot", L"Seconds", L"Status", L"Active", L"Visible", L"Rotation", L"FlipOn", L"FlipWhy",
                                     L"Flips"};
     static DWORD trace[96 * 3];
@@ -4748,6 +4749,32 @@ static void SvcAskFull(ULONGLONG Since)
     (void)SvcShutdown(TRUE, TRUE);
 }
 
+/*
+ * The way out of the GPU mode without administrator rights: Windows' question for them may not show up when the
+ * graphics are broken. The shortcut "Switch GPU mode off" (setup.c) only makes a file, this service does the rest.
+ */
+static BOOL SvcAskedOff(void)
+{
+    wchar_t path[MAX_PATH];
+
+    if (ExpandEnvironmentStringsW(L"%ProgramData%\\T550\\gpu-off", path, ARRAYSIZE(path)) == 0 || !DeleteFileW(path)) {
+        return FALSE;
+    }
+    if (DispGet(L"Full", FALSE) != T550_FULL_ON) {
+        (void)SvcMessage(L"T550 Drivers - GPU mode", L"The GPU mode is off already.", MB_OK | MB_ICONINFORMATION, 30);
+        return TRUE;
+    }
+    (void)DispSet(L"Full", T550_FULL_OFF);
+    (void)DispSet(L"FullConfirmed", 0);
+    (void)DispSet(L"ArmedBoot", 0);
+    if (SvcMessage(L"T550 Drivers - GPU mode",
+                   L"The GPU mode is off from the next start on.\n\nRestart the tablet now? Save your work first.",
+                   MB_YESNO | MB_ICONQUESTION, 0) == IDYES) {
+        (void)SvcShutdown(TRUE, TRUE);
+    }
+    return TRUE;
+}
+
 /* first start with a new T550 screen driver: only the user can say that the picture is there */
 static DWORD WINAPI SvcAskScreen(LPVOID Param)
 {
@@ -4758,8 +4785,12 @@ static DWORD WINAPI SvcAskScreen(LPVOID Param)
     SvcRight(SE_DEBUG_NAME);            /* only to look at dwm.exe, see SvcWatchDesktop */
     while (WaitForSingleObject(g_SvcStop, 5000) != WAIT_OBJECT_0) {
         HANDLE tok = NULL;
-        DWORD  a, full = DispGet(L"Full", FALSE);
+        DWORD  a, full;
 
+        if (SvcAskedOff()) {
+            continue;
+        }
+        full = DispGet(L"Full", FALSE);
         if (DispGet(L"FullOn", TRUE)) {
             SvcWatchDesktop();
             if (full == T550_FULL_ON && !DispGet(L"FullConfirmed", FALSE) && DispGet(L"ArmedBoot", FALSE) == BootId()) {

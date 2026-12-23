@@ -143,6 +143,8 @@ GPU mode (experimental, off at first; needs firmware v0.61)
   - Black screen? Just wait. Without your answer the tablet restarts by
     itself after about 5 minutes and uses the normal mode again. Holding
     Power and Volume Down until it restarts does the same.
+  - Way out at any time, without Windows' question for administrator
+    rights: the shortcut "Switch GPU mode off" on the desktop.
   - Then please save a report: it also contains the numbers of the last
     start with the GPU mode.
 
