@@ -333,11 +333,14 @@ VOID UmTell(UM_DEVICE *D)
 VOID UmEscape(UM_DEVICE *D, PVOID Data, UINT Bytes)
 {
     D3DDDICB_ESCAPE e;
+    HRESULT hr;
 
     ZeroMemory(&e, sizeof(e));
     e.pPrivateDriverData = Data;
     e.PrivateDriverDataSize = Bytes;
-    (VOID)D->Cb.pfnEscapeCb(D->Adapter, &e);
+    hr = D->Cb.pfnEscapeCb(D->Adapter, &e);
+    Trace("escape %u bytes -> %08lx\r\n", Bytes, hr);
+    (VOID)hr;
 }
 
 VOID UmTellBad(UM_DEVICE *D, const UINT *Code, UINT Words, UINT Error)

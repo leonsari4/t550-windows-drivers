@@ -1748,7 +1748,10 @@ static void ApBadPrograms(void)
     }
 }
 
-/* the desktop's long pixel programs (blur), word by word with their numbers: to make them faster */
+/*
+ * the desktop's long pixel programs (blur), word by word with their numbers: to make them faster. Only for the saved file:
+ * lines of thousands of characters would keep the window that shows the report busy for good
+ */
 static void ApLongPrograms(void)
 {
     static T550_LONG l[T550_LONGS];
@@ -1811,7 +1814,6 @@ static void ApGpuMode(void)
         }
         Ap("\r\n");
         ApBadPrograms();
-        ApLongPrograms();
     }
     if (LastGet(L"Boot") != 0) {
         ApDrawing("last", HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\" T550_DISP_LAST);
@@ -2182,6 +2184,7 @@ static void SaveReport(void)
 
     BuildReport();
     if (DispGet(L"FullOn", TRUE)) {     /* after everything else, so that the numbers above are the desktop's */
+        ApLongPrograms();
         HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
 
         g_Testing = TRUE;

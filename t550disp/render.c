@@ -2567,38 +2567,47 @@ static NTSTATUS APIENTRY REscape(const HANDLE Adapter, const DXGKARG_ESCAPE *A)
     ULONG i, to = T550_STATS;
 
     if (R && A->pPrivateDriverData && A->PrivateDriverDataSize == sizeof(T550_LONG)) {
-        const T550_LONG *l = A->pPrivateDriverData;
+        const T550_LONG *l = A->pPrivateDriverData;     /* pageable: not to be touched with the lock held */
+        const ULONG      key = l->Key;
+        BOOLEAN          mine = FALSE;
 
         if (l->Magic != T550_LONG_MAGIC)
             return STATUS_INVALID_PARAMETER;
         KeAcquireInStackQueuedSpinLock(&R->Spin, &q);
-        for (to = 0; to < T550_LONGS && R->Long[to].Magic != 0 && R->Long[to].Key != l->Key; to++) {
+        for (to = 0; to < T550_LONGS && R->Long[to].Magic != 0 && R->Long[to].Key != key; to++) {
         }
         if (to < T550_LONGS && R->Long[to].Magic == 0) {
-            RtlCopyMemory(&R->Long[to], l, sizeof(*l));
-            for (i = 0; i < sizeof(l->Name); i++) {
-                char *c = &R->Long[to].Name[i];
-
-                *c = i == sizeof(l->Name) - 1 ? 0 : *c != 0 && (*c < 33 || *c > 126) ? '?' : *c;
-            }
+            R->Long[to].Magic = 1;                      /* taken, not filled yet: the app leaves it out */
+            R->Long[to].Key = key;
+            mine = TRUE;
         }
         KeReleaseInStackQueuedSpinLock(&q);
+        if (mine) {
+            T550_LONG *t = &R->Long[to];
+
+            RtlCopyMemory(&t->Words, &l->Words, sizeof(*l) - FIELD_OFFSET(T550_LONG, Words));
+            t->Key = key;
+            for (i = 0; i < sizeof(t->Name); i++)
+                t->Name[i] = i == sizeof(t->Name) - 1 ? 0 : t->Name[i] != 0 && (t->Name[i] < 33 || t->Name[i] > 126) ? '?' : t->Name[i];
+            KeMemoryBarrier();
+            t->Magic = T550_LONG_MAGIC;
+        }
         return STATUS_SUCCESS;
     }
     if (R && A->pPrivateDriverData && A->PrivateDriverDataSize == sizeof(T550_BAD)) {
         const T550_BAD *b = A->pPrivateDriverData;
+        T550_BAD       *t;
 
-        to = b->Name[0] == 'd' && b->Name[1] == 'w' && b->Name[2] == 'm' ? 0 : 1;
-        KeAcquireInStackQueuedSpinLock(&R->Spin, &q);
-        if (b->Magic == T550_BAD_MAGIC && R->Untranslated[to].Magic == 0) {
-            R->Untranslated[to] = *b;
-            for (i = 0; i < sizeof(b->Name); i++) {
-                char *c = &R->Untranslated[to].Name[i];
-
-                *c = i == sizeof(b->Name) - 1 ? 0 : *c != 0 && (*c < 33 || *c > 126) ? '?' : *c;
-            }
+        if (b->Magic != T550_BAD_MAGIC)
+            return STATUS_INVALID_PARAMETER;
+        t = &R->Untranslated[b->Name[0] == 'd' && b->Name[1] == 'w' && b->Name[2] == 'm' ? 0 : 1];
+        if (InterlockedCompareExchange((volatile LONG *)&t->Magic, 1, 0) == 0) {        /* only the first one */
+            RtlCopyMemory(&t->Error, &b->Error, sizeof(*b) - FIELD_OFFSET(T550_BAD, Error));
+            for (i = 0; i < sizeof(t->Name); i++)
+                t->Name[i] = i == sizeof(t->Name) - 1 ? 0 : t->Name[i] != 0 && (t->Name[i] < 33 || t->Name[i] > 126) ? '?' : t->Name[i];
+            KeMemoryBarrier();
+            t->Magic = T550_BAD_MAGIC;
         }
-        KeReleaseInStackQueuedSpinLock(&q);
         return STATUS_SUCCESS;
     }
     if (!R || !A->pPrivateDriverData || A->PrivateDriverDataSize != sizeof(in))
