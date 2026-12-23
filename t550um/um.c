@@ -412,6 +412,7 @@ static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *
         info.Pitch = r->Surf[0].Pitch;
         info.Format = A->Format;
         info.Rotation = A->Flags.Primary ? (UINT)A->Rotation : 0;
+        info.Shared = A->Flags.SharedResource != 0;
         info.Bytes = (total + 4095) & ~4095ull;
         ZeroMemory(&a, sizeof(a));
         a.pPrivateDriverData = &info;
@@ -419,8 +420,6 @@ static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *
         a.VidPnSourceId = A->VidPnSourceId;
         a.Flags.Primary = A->Flags.Primary;
         ZeroMemory(&c, sizeof(c));
-        c.pPrivateDriverData = &info;   /* of the resource: Windows wants some for a shared one */
-        c.PrivateDriverDataSize = sizeof(info);
         c.hResource = A->hResource;
         c.NumAllocations = 1;
         c.pAllocationInfo = &a;
@@ -431,6 +430,7 @@ static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *
             return hr;
         }
         r->Alloc = a.hAllocation;
+        r->Far = info.Shared != 0;
     }
     A->hResource = r;
     return S_OK;
@@ -461,6 +461,7 @@ static HRESULT APIENTRY OpenResource(HANDLE Device, D3DDDIARG_OPENRESOURCE *A)
     r->Bytes = (UINT)info.Bytes;
     r->Alloc = A->pOpenAllocationInfo[0].hAllocation;
     r->Opened = TRUE;
+    r->Far = info.Shared != 0;
     r->Surf[0].Width = info.Width;
     r->Surf[0].Height = info.Height;
     r->Surf[0].Depth = 1;
@@ -470,6 +471,8 @@ static HRESULT APIENTRY OpenResource(HANDLE Device, D3DDDIARG_OPENRESOURCE *A)
     return S_OK;
 }
 
+static VOID DropPrivate(UM_DEVICE *D, UM_RESOURCE *R);
+
 static HRESULT APIENTRY DestroyResource(HANDLE Device, HANDLE Resource)
 {
     UM_DEVICE *d = Device;
@@ -478,6 +481,7 @@ static HRESULT APIENTRY DestroyResource(HANDLE Device, HANDLE Resource)
     UmForget(d, r);
     if (r->Alloc && Waiting(d, r))
         (VOID)UmSend(d);
+    DropPrivate(d, r->Near);
     if (r->Alloc && !r->Opened) {
         D3DDDICB_DEALLOCATE c;
 
@@ -490,6 +494,80 @@ static HRESULT APIENTRY DestroyResource(HANDLE Device, HANDLE Resource)
     return S_OK;
 }
 
+/* an allocation of our own that belongs to no resource of Direct3D: Count surfaces of 128 bytes, or one of Bytes */
+static UM_RESOURCE *Private(UM_DEVICE *D, UINT Bytes, UINT Count)
+{
+    T550_ALLOC_INFO info;
+    D3DDDI_ALLOCATIONINFO a;
+    D3DDDICB_ALLOCATE c;
+    UM_RESOURCE *r = UmZero(FIELD_OFFSET(UM_RESOURCE, Surf) + (SIZE_T)Count * sizeof(UM_SURFACE));
+
+    if (!r)
+        return NULL;
+    r->Format = D3DDDIFMT_X8R8G8B8;
+    r->Bits = 32;
+    r->Block = r->Levels = 1;
+    r->Count = Count;
+    r->Bytes = (Bytes + 4095) & ~4095u;
+    ZeroMemory(&info, sizeof(info));
+    info.Magic = T550_ALLOC_MAGIC;
+    info.Kind = T550_ALLOC_OWN;
+    info.Width = info.Height = 1;
+    info.Pitch = 128;
+    info.Format = r->Format;
+    info.Bytes = r->Bytes;
+    ZeroMemory(&a, sizeof(a));
+    a.pPrivateDriverData = &info;
+    a.PrivateDriverDataSize = sizeof(info);
+    ZeroMemory(&c, sizeof(c));
+    c.NumAllocations = 1;
+    c.pAllocationInfo = &a;
+    if (FAILED(D->Cb.pfnAllocateCb(D->Runtime, &c))) {
+        UmDrop(r);
+        return NULL;
+    }
+    r->Alloc = a.hAllocation;
+    return r;
+}
+
+static VOID DropPrivate(UM_DEVICE *D, UM_RESOURCE *R)
+{
+    D3DDDICB_DEALLOCATE c;
+
+    if (!R)
+        return;
+    if (Waiting(D, R))
+        (VOID)UmSend(D);
+    ZeroMemory(&c, sizeof(c));
+    c.NumAllocations = 1;
+    c.HandleList = &R->Alloc;
+    (VOID)D->Cb.pfnDeallocateCb(D->Runtime, &c);
+    UmDrop(R);
+}
+
+/* a whole allocation into another one of the same size, by the chip */
+static HRESULT CopyAll(UM_DEVICE *D, const UM_RESOURCE *To, const UM_RESOURCE *From, UINT Bytes)
+{
+    const UINT rows = (Bytes + 4095) / 4096;
+    UINT at;
+
+    for (at = 0; at < rows; at += 4096) {
+        T550_CMD_COPY_DATA *c = Job(D, T550_CMD_COPY, sizeof(*c));
+
+        if (!c)
+            return E_OUTOFMEMORY;
+        c->Src.Index = UmListed(D, From, FALSE);
+        c->Dst.Index = UmListed(D, To, TRUE);
+        c->Src.Offset = c->Dst.Offset = at * 4096;
+        c->Src.Pitch = c->Dst.Pitch = 4096;
+        c->Src.Width = c->Dst.Width = 1024;
+        c->Src.Height = c->Dst.Height = min(rows - at, 4096);
+        c->SrcRect.Right = c->DstRect.Right = 1024;
+        c->SrcRect.Bottom = c->DstRect.Bottom = (int)c->Src.Height;
+    }
+    return S_OK;
+}
+
 /* the processor's view of a resource; several at a time are counted */
 static HRESULT Map(UM_DEVICE *D, UM_RESOURCE *R, D3DDDI_LOCKFLAGS F)
 {
@@ -498,6 +576,26 @@ static HRESULT Map(UM_DEVICE *D, UM_RESOURCE *R, D3DDDI_LOCKFLAGS F)
 
     if (!R->Alloc || R->Locks > 0) {
         R->Locks++;
+        R->Changed |= !F.ReadOnly;
+        return S_OK;
+    }
+    if (R->Far) {
+        D3DDDI_LOCKFLAGS f;
+
+        if (!R->Near)
+            R->Near = Private(D, R->Bytes, 1);
+        if (!R->Near)
+            return E_OUTOFMEMORY;
+        hr = CopyAll(D, R->Near, R, R->Bytes);
+        f.Value = 0;
+        f.ReadOnly = F.ReadOnly;
+        if (SUCCEEDED(hr))
+            hr = Map(D, R->Near, f);
+        if (FAILED(hr))
+            return hr;
+        R->Map = R->Near->Map;
+        R->Changed = !F.ReadOnly;
+        R->Locks = 1;
         return S_OK;
     }
     if (!F.NoOverwrite && Waiting(D, R)) {
@@ -526,6 +624,14 @@ static VOID Unmap(UM_DEVICE *D, UM_RESOURCE *R)
 
     if (R->Locks == 0 || --R->Locks > 0 || !R->Alloc)
         return;
+    if (R->Far) {
+        Unmap(D, R->Near);
+        R->Map = NULL;
+        if (R->Changed)
+            (VOID)CopyAll(D, R, R->Near, R->Bytes);
+        R->Changed = FALSE;
+        return;
+    }
     c.NumAllocations = 1;
     c.phAllocations = &R->Alloc;
     (VOID)D->Cb.pfnUnlockCb(D->Runtime, &c);
@@ -850,46 +956,20 @@ static HRESULT APIENTRY QueryResidency(HANDLE Device, CONST D3DDDIARG_QUERYRESOU
 /* a black texture of one pixel, for programs that read where nothing is set */
 UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube)
 {
-    T550_ALLOC_INFO info;
-    D3DDDI_ALLOCATIONINFO a;
-    D3DDDICB_ALLOCATE c;
     D3DDDI_LOCKFLAGS f;
     UM_RESOURCE *r;
     UINT i;
 
     if (D->Empty[Cube])
         return D->Empty[Cube];
-    r = UmZero(FIELD_OFFSET(UM_RESOURCE, Surf) + 6 * sizeof(UM_SURFACE));
+    r = Private(D, 4096, Cube ? 6 : 1);
     if (!r)
         return NULL;
-    r->Format = D3DDDIFMT_X8R8G8B8;
-    r->Bits = 32;
-    r->Block = r->Levels = 1;
-    r->Count = Cube ? 6 : 1;
-    r->Bytes = 4096;
     for (i = 0; i < r->Count; i++) {
         r->Surf[i].Width = r->Surf[i].Height = r->Surf[i].Depth = r->Surf[i].Rows = 1;
         r->Surf[i].Pitch = 128;
         r->Surf[i].Offset = i * 128;
     }
-    ZeroMemory(&info, sizeof(info));
-    info.Magic = T550_ALLOC_MAGIC;
-    info.Kind = T550_ALLOC_OWN;
-    info.Width = info.Height = 1;
-    info.Pitch = 128;
-    info.Format = r->Format;
-    info.Bytes = r->Bytes;
-    ZeroMemory(&a, sizeof(a));
-    a.pPrivateDriverData = &info;
-    a.PrivateDriverDataSize = sizeof(info);
-    ZeroMemory(&c, sizeof(c));
-    c.NumAllocations = 1;
-    c.pAllocationInfo = &a;
-    if (FAILED(D->Cb.pfnAllocateCb(D->Runtime, &c))) {
-        UmDrop(r);
-        return NULL;
-    }
-    r->Alloc = a.hAllocation;
     D->Empty[Cube] = r;
     f.Value = 0;
     if (SUCCEEDED(Map(D, r, f))) {
@@ -980,17 +1060,8 @@ static HRESULT APIENTRY DestroyDevice(HANDLE Device)
     Trace("DestroyDevice\r\n");
     UmTell(d);
     UmDrawEnd(d);
-    for (i = 0; i < 2; i++) {
-        if (d->Empty[i]) {
-            D3DDDICB_DEALLOCATE f;
-
-            ZeroMemory(&f, sizeof(f));
-            f.NumAllocations = 1;
-            f.HandleList = &d->Empty[i]->Alloc;
-            (VOID)d->Cb.pfnDeallocateCb(d->Runtime, &f);
-            UmDrop(d->Empty[i]);
-        }
-    }
+    for (i = 0; i < 2; i++)
+        DropPrivate(d, d->Empty[i]);
     if (d->Context) {
         D3DDDICB_DESTROYCONTEXT c;
 

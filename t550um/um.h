@@ -24,6 +24,9 @@ typedef struct _UM_RESOURCE {
     UCHAR        *Own;                  /* memory of ours behind Mem */
     UINT          Locks;                /* how often it is locked now */
     UCHAR        *Map;                  /* where, while it is */
+    BOOL          Far;                  /* the processor cannot reach it (shared): the chip copies it to Near and back */
+    BOOL          Changed;              /* Near has to go back */
+    struct _UM_RESOURCE *Near;
     UM_SURFACE    Surf[1];
 } UM_RESOURCE;
 
