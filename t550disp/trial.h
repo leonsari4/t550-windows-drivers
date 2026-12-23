@@ -33,7 +33,16 @@ typedef struct _DEPTH_RESULT {          /* also in the registry (GpuDepth) */
     ULONG Changed;                      /* pixels that the layers have changed; 0 = they were not drawn at all */
 } DEPTH_RESULT;
 
+/* the same for what feature level 9.3 brings: one colour into pictures of other formats, and into two pictures at once */
+#define FORMAT_STEPS 5                  /* 4 * 16 bits, one, two, four floating point numbers, two pictures */
+typedef struct _FORMAT_RESULT {         /* also in the registry (GpuFormats) */
+    ULONG Done, Good, Hang;             /* Done, Good: bit per step; Hang: number of the one that did not end, + 1 */
+    ULONG Got[FORMAT_STEPS][4];         /* the pixel in the middle */
+} FORMAT_RESULT;
+
 #ifdef T550_DRAW_H                     /* not for the app, which only reads the results */
+/* FALSE = the chip hangs. The memory as for DepthTrial */
+BOOLEAN FormatTrial(volatile UCHAR *Mem, ULONG Pa, const DRAW_ITEM *Own, ULONG *Words, TRIAL_RUN Run, PVOID Context, FORMAT_RESULT *Out);
 /* Lists: TILE_LIST_DRAW + 40 * DRAW_WORDS_MAX * 4 bytes; Own: from DrawOwn; Words: room for AD_WORDS */
 BOOLEAN DepthTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, ULONG *Words, ULONG Room, TRIAL_RUN Run, PVOID Context, DEPTH_RESULT *Out);
 

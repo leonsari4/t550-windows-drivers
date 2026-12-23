@@ -85,11 +85,6 @@ static const struct {
     {D3DDDIFMT_G16R16, T_TEX | T_RT, 32, 1},
     {D3DDDIFMT_G16R16F, T_TEX | T_RT, 32, 1},
     {D3DDDIFMT_A16B16G16R16F, T_TEX | T_RT, 64, 1},
-    {D3DDDIFMT_L16, T_TEX, 16, 1},
-    {D3DDDIFMT_A16B16G16R16, T_TEX | T_RT | FORMATOP_AUTOGENMIPMAP | FORMATOP_NOALPHABLEND, 64, 1},
-    {D3DDDIFMT_R32F, T_TEX | T_RT | FORMATOP_AUTOGENMIPMAP | FORMATOP_NOALPHABLEND | FORMATOP_NOFILTER, 32, 1},
-    {D3DDDIFMT_G32R32F, T_TEX | T_RT | FORMATOP_AUTOGENMIPMAP | FORMATOP_NOALPHABLEND | FORMATOP_NOFILTER, 64, 1},
-    {D3DDDIFMT_A32B32G32R32F, T_TEX | T_RT | FORMATOP_AUTOGENMIPMAP | FORMATOP_NOALPHABLEND | FORMATOP_NOFILTER, 128, 1},
     {D3DDDIFMT_DXT1, T_TEX | FORMATOP_SRGBREAD, 4, 4},
     {D3DDDIFMT_DXT2, T_TEX | FORMATOP_SRGBREAD, 8, 4},        /* Windows' level 9 layer asks for 2 and 4, */
     {D3DDDIFMT_DXT3, T_TEX | FORMATOP_SRGBREAD, 8, 4},
@@ -98,7 +93,14 @@ static const struct {
     {D3DDDIFMT_D16, T_DEPTH, 16, 1},
     {D3DDDIFMT_D24S8, T_DEPTH, 32, 1},
     {D3DDDIFMT_D24X8, T_DEPTH, 32, 1},
+    /* only for feature level 9.2 and 9.3 */
+    {D3DDDIFMT_L16, T_TEX, 16, 1},
+    {D3DDDIFMT_A16B16G16R16, T_TEX | T_RT | FORMATOP_AUTOGENMIPMAP | FORMATOP_NOALPHABLEND, 64, 1},
+    {D3DDDIFMT_R32F, T_TEX | T_RT | FORMATOP_AUTOGENMIPMAP | FORMATOP_NOALPHABLEND | FORMATOP_NOFILTER, 32, 1},
+    {D3DDDIFMT_G32R32F, T_TEX | T_RT | FORMATOP_AUTOGENMIPMAP | FORMATOP_NOALPHABLEND | FORMATOP_NOFILTER, 64, 1},
+    {D3DDDIFMT_A32B32G32R32F, T_TEX | T_RT | FORMATOP_AUTOGENMIPMAP | FORMATOP_NOALPHABLEND | FORMATOP_NOFILTER, 128, 1},
 };
+#define LATE_FORMATS 5
 
 static BOOL FormatSize(UINT Format, UINT *Bits, UINT *Block)
 {
@@ -118,7 +120,7 @@ static BOOL FormatSize(UINT Format, UINT *Bits, UINT *Block)
 
 /* ---- what the chip can do ---- */
 
-static VOID Caps9(D3DCAPS9 *c)
+static VOID Caps9(D3DCAPS9 *c, BOOL Low)
 {
     ZeroMemory(c, sizeof(*c));
     c->DeviceType = D3DDEVTYPE_HAL;
@@ -183,6 +185,18 @@ static VOID Caps9(D3DCAPS9 *c)
     c->MaxVertexShader30InstructionSlots = 512;
     c->VertexTextureFilterCaps = 0;
     c->MaxVShaderInstructionsExecuted = c->MaxPShaderInstructionsExecuted = 65535;
+    if (Low) {                          /* feature level 9.1 and no more */
+        c->PrimitiveMiscCaps &= ~(DWORD)(D3DPMISCCAPS_INDEPENDENTWRITEMASKS | D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING);
+        c->TextureAddressCaps &= ~(DWORD)D3DPTADDRESSCAPS_MIRRORONCE;
+        c->VolumeTextureAddressCaps &= ~(DWORD)D3DPTADDRESSCAPS_MIRRORONCE;
+        c->VertexShaderVersion = D3DVS_VERSION(2, 0);
+        c->NumSimultaneousRTs = 1;
+        ZeroMemory(&c->VS20Caps, sizeof(c->VS20Caps));
+        ZeroMemory(&c->PS20Caps, sizeof(c->PS20Caps));
+        c->VS20Caps.NumTemps = c->PS20Caps.NumTemps = 12;
+        c->PS20Caps.NumInstructionSlots = 96;
+        c->MaxVertexShader30InstructionSlots = 0;
+    }
 }
 
 static volatile LONG g_Devices;
@@ -192,22 +206,23 @@ static const UINT g_Query[] = {D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_OCCLUSION,
 
 static HRESULT APIENTRY GetCaps(HANDLE Adapter, CONST D3DDDIARG_GETCAPS *A)
 {
+    const BOOL low = ((UM_ADAPTER *)Adapter)->Level < 0x9300;
+    const UINT formats = ARRAYSIZE(g_Format) - (low ? LATE_FORMATS : 0);
     HRESULT hr = S_OK;
     UINT i;
 
-    (VOID)Adapter;
     switch (A->Type) {
     case D3DDDICAPS_GETD3D9CAPS:
         if (A->DataSize < sizeof(D3DCAPS9))
             hr = E_INVALIDARG;
         else
-            Caps9(A->pData);
+            Caps9(A->pData, low);
         break;
     case D3DDDICAPS_GETFORMATCOUNT:
-        *(UINT *)A->pData = ARRAYSIZE(g_Format);
+        *(UINT *)A->pData = formats;
         break;
     case D3DDDICAPS_GETFORMATDATA:
-        for (i = 0; i < ARRAYSIZE(g_Format) && (i + 1) * sizeof(FORMATOP) <= A->DataSize; i++) {
+        for (i = 0; i < formats && (i + 1) * sizeof(FORMATOP) <= A->DataSize; i++) {
             FORMATOP *f = (FORMATOP *)A->pData + i;
 
             ZeroMemory(f, sizeof(*f));
@@ -1003,16 +1018,32 @@ UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube)
 
 /* ---- questions about the progress ---- */
 
+typedef struct _QUERY {
+    UINT Type, Since, Drawn;            /* occlusion: drawings before it, drawings while it was open */
+} QUERY;
+
 static HRESULT APIENTRY CreateQuery(HANDLE Device, D3DDDIARG_CREATEQUERY *A)
 {
-    UINT *q = UmZero(sizeof(UINT));
+    QUERY *q = UmZero(sizeof(*q));
 
     (VOID)Device;
     if (!q)
         return E_OUTOFMEMORY;
-    *q = (UINT)A->QueryType;
+    q->Type = (UINT)A->QueryType;
     A->hQuery = q;
-    Trace("CreateQuery type %u\r\n", *q);
+    Trace("CreateQuery type %u\r\n", q->Type);
+    return S_OK;
+}
+
+static HRESULT APIENTRY IssueQuery(HANDLE Device, CONST D3DDDIARG_ISSUEQUERY *A)
+{
+    const T550_STAT *s = &((UM_DEVICE *)Device)->Stat;
+    QUERY *q = A->hQuery;
+
+    if (A->Flags.Begin)
+        q->Since = s->Draws - s->Skipped;
+    if (A->Flags.End)
+        q->Drawn = s->Draws - s->Skipped - q->Since;
     return S_OK;
 }
 
@@ -1025,11 +1056,12 @@ static HRESULT APIENTRY DestroyQuery(HANDLE Device, HANDLE Query)
 
 static HRESULT APIENTRY GetQueryData(HANDLE Device, CONST D3DDDIARG_GETQUERYDATA *A)
 {
+    const QUERY *q = A->hQuery;
     LARGE_INTEGER t;
 
     if (!A->pData)
         return S_OK;
-    switch (*(UINT *)A->hQuery) {
+    switch (q->Type) {
     case D3DDDIQUERYTYPE_EVENT:         /* a lock waits for the chip by itself, so "all sent" is enough here */
         (VOID)UmSend(Device);
         *(BOOL *)A->pData = TRUE;
@@ -1044,6 +1076,9 @@ static HRESULT APIENTRY GetQueryData(HANDLE Device, CONST D3DDDIARG_GETQUERYDATA
         break;
     case D3DDDIQUERYTYPE_TIMESTAMPDISJOINT:
         *(BOOL *)A->pData = FALSE;
+        break;
+    case D3DDDIQUERYTYPE_OCCLUSION:     /* the chip does not count yet: what was drawn counts as visible, so that no program leaves it out */
+        *(UINT *)A->pData = q->Drawn != 0 ? 0x10000 : 0;
         break;
     default:
         *(UINT *)A->pData = 0;
@@ -1167,6 +1202,7 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
     f->pfnVolBlt = VolBlt;
     UmDrawFuncs(f);
     f->pfnCreateQuery = CreateQuery;
+    f->pfnIssueQuery = IssueQuery;
     f->pfnDestroyQuery = DestroyQuery;
     f->pfnGetQueryData = GetQueryData;
     f->pfnDestroyDevice = DestroyDevice;
@@ -1184,11 +1220,19 @@ static HRESULT APIENTRY CloseAdapter(HANDLE Adapter)
 HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *A)
 {
     UM_ADAPTER *a = UmZero(sizeof(*a));
+    D3DDDICB_QUERYADAPTERINFO q;
+    T550_OFFER o;
 
     Trace("OpenAdapter interface %x version %x\r\n", A->Interface, A->Version);
     if (!a)
         return E_OUTOFMEMORY;
     a->Runtime = A->hAdapter;
+    ZeroMemory(&o, sizeof(o));
+    q.pPrivateDriverData = &o;
+    q.PrivateDriverDataSize = sizeof(o);
+    /* no answer: a kernel part from before level 9.3 */
+    a->Level = SUCCEEDED(A->pAdapterCallbacks->pfnQueryAdapterInfoCb(A->hAdapter, &q)) && o.Magic == T550_OFFER_MAGIC ? o.Level : 0x9100;
+    Trace("  level %x\r\n", a->Level);
     A->hAdapter = a;
     A->pAdapterFuncs->pfnGetCaps = GetCaps;
     A->pAdapterFuncs->pfnCreateDevice = CreateDevice;

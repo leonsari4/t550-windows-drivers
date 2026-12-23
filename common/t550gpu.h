@@ -156,6 +156,15 @@ typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T55
 #define T550_STAT_MAGIC     0x35355453u
 #define T550_STATS          6           /* programs that are remembered */
 
+/*
+ * What the Direct3D part may offer: the kernel part's answer to its question at the start of a program (registry
+ * T550Disp\\Level91 = 1: the service has seen Windows' desktop crash with level 9.3, or somebody has set it)
+ */
+#define T550_OFFER_MAGIC    0x4C355435u
+typedef struct _T550_OFFER {
+    unsigned int Magic, Level;                          /* 0x9100 or 0x9300, like D3D_FEATURE_LEVEL */
+} T550_OFFER;
+
 /* a kind of picture and what the driver has found out about it (t550disp/render.c, WantTiles); for the report (registry GpuKinds) */
 #define T550_KINDS          64
 typedef struct _T550_KIND {

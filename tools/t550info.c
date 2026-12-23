@@ -1517,6 +1517,7 @@ static void ApDrawing(const char *What, HKEY Root, const wchar_t *Key)
     T550_SLOW    slow;
     DEPTH_RESULT d;
     T550_KIND    kind[T550_KINDS];
+    FORMAT_RESULT form;
     DWORD        size = sizeof(r), i, n;
 
     if (RegGetValueW(Root, Key, L"GpuTrial", RRF_RT_REG_BINARY, NULL, &r, &size) == ERROR_SUCCESS && size == sizeof(r) && r.Count != 0) {
@@ -1551,6 +1552,24 @@ static void ApDrawing(const char *What, HKEY Root, const wchar_t *Key)
             }
         }
         Ap("%lu pixels changed by layers\r\n", d.Changed);
+    }
+    size = sizeof(form);
+    if (RegGetValueW(Root, Key, L"GpuFormats", RRF_RT_REG_BINARY, NULL, &form, &size) == ERROR_SUCCESS && size == sizeof(form)) {
+        static const char *step[FORMAT_STEPS] = {"4 x 16 bits", "one float", "two floats", "four floats", "two pictures"};
+
+        Ap("GPU formats %s: ", What);
+        for (i = 0; i < FORMAT_STEPS; i++) {
+            if (form.Good >> i & 1) {
+                Ap("%s ok; ", step[i]);
+            } else if (form.Hang == i + 1) {
+                Ap("%s HANGS; ", step[i]);
+            } else if (form.Done >> i & 1) {
+                Ap("%s WRONG %08lx %08lx %08lx %08lx; ", step[i], form.Got[i][0], form.Got[i][1], form.Got[i][2], form.Got[i][3]);
+            } else {
+                Ap("%s not tried; ", step[i]);
+            }
+        }
+        Ap("\r\n");
     }
     size = sizeof(slow);
     if (RegGetValueW(Root, Key, L"GpuSlow", RRF_RT_REG_BINARY, NULL, &slow, &size) == ERROR_SUCCESS && size == sizeof(slow) && slow.Us != 0) {
@@ -1723,6 +1742,7 @@ static void ApGpuMode(void)
     Ap("GPU mode       : %s\r\n", Narrow(t));
     Ap("GPU mode guard : full %lu, armed in boot %lu, told %lu\r\n", DispGet(L"Full", FALSE), DispGet(L"ArmedBoot", FALSE),
        DispGet(L"FullTold", FALSE));
+    Ap("Direct3D level : %s, last crash of the desktop %08lx\r\n", DispGet(L"Level91", FALSE) ? "9.1 only (no blur)" : "up to 9.3", DispGet(L"DesktopCrash", FALSE));
     if (DispGet(L"FullOn", TRUE)) {
         ApDrawing("now", HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\Live");
         Ap("GPU mode now   :");
@@ -4692,6 +4712,7 @@ static void SvcRight(const wchar_t *Name)
  */
 static void SvcWatchDesktop(void)
 {
+    static HANDLE  desk;                /* the desktop that was running last time: how does it end? */
     static const wchar_t *want[] = {L"d3d", L"dxgi", L"dxcore", L"dcomp", L"t550"};
     static DWORD   last, starts;
     static wchar_t old[400];
@@ -4715,6 +4736,22 @@ static void SvcWatchDesktop(void)
     CloseHandle(h);
     if (pid != 0 && pid != last) {
         starts++;
+    }
+    if (desk != NULL && WaitForSingleObject(desk, 0) == WAIT_OBJECT_0) {
+        DWORD code = 0;
+
+        /* 0xD... = the normal end when somebody signs out. A crash: the next one gets Direct3D feature level 9.1, as before 1.0.52 */
+        if (GetExitCodeProcess(desk, &code) && code >> 31 != 0 && code >> 28 != 0xD) {
+            (void)DispSet(L"DesktopCrash", code);
+            if (!DispGet(L"Level91", FALSE)) {
+                (void)DispSet(L"Level91", 1);
+            }
+        }
+        CloseHandle(desk);
+        desk = NULL;
+    }
+    if (desk == NULL && pid != 0) {
+        desk = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     }
     last = pid;
     swprintf(t, ARRAYSIZE(t), L"%s, started %lu time(s):", pid != 0 ? L"running" : L"NOT RUNNING", starts);

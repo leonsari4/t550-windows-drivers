@@ -6,6 +6,7 @@
 
 typedef struct _UM_ADAPTER {
     HANDLE Runtime;
+    UINT   Level;                       /* highest feature level that may be offered: 0x9100 or 0x9300 */
 } UM_ADAPTER;
 
 typedef struct _UM_SURFACE {            /* one picture: a mip level or a side of a cube */

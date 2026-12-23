@@ -218,6 +218,7 @@ typedef struct _RENDER {
     BOOLEAN          InTiles;           /* they are being drawn */
     ULONG            TileHangs;
     DEPTH_RESULT     DepthTrial;
+    FORMAT_RESULT    FormatTrial;       /* what feature level 9.3 needs */
     DRAW_ITEM        Own[TILE_OWN];
     DRAW_TILES       Tile;
     TILE_JOB         TileList[TILE_JOBS];
@@ -1199,6 +1200,8 @@ static VOID FullReport(RENDER *R, HANDLE k)
         KeReleaseInStackQueuedSpinLock(&q);
         RtlInitUnicodeString(&v, L"GpuDepth");
         (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->DepthTrial, sizeof(R->DepthTrial));
+        RtlInitUnicodeString(&v, L"GpuFormats");
+        (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->FormatTrial, sizeof(R->FormatTrial));
         RtlInitUnicodeString(&v, L"GpuKinds");      /* a torn number in the report does no harm */
         (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, R->Kind, sizeof(R->Kind));
         RtlInitUnicodeString(&v, L"GpuSlow");
@@ -1630,6 +1633,19 @@ static NTSTATUS APIENTRY RQueryAdapterInfo(const HANDLE Adapter, const DXGKARG_Q
         c->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
         c->SupportNonVGA = TRUE;
         c->SupportSmoothRotation = TRUE;
+        return STATUS_SUCCESS;
+    }
+    case DXGKQAITYPE_UMDRIVERPRIVATE: { /* t550um.dll asks */
+        T550_OFFER *o = Q->pOutputData;
+        HANDLE      k;
+
+        if (Q->OutputDataSize < sizeof(*o))
+            return STATUS_BUFFER_TOO_SMALL;
+        k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
+        o->Magic = T550_OFFER_MAGIC;
+        o->Level = RegGet(k, L"Level91") != 0 || (R->HasChip && (R->FormatTrial.Hang != 0 || R->FormatTrial.Done == 0)) ? 0x9100 : 0x9300;
+        if (k)
+            ZwClose(k);
         return STATUS_SUCCESS;
     }
     case DXGKQAITYPE_QUERYSEGMENT3: {
@@ -2701,9 +2717,11 @@ static BOOLEAN StartDepth(RENDER *R)
     R->Cost.Layer = 2700;
     R->Cost.Tile = 150000;
     R->Cost.Job = 10000;
-    if (ok || !R->HasChip || R->Chip.On)
-        return TRUE;
-    return StartChip(R);
+    if (R->HasChip && !R->Chip.On && !StartChip(R))
+        return FALSE;
+    if (!FormatTrial(R->Upload, R->UploadPa, R->Own, R->Words, TrialRun, R, &R->FormatTrial) && R->HasChip && !R->Chip.On)
+        return StartChip(R);
+    return TRUE;
 }
 
 static NTSTATUS RenderStart(SCREEN *s)

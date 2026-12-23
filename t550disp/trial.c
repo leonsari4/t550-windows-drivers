@@ -357,6 +357,74 @@ BOOLEAN DepthTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG ListsPa, c
     return TRUE;
 }
 
+/* ---- other formats, two pictures at once ---- */
+
+#define FW          40
+#define FH          8
+#define FIRST_AT    0x01000
+#define SECOND_AT   0x04000
+
+BOOLEAN FormatTrial(volatile UCHAR *Mem, ULONG Pa, const DRAW_ITEM *Own, ULONG *Words, TRIAL_RUN Run, PVOID Context, FORMAT_RESULT *Out)
+{
+    static const ULONG colour[4] = {0x3E800000, 0x3F000000, 0x3F400000, 0x3F800000};       /* 0.25, 0.5, 0.75, 1 */
+    static const struct { USHORT Format, Bytes; } step[FORMAT_STEPS] = {{36, 8}, {114, 4}, {115, 8}, {116, 16}, {21, 4}};
+    struct { T550_CMD_DRAW_DATA D; T550_TARGET O; } q;
+    volatile ULONG *c = (volatile ULONG *)Mem;
+    const ULONG second = Pa + SECOND_AT;
+    DRAW_ITEM   item[TILE_OWN + 1];
+    ULONG       i, k, n;
+
+    C_ASSERT(sizeof(q) == sizeof(T550_CMD_DRAW_DATA) + sizeof(T550_TARGET));        /* it comes right behind the job */
+    RtlZeroMemory(Out, sizeof(*Out));
+    for (i = 0; i < 4; i++)
+        c[i] = colour[i];
+    for (i = 0; i < TILE_OWN; i++)
+        item[i] = Own[i];
+    RtlZeroMemory(&item[TILE_OWN], sizeof(item[0]));
+    item[TILE_OWN].Bytes = 16;
+    item[TILE_OWN].Pa = Pa;
+    for (i = 0; i < FORMAT_STEPS; i++) {
+        const ULONG     pitch = T550_PITCH((ULONG)FW * step[i].Bytes, (ULONG)step[i].Bytes), at = pitch * (FH / 2) + FW / 2 * step[i].Bytes;
+        volatile ULONG *first = (volatile ULONG *)(Mem + FIRST_AT + at), *other = (volatile ULONG *)(Mem + SECOND_AT + T550_PITCH(FW * 4, 4) * (FH / 2) + FW / 2 * 4);
+        ULONG           good = 1;
+
+        for (k = 0; k < (SECOND_AT - FIRST_AT) / 4; k++)
+            ((volatile ULONG *)(Mem + FIRST_AT))[k] = GUARD;
+        *other = GUARD;
+        DrawOwnJob(&q.D, FW, FH, step[i].Format, 2, 4, 4, Own);
+        q.D.PsConst = TILE_OWN;
+        q.D.Color = 0;
+        q.D.Pitch = pitch;
+        if (i == 4) {                   /* the same colour once more, as one floating point number */
+            q.D.More = 1;
+            RtlZeroMemory(&q.O, sizeof(q.O));
+            q.O.Format = 114;
+            q.O.Pitch = T550_PITCH(FW * 4, 4);
+            q.O.Blend = A3_RB_MRT0_CONTROL_COMPONENT_ENABLE(15);
+        }
+        n = DrawBegin(Words);
+        n += DrawWords(Words + n, &q.D, item, Pa + FIRST_AT, NULL, &second);
+        if (!Run(Context, Words, n)) {
+            Out->Hang = i + 1;
+            return FALSE;
+        }
+        for (k = 0; k < step[i].Bytes / 4u; k++)
+            Out->Got[i][k] = first[k];
+        if (i == 4) {
+            Out->Got[i][1] = *other;
+            good = Off(Out->Got[i][0], 0xFF4080BF) <= TOLERANCE && Out->Got[i][1] == colour[0];
+        } else if (i == 0) {            /* two numbers of 16 bits in each word: the upper halves decide */
+            good = Off(Out->Got[i][0] >> 8 & 0x00FF00FF, 0x00800040) <= 1 && Off(Out->Got[i][1] >> 8 & 0x00FF00FF, 0x00FF00BF) <= 1;
+        } else {
+            for (k = 0; k < step[i].Bytes / 4u; k++)
+                good &= Out->Got[i][k] == colour[k];
+        }
+        Out->Done |= 1u << i;
+        Out->Good |= good << i;
+    }
+    return TRUE;
+}
+
 /* ---- what drawing costs ---- */
 
 #define LAYERS  8
