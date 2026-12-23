@@ -1131,7 +1131,7 @@ static NTSTATUS APIENTRY RCreateAllocation(const HANDLE Adapter, DXGKARG_CREATEA
         a->EvictionSegmentSet = 0;
         a->MaximumRenamingListLength = 0;
         a->Flags.Value = 0;
-        a->Flags.CpuVisible = 1;
+        a->Flags.CpuVisible = in.Shared == 0;
         a->pAllocationUsageHint = NULL;
         a->AllocationPriority = in.Kind == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE
                                     ? D3DDDI_ALLOCATIONPRIORITY_MAXIMUM : D3DDDI_ALLOCATIONPRIORITY_NORMAL;
