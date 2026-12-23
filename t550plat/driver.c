@@ -132,6 +132,7 @@ static NTSTATUS PlatDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     RtlZeroMemory(P, sizeof(*P));
     P->Device = dev;
     KeInitializeGuardedMutex(&P->Lock);
+    KeInitializeGuardedMutex(&P->GpuLock);
     T550LogInit(&P->Log);
     GpuReserve(P);
     P->WinMode = WINMODE_UNKNOWN;
@@ -308,6 +309,107 @@ static VOID SensorRails(PPLAT P)
     T550Log(&P->Log, "sensor rail L17 2.85 V on: 0x%08x", s);
 }
 
+/* t550disp asks for the voltage for 400 MHz or gives it back (t550ioctl.h); PASSIVE_LEVEL */
+static CALLBACK_FUNCTION GpuSpeedAnswer;
+static VOID GpuSpeedAnswer(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    PPLAT           P = Context;
+    T550_GPU_SPEED *m = Argument1;
+    NTSTATUS        s = STATUS_NOT_SUPPORTED;
+    LONG            t = -1000;
+    ULONG           i;
+
+    UNREFERENCED_PARAMETER(Argument2);
+    if (P == NULL || m == NULL || m->Size != sizeof(*m) || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    KeAcquireGuardedMutex(&P->GpuLock);
+    KeAcquireGuardedMutex(&P->Lock);
+    for (i = 0; i < TSENS_N; i++) {
+        if (P->Tsens.Valid[i] && P->Tsens.DegC[i] > t) {
+            t = P->Tsens.DegC[i];
+        }
+    }
+    P->GpuDegC = m->DegC = t;
+    P->GpuAsked++;
+    m->Ok = 0;
+    if (m->Want == 0) {
+        if (P->GpuDrop != NULL) {
+            P->GpuDrop = NULL;
+            if (P->Rpm.Ready && P->CxFloor != 0) {
+                (VOID)DvfsVoteCx(P, P->CxFloor);
+            }
+        }
+    } else if (!P->GpuStopping && P->Rpm.Ready && P->VoltOk && P->CxFloor != 0 && P->MemState == MEM_FAST &&
+               t > -1000 && t < (P->GpuDrop != NULL ? 80 : 72)) {
+        if (P->GpuDrop != NULL) {
+            s = STATUS_SUCCESS;
+        } else {
+            ULONG before = PmicSmpsUv(&P->S1, NULL);
+
+            s = DvfsVoteCx(P, RPM_CORNER_SUPER_TURBO);
+            if (NT_SUCCESS(s)) {
+                KeStallExecutionProcessor(200);
+                if (PmicSmpsUv(&P->S1, NULL) < before) {
+                    (VOID)DvfsVoteCx(P, P->CxFloor);
+                    s = STATUS_UNSUCCESSFUL;
+                }
+            }
+            T550Log(&P->Log, "GPU 400 MHz: CX %u -> %u uV, %d C, 0x%08x", before, PmicSmpsUv(&P->S1, NULL), t, s);
+        }
+        if (NT_SUCCESS(s)) {
+            P->GpuDrop = m->Drop;
+            P->GpuContext = m->Context;
+            m->Ok = 1;
+        }
+    }
+    KeReleaseGuardedMutex(&P->Lock);
+    KeReleaseGuardedMutex(&P->GpuLock);
+}
+
+static VOID GpuSpeedStart(PPLAT P)
+{
+    UNICODE_STRING    name = RTL_CONSTANT_STRING(T550_GPU_SPEED_CALLBACK);
+    OBJECT_ATTRIBUTES oa;
+    PCALLBACK_OBJECT  cb;
+
+    if (P->GpuCallback != NULL) {
+        return;
+    }
+    /* permanent: without that the name is gone as soon as ExCreateCallback returns, and t550disp never finds it (1.0.48) */
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_PERMANENT, NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&cb, &oa, TRUE, TRUE))) {
+        return;
+    }
+    P->GpuStopping = FALSE;
+    P->GpuReg = ExRegisterCallback(cb, GpuSpeedAnswer, P);
+    if (P->GpuReg == NULL) {
+        ObDereferenceObject(cb);
+        return;
+    }
+    P->GpuCallback = cb;
+}
+
+/*
+ * The clock goes down before the voltage may.  First that, with the lock: t550disp, which takes the same lock when it
+ * stops, is still there then.
+ */
+static VOID GpuSpeedStop(PPLAT P)
+{
+    KeAcquireGuardedMutex(&P->GpuLock);
+    P->GpuStopping = TRUE;
+    if (P->GpuDrop != NULL) {
+        P->GpuDrop(P->GpuContext);
+        P->GpuDrop = NULL;
+    }
+    KeReleaseGuardedMutex(&P->GpuLock);
+    if (P->GpuCallback != NULL) {
+        ExUnregisterCallback(P->GpuReg);        /* waits for a call that is running */
+        ObDereferenceObject(P->GpuCallback);
+        P->GpuCallback = P->GpuReg = NULL;
+    }
+}
+
 static NTSTATUS PlatD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     PPLAT    P = PlatGet(Device);
@@ -353,6 +455,7 @@ static NTSTATUS PlatD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
         }
     }
     UsbWatchStart(P);
+    GpuSpeedStart(P);
     return STATUS_SUCCESS;
 }
 
@@ -362,6 +465,7 @@ static NTSTATUS PlatD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     POWER_ACTION action = WdfDeviceGetSystemPowerAction(Device);
 
     UNREFERENCED_PARAMETER(TargetState);
+    GpuSpeedStop(P);
     UsbWatchStop(P);
     GovStop(P);
     KeAcquireGuardedMutex(&P->Lock);

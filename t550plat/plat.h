@@ -296,6 +296,13 @@ typedef struct _PLAT {
     ULONG            CxVote;
     ULONG            MxFloor;       /* lowest MX vote that keeps L3 >= boot level */
     ULONG            CxFloor;
+    KGUARDED_MUTEX   GpuLock;       /* before Lock; protects the three below */
+    VOID           (*GpuDrop)(PVOID Context);   /* t550disp runs the graphics chip at 400 MHz: CX stays up */
+    PVOID            GpuContext;
+    PVOID            GpuCallback, GpuReg;
+    LONG             GpuDegC;
+    BOOLEAN          GpuStopping;
+    ULONG            GpuAsked;
     ULONGLONG        TurboLeftUs;   /* time the CPU left TURBO (for MX hysteresis) */
     ULONG            MaxIdxAllowed; /* hardware/fuse limit (overclock indices only when switched on) */
 

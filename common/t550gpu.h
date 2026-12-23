@@ -140,6 +140,19 @@ typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T55
 #define T550_STAT_MAGIC     0x35355453u
 #define T550_STATS          6           /* programs that are remembered */
 
+/* the job that took the chip longest, for the report (registry GpuSlow) */
+#define T550_SLOW_DRAWS     28
+typedef struct _T550_SLOW {
+    unsigned int Us, Draws, KPixels, Targets;           /* KPixels: 1024 pixels that the drawings may touch at most */
+    struct {
+        unsigned short W, H, ClipW, ClipH, TexW, TexH;
+        unsigned short Count;                           /* corners */
+        unsigned char  Textures, NewTarget;
+        unsigned short VsUnits, PsUnits;                /* groups of 4 instructions */
+        unsigned int   Blend;
+    } Draw[T550_SLOW_DRAWS];
+} T550_SLOW;
+
 typedef struct _T550_STAT {
     unsigned int Magic;
     char         Name[20];              /* of the program */

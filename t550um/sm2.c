@@ -47,6 +47,11 @@ typedef struct _INS {
 #define REGS     192                    /* 48 registers */
 #define MAX_INS  900
 
+typedef struct _USE {                   /* what an instruction reads and writes */
+    unsigned char Src[8], Dst[4];
+    U32           Srcs, Dsts;
+} USE;
+
 typedef struct _TR {
     const U32  *T;
     U32         Words;
@@ -54,6 +59,8 @@ typedef struct _TR {
     int         Pixel, Err;
     INS         I[MAX_INS];
     U32         N;
+    USE         Use[MAX_INS];           /* of I, as long as Known says so (UseOf) */
+    unsigned char Known[MAX_INS];
     /* where Direct3D's registers live: first number of the group of four, SH_NONE = nowhere yet */
     unsigned char Temp[32], In[16], Tex[8], Out[16], Addr;
     U32         Next;                   /* next free group */
@@ -67,10 +74,14 @@ typedef struct _TR {
     unsigned char Read[16], ReadT[8];   /* components of the inputs that are read (pixel program) */
 } TR;
 
-static void Zero(void *P, unsigned long N)
+static void Zero(void *P, unsigned long N)      /* volatile: no call of memset, which is not there */
 {
     volatile unsigned char *b = P;
 
+    if (((U64)b & 7) == 0) {
+        for (; N >= 8; N -= 8, b += 8)
+            *(volatile U64 *)b = 0;
+    }
     while (N--)
         *b++ = 0;
 }
@@ -609,8 +620,10 @@ static void Declare(TR *t)
 
                     if (op == 65) {
                         m = 7;
-                    } else if (op == 66) {          /* texld: three coordinates and w, in their order */
-                        m = 15;
+                    } else if (op == 66) {          /* texld: two or three coordinates, and w if it is used */
+                        const U32 q = INDEX(t->T[at + len]);
+
+                        m = (q < 16 && p->SamplerKind[q] == 2 ? 3 : 7) | ((t->T[at] >> 16 & 0xFF) != 0 ? 8 : 0);
                     } else {
                         for (c = 0; c < 4; c++)
                             m |= 1u << (s >> (16 + 2 * c) & 3);
@@ -988,6 +1001,689 @@ static void Translate(TR *t, U32 At)
     Done(t, &d);
 }
 
+/* ---- making it shorter: straight on, without jumps, so every number has one last writer at every place ---- */
+
+#define HALF0 255                       /* our place for hr0.x in the tables */
+
+/* what does it read and write? The numbers of S[0..N-1] come first and in their order, constants left out */
+static void Uses(const INS *i, USE *u)
+{
+    const U32 kind = KIND(i->Op);
+    U32 k;
+
+    u->Srcs = u->Dsts = 0;
+    for (k = 0; k < i->N; k++) {
+        if (i->S[k].File == F_REG)
+            u->Src[u->Srcs++] = (unsigned char)i->S[k].Num;
+    }
+    if (i->Op == I_BARY)
+        u->Src[u->Srcs++] = 1;          /* r0.xy */
+    if (kind == 5) {
+        u->Src[u->Srcs++] = (unsigned char)(i->S[0].Num + 1u);
+        if (i->Three)
+            u->Src[u->Srcs++] = (unsigned char)(i->S[0].Num + 2u);
+    }
+    if (i->Op == I_ADDR)
+        u->Src[u->Srcs++] = HALF0;
+    if (i->Op == I_MOVREL)
+        u->Src[u->Srcs++] = A0;
+    if (i->Op == I_KILL)
+        u->Src[u->Srcs++] = P0;
+    if (i->Op == I_F2S) {
+        u->Dst[u->Dsts++] = HALF0;
+    } else if (kind == 5) {
+        for (k = 0; k < 4; k++)
+            u->Dst[u->Dsts++] = (unsigned char)(i->Dst + k);
+    } else if (kind != 0) {
+        u->Dst[u->Dsts++] = i->Dst;
+    }
+}
+
+static const USE *UseOf(TR *t, U32 N)
+{
+    if (!t->Known[N]) {
+        Uses(&t->I[N], &t->Use[N]);
+        t->Known[N] = 1;
+    }
+    return &t->Use[N];
+}
+
+static int Has(const unsigned char *List, U32 N, U32 Num)
+{
+    while (N--) {
+        if (List[N] == Num)
+            return 1;
+    }
+    return 0;
+}
+
+/* is number Num of the results of the whole program? */
+static int IsResult(const TR *t, U32 Num)
+{
+    U32 k;
+
+    for (k = 0; k < 16; k++) {
+        if (t->Out[k] != SH_NONE && Num >= t->Out[k] && Num < t->Out[k] + 4u)
+            return 1;
+    }
+    return 0;
+}
+
+/* is the value that Num has after instruction At still needed? */
+static int Needed(TR *t, U32 At, U32 Num)
+{
+    U32 n;
+
+    for (n = At + 1; n < t->N; n++) {
+        const USE *u = UseOf(t, n);
+
+        if (Has(u->Src, u->Srcs, Num))
+            return 1;
+        if (Has(u->Dst, u->Dsts, Num))
+            return 0;
+    }
+    return IsResult(t, Num);
+}
+
+/* a source that names copy C of number: what stands there after the copy is left out */
+static SRC Through(SRC Outer, SRC C)
+{
+    if (Outer.Abs) {
+        C.Abs = 1;
+        C.Neg = Outer.Neg;
+    } else {
+        C.Neg ^= Outer.Neg;
+    }
+    return C;
+}
+
+/* may instruction i have source s at place k? */
+static int Fits(const INS *i, U32 k, SRC s)
+{
+    const U32 kind = KIND(i->Op);
+
+    switch (kind) {
+    case 1:
+        return i->Op == I_MOV ? s.File != F_INT && !s.Neg && !s.Abs : s.File == F_REG && !s.Neg && !s.Abs;
+    case 2:
+        if (i->Op == I_BARY)
+            return 0;
+        return s.File != F_CONST || i->N < 2 || i->S[k ^ 1].File != F_CONST;
+    case 3:
+        if (s.Abs || (s.Neg && i->Op != I_MAD) || s.File == F_INT)
+            return 0;
+        if (k == 1)
+            return s.File == F_REG;
+        return s.File != F_CONST || i->S[2 - k].File != F_CONST;
+    case 4:
+        return s.File == F_REG;
+    default:
+        return s.File == F_REG && !s.Neg && !s.Abs;
+    }
+}
+
+/* sources that name a copy name the original instead */
+static void Forward(TR *t)
+{
+    SRC copy[REGS];
+    unsigned char is[REGS];
+    U32 n, k, r;
+    USE u;
+
+    Zero(is, sizeof(is));
+    for (n = 0; n < t->N; n++) {
+        INS *i = &t->I[n];
+
+        if (KIND(i->Op) == 5) {         /* the coordinates have to be neighbours */
+            const U32 many = i->Three ? 3 : 2, from = i->S[0].Num;
+            int ok = is[from] != 0;
+
+            for (k = 0; k < many && ok; k++)
+                ok = is[from + k] && copy[from + k].File == F_REG && !copy[from + k].Neg && !copy[from + k].Abs && copy[from + k].Num == copy[from].Num + k;
+            if (ok && (copy[from].Num & 3) + many <= 4)
+                i->S[0] = copy[from];
+            if (i->N > 1 && is[i->S[1].Num] && Fits(i, 1, copy[i->S[1].Num]))
+                i->S[1] = copy[i->S[1].Num];
+        } else if (i->Op != I_BARY) {
+            for (k = 0; k < i->N; k++) {
+                if (i->S[k].File == F_REG && i->S[k].Num < REGS && is[i->S[k].Num]) {
+                    const SRC s = Through(i->S[k], copy[i->S[k].Num]);
+
+                    if (Fits(i, k, s)) {
+                        i->S[k] = s;
+                    } else if (i->Op == I_MOV && s.File != F_INT) {
+                        i->Op = I_ABSNEG;       /* a plain copy of a changed one */
+                        i->S[k] = s;
+                    } else if (i->Op == I_MAD && k < 2 && !s.Abs && i->S[k ^ 1].File == F_REG && !i->S[k ^ 1].Abs) {
+                        const SRC other = i->S[k ^ 1];  /* the factors change places */
+
+                        if (Fits(i, 0, s) && k == 1) {
+                            i->S[0] = s;
+                            i->S[1] = other;
+                        }
+                    }
+                }
+            }
+        }
+        t->Known[n] = 0;
+        Uses(i, &u);
+        for (k = 0; k < u.Dsts; k++) {
+            if (u.Dst[k] >= REGS)
+                continue;
+            is[u.Dst[k]] = 0;
+            for (r = 0; r < REGS; r++) {
+                if (is[r] && copy[r].File == F_REG && copy[r].Num == u.Dst[k])
+                    is[r] = 0;
+            }
+        }
+        if ((i->Op == I_MOV || i->Op == I_ABSNEG) && !i->Sat && i->Dst < REGS && !(i->S[0].File == F_REG && (i->S[0].Num == i->Dst || i->S[0].Num >= REGS))) {
+            copy[i->Dst] = i->S[0];
+            is[i->Dst] = 1;
+        }
+    }
+}
+
+/* leaves out what nobody reads, from the end to the start */
+static int Sweep(TR *t)
+{
+    unsigned char live[256];
+    U32 n, k, to = t->N;
+    int less = 0;
+    USE u;
+
+    for (k = 0; k < 256; k++)
+        live[k] = (unsigned char)IsResult(t, k);
+    for (n = t->N; n-- > 0;) {
+        INS *i = &t->I[n];
+        int need = KIND(i->Op) == 0;
+
+        Uses(i, &u);
+        for (k = 0; k < u.Dsts; k++)
+            need |= live[u.Dst[k]];
+        if (i->Op == I_MOV && i->S[0].File == F_REG && i->S[0].Num == i->Dst)
+            need = 0;                   /* onto itself */
+        if (!need) {
+            less = 1;
+            continue;
+        }
+        for (k = 0; k < u.Dsts; k++)
+            live[u.Dst[k]] = 0;
+        for (k = 0; k < u.Srcs; k++)
+            live[u.Src[k]] = 1;
+        t->I[--to] = *i;
+    }
+    for (k = 0; to + k < t->N; k++)
+        t->I[k] = t->I[to + k];
+    t->N = k;
+    Zero(t->Known, sizeof(t->Known));
+    return less;
+}
+
+/* is number Num read or written between two instructions, both left out? */
+static int Touched(TR *t, U32 From, U32 To, U32 Num)
+{
+    U32 n;
+
+    for (n = From + 1; n < To; n++) {
+        const USE *u = UseOf(t, n);
+
+        if (Has(u->Src, u->Srcs, Num) || Has(u->Dst, u->Dsts, Num))
+            return 1;
+    }
+    return 0;
+}
+
+/* can everything that reads Num between two instructions read another number instead? Not coordinates: they are neighbours */
+static int CanRename(TR *t, U32 From, U32 To, U32 Num)
+{
+    U32 n;
+
+    for (n = From + 1; n < To; n++) {
+        if (KIND(t->I[n].Op) == 5 && Has(UseOf(t, n)->Src, UseOf(t, n)->Srcs, Num))
+            return 0;
+    }
+    return 1;
+}
+
+static void Rename(TR *t, U32 From, U32 To, U32 Num, U32 New)
+{
+    U32 n, k;
+
+    for (n = From + 1; n < To; n++) {
+        for (k = 0; k < t->I[n].N; k++) {
+            if (t->I[n].S[k].File == F_REG && t->I[n].S[k].Num == Num) {
+                t->I[n].S[k].Num = (unsigned short)New;
+                t->Known[n] = 0;
+            }
+        }
+    }
+}
+
+static void Drop(TR *t, U32 At)
+{
+    t->I[At].Op = I_MOV;                /* onto itself: Sweep takes it out */
+    t->I[At].N = 1;
+    t->I[At].Sat = 0;
+    t->I[At].Dst = 0;
+    t->I[At].S[0] = Reg(0);
+    t->Known[At] = 0;
+}
+
+/* the last instruction before At that writes Num, or N */
+static U32 Writer(TR *t, U32 At, U32 Num)
+{
+    while (At-- > 0) {
+        if (Has(UseOf(t, At)->Dst, UseOf(t, At)->Dsts, Num))
+            return At;
+    }
+    return t->N;
+}
+
+/* a result that is only copied goes to the copy's place at once */
+static int Direct(TR *t)
+{
+    U32 n, k, j;
+    int less = 0;
+
+    for (n = 0; n < t->N; n++) {
+        INS *m = &t->I[n];
+        const U32 to = m->Dst, from = m->S[0].Num;
+        const int clamp = m->Op == I_MAX && m->Sat && m->S[1].File == F_REG && m->S[1].Num == from && !m->S[0].Neg && !m->S[0].Abs && !m->S[1].Neg && !m->S[1].Abs;
+
+        if (!(m->Op == I_MOV || clamp) || m->S[0].File != F_REG || to >= REGS || from >= REGS)
+            continue;
+        if (to == from && !clamp)
+            continue;
+        j = Writer(t, n, from);
+        if (j >= t->N)
+            continue;
+        if (KIND(t->I[j].Op) != 5) {
+            const U32 kind = KIND(t->I[j].Op);
+
+            if (t->I[j].Op == I_BARY && clamp)
+                continue;
+            if (clamp && ((kind != 2 && kind != 3) || t->I[j].Op == I_CMPS || t->I[j].Op == I_SEL || Touched(t, j, n, from)))
+                continue;               /* only arithmetic can clamp its result, and nobody else may want it as it was */
+            if ((to != from && (Needed(t, n, from) || Touched(t, j, n, to))) || !CanRename(t, j, n, from))
+                continue;
+            t->I[j].Dst = (unsigned char)to;
+            t->I[j].Sat |= (unsigned char)clamp;
+            t->Known[j] = 0;
+            Rename(t, j, n, from, to);
+            Drop(t, n);
+            less = 1;
+        } else if (!clamp) {            /* four results of a texture together */
+            const U32 base = t->I[j].Dst, part = from - base;
+            U32 at[4], ok = to >= part && ((to - part) & 3) == 0, goal = to - part;
+
+            if (!ok || goal == base)
+                continue;
+            for (k = 0; k < 4 && ok; k++) {
+                U32 q;
+
+                at[k] = t->N;
+                for (q = j + 1; q < t->N; q++) {
+                    const INS *i = &t->I[q];
+
+                    if (i->Op == I_MOV && i->S[0].File == F_REG && i->S[0].Num == base + k && i->Dst == goal + k) {
+                        at[k] = q;
+                        break;
+                    }
+                    if (Has(UseOf(t, q)->Dst, UseOf(t, q)->Dsts, base + k))
+                        break;
+                }
+                if (at[k] < t->N)
+                    ok = !Needed(t, at[k], base + k) && !Touched(t, j, at[k], goal + k) && CanRename(t, j, at[k], base + k);
+                else
+                    ok = !Needed(t, j, base + k) && !Needed(t, j, goal + k);
+            }
+            if (!ok)
+                continue;
+            for (k = 0; k < 4; k++) {
+                if (at[k] < t->N) {
+                    Rename(t, j, at[k], base + k, goal + k);
+                    Drop(t, at[k]);
+                }
+            }
+            t->I[j].Dst = (unsigned char)goal;
+            t->Known[j] = 0;
+            less = 1;
+        }
+    }
+    return less;
+}
+
+/* cycles that have to lie between the instruction that writes Num and this reader (ir3_delay.c) */
+static U32 Gap(const INS *i, U32 Num)
+{
+    const U32 kind = KIND(i->Op);
+
+    if (Num == A0 || Num == P0 || kind == 0 || kind >= 4)
+        return 6;
+    if (kind == 3 && i->S[2].File == F_REG && Num == i->S[2].Num && !(i->S[0].File == F_REG && i->S[0].Num == Num) && i->S[1].Num != Num && i->Op == I_MAD)
+        return 1;                       /* the number that is added is read two cycles later */
+    return 3;
+}
+
+#define WINDOW 64                       /* how far an instruction may move up */
+#define MAX_EDGES (16 * MAX_INS)
+
+typedef struct _ORDER {                 /* callers take turns, as with the rest */
+    INS            Out[MAX_INS];
+    USE            Use[MAX_INS];
+    U32            Way[MAX_INS], Start[MAX_INS];
+    unsigned short Wait[MAX_INS];       /* how many instructions have to come before it that are not placed yet */
+    unsigned char  Gone[MAX_INS];
+    /* who has to come after whom: Head[n] = first entry for n, 0 = none; Num = the number that is handed over, or 256 */
+    unsigned short Head[MAX_INS], Next[MAX_EDGES], To[MAX_EDGES], Num[MAX_EDGES];
+    U32            Edges;
+    /* while the lists are made */
+    unsigned short Writer[256];         /* + 1 */
+    unsigned short Reader[256];         /* first entry of the readers since then, 0 = none */
+    unsigned short RNext[8 * MAX_INS], RWho[8 * MAX_INS];
+} ORDER;
+
+static void After(TR *t, ORDER *o, U32 First, U32 Then, U32 Num)
+{
+    const U32 e = ++o->Edges;
+
+    if (e >= MAX_EDGES) {
+        Fail(t, SH_BIG);
+        o->Edges = 0;
+        return;
+    }
+    o->To[e] = (unsigned short)Then;
+    o->Num[e] = (unsigned short)Num;
+    o->Next[e] = o->Head[First];
+    o->Head[First] = (unsigned short)e;
+    o->Wait[Then]++;
+}
+
+/* cycles until instruction N can use number Num of instruction From: a guess for the slow ones */
+static U32 Late(const TR *t, U32 From, U32 N, U32 Num)
+{
+    const U32 kind = KIND(t->I[From].Op);
+
+    return kind == 5 ? 30 : kind == 4 ? 10 : Gap(&t->I[N], Num);
+}
+
+/* other instructions into the waiting times: always the one that can start first; of those the one with the longest way to the end */
+static void Order(TR *t)
+{
+    static ORDER work;
+    ORDER *o = &work;
+    U32 n, k, e, now = 0, done, first = 0, reads = 0, kill = MAX_INS, bary[4 * SH_LINKS], barys = 0;
+
+    Zero(o->Writer, sizeof(o->Writer));
+    Zero(o->Reader, sizeof(o->Reader));
+    o->Edges = 0;
+    for (n = 0; n < t->N; n++) {
+        const USE *u = &o->Use[n];
+
+        Uses(&t->I[n], &o->Use[n]);
+        o->Head[n] = 0;
+        o->Wait[n] = 0;
+        o->Gone[n] = 0;
+        o->Start[n] = 0;
+        for (k = 0; k < u->Srcs; k++) {         /* after the one that writes what it reads */
+            const U32 r = u->Src[k];
+
+            if (o->Writer[r])
+                After(t, o, o->Writer[r] - 1u, n, r);
+        }
+        for (k = 0; k < u->Dsts; k++) {         /* after all that still read or have written what it writes */
+            const U32 r = u->Dst[k];
+
+            for (e = o->Reader[r]; e != 0; e = o->RNext[e]) {
+                if (o->RWho[e] != n)
+                    After(t, o, o->RWho[e], n, 256);
+            }
+            if (o->Writer[r])
+                After(t, o, o->Writer[r] - 1u, n, 256);
+        }
+        if (t->I[n].Op == I_KILL) {             /* ir3_sched.c: no kill before the last value from the corners */
+            if (kill != MAX_INS)
+                After(t, o, kill, n, 256);
+            for (k = 0; k < barys; k++)
+                After(t, o, bary[k], n, 256);
+            barys = 0;
+            kill = n;
+        }
+        if (t->I[n].Op == I_BARY && barys < 4 * SH_LINKS)
+            bary[barys++] = n;
+        for (k = 0; k < u->Dsts; k++) {
+            o->Writer[u->Dst[k]] = (unsigned short)(n + 1);
+            o->Reader[u->Dst[k]] = 0;
+        }
+        for (k = 0; k < u->Srcs; k++) {
+            const U32 r = u->Src[k];
+
+            if (Has(u->Dst, u->Dsts, r))        /* whoever writes it next comes after this one as a writer */
+                continue;
+            reads++;
+            o->RWho[reads] = (unsigned short)n;
+            o->RNext[reads] = o->Reader[r];
+            o->Reader[r] = (unsigned short)reads;
+        }
+    }
+    if (t->Err)
+        return;
+    for (n = t->N; n-- > 0;) {                  /* the longest way from here to the end */
+        o->Way[n] = 1;
+        for (e = o->Head[n]; e != 0; e = o->Next[e]) {
+            const U32 w = o->Way[o->To[e]] + 1 + (o->Num[e] < 256 ? Late(t, n, o->To[e], o->Num[e]) : 0);
+
+            if (w > o->Way[n])
+                o->Way[n] = w;
+        }
+    }
+    for (done = 0; done < t->N; done++) {
+        U32 best = t->N, when = 0, seen = 0;
+
+        while (o->Gone[first])
+            first++;
+        for (n = first; n < t->N && seen < WINDOW; n++) {
+            U32 at;
+
+            if (o->Gone[n])
+                continue;
+            seen++;
+            if (o->Wait[n] != 0 || (t->I[n].Op == I_END && done + 1 != t->N))
+                continue;
+            at = o->Start[n] > now ? o->Start[n] : now;
+            if (best == t->N || at < when || (at == when && o->Way[n] > o->Way[best])) {
+                best = n;
+                when = at;
+            }
+        }
+        if (best == t->N) {                     /* cannot be: the first one that is left waits for nobody */
+            Fail(t, SH_BAD);
+            return;
+        }
+        o->Gone[best] = 1;
+        o->Out[done] = t->I[best];
+        now = when + 1;
+        for (e = o->Head[best]; e != 0; e = o->Next[e]) {
+            const U32 m = o->To[e];
+
+            o->Wait[m]--;
+            if (o->Num[e] < 256) {
+                const U32 g = now + Late(t, best, m, o->Num[e]);
+
+                if (g > o->Start[m])
+                    o->Start[m] = g;
+            }
+        }
+    }
+    for (n = 0; n < t->N; n++)
+        t->I[n] = o->Out[n];
+}
+
+static void MoveSlot(unsigned char *Slot, const unsigned char *Now)
+{
+    if (*Slot != SH_NONE)
+        *Slot = Now[*Slot / 4];
+}
+
+/* groups of four numbers that are not needed at the same time share a register: with fewer registers the chip works on more pixels at once */
+static void Pack(TR *t)
+{
+    U32 first[REGS / 4], last[REGS / 4], free_[REGS / 4], g, n, k, r, top = 0;
+    unsigned char now[REGS / 4];
+    USE u;
+
+    for (g = 0; g < REGS / 4; g++) {
+        first[g] = ~0u;
+        last[g] = 0;
+        free_[g] = 0;                   /* from this instruction on nobody has the register */
+        now[g] = SH_NONE;
+    }
+    for (n = 0; n < t->N; n++) {        /* times: 2 * n + 1 reading, 2 * n + 2 writing */
+        Uses(&t->I[n], &u);
+        for (k = 0; k < u.Srcs; k++) {
+            if (u.Src[k] < REGS) {
+                g = u.Src[k] / 4;
+                if (first[g] == ~0u)
+                    first[g] = 2 * n + 1;
+                last[g] = 2 * n + 1;
+            }
+        }
+        for (k = 0; k < u.Dsts; k++) {
+            if (u.Dst[k] < REGS) {
+                g = u.Dst[k] / 4;
+                if (first[g] == ~0u)
+                    first[g] = 2 * n + 2;
+                if (last[g] < 2 * n + 2)
+                    last[g] = 2 * n + 2;
+            }
+        }
+    }
+    for (k = 0; k < 16; k++) {
+        if (t->Out[k] != SH_NONE) {
+            last[t->Out[k] / 4] = ~0u - 1;
+            if (first[t->Out[k] / 4] == ~0u)
+                first[t->Out[k] / 4] = 2 * t->N;
+        }
+        if (!t->Pixel && t->In[k] != SH_NONE) {         /* the chip fills them before the start: they keep their places */
+            g = t->In[k] / 4;
+            now[g] = (unsigned char)(4 * g);
+            free_[g] = last[g];
+            if (g + 1 > top)
+                top = g + 1;
+        }
+    }
+    if (t->Pixel) {
+        now[0] = 0;
+        free_[0] = last[0];
+        top = 1;
+    }
+    for (;;) {                          /* by the time of their first use */
+        g = REGS / 4;
+        for (k = 0; k < REGS / 4; k++) {
+            if (now[k] == SH_NONE && first[k] != ~0u && (g == REGS / 4 || first[k] < first[g]))
+                g = k;
+        }
+        if (g == REGS / 4)
+            break;
+        for (r = 0; r < REGS / 4 && free_[r] >= first[g]; r++) {
+        }
+        if (r == REGS / 4) {
+            Fail(t, SH_BIG);
+            return;
+        }
+        now[g] = (unsigned char)(4 * r);
+        free_[r] = last[g];
+        if (r + 1 > top)
+            top = r + 1;
+    }
+    for (n = 0; n < t->N; n++) {
+        INS *i = &t->I[n];
+
+        for (k = 0; k < i->N; k++) {
+            if (i->S[k].File == F_REG && i->S[k].Num < REGS)
+                i->S[k].Num = (unsigned short)(now[i->S[k].Num / 4] + (i->S[k].Num & 3));
+        }
+        if (KIND(i->Op) != 0 && i->Op != I_F2S && i->Dst < REGS)
+            i->Dst = (unsigned char)(now[i->Dst / 4] + (i->Dst & 3));
+    }
+    for (k = 0; k < 16; k++)
+        MoveSlot(&t->Out[k], now);
+    t->Next = 4 * top;
+}
+
+/* numbers that no pixel reads any more do not have to be worked out at the corners and sent along */
+static void Links(TR *t)
+{
+    SH_PROGRAM *p = t->P;
+    unsigned char used[4 * SH_LINKS], now[4 * SH_LINKS];
+    U32 n, k, c, size = 0;
+
+    if (!t->Pixel)
+        return;
+    Zero(used, sizeof(used));
+    for (n = 0; n < t->N; n++) {
+        if (t->I[n].Op == I_BARY)
+            used[t->I[n].S[0].Num] = 1;
+    }
+    /* the places were given out in the order of the links and their components: this keeps it */
+    for (n = 0; n < p->LinkSize; n++) {
+        for (k = 0; k < SH_LINKS; k++) {
+            U32 at = p->Link[k], left = 0, first = size;
+
+            if (at != n || p->LinkMask[k] == 0)
+                continue;
+            for (c = 0; c < 4; c++) {
+                if (!(p->LinkMask[k] >> c & 1))
+                    continue;
+                if (used[at]) {
+                    now[at] = (unsigned char)size++;
+                    left |= 1u << c;
+                }
+                at++;
+            }
+            n = at - 1;
+            p->LinkMask[k] = (unsigned char)left;
+            p->Link[k] = (unsigned char)(left ? first : SH_NONE);
+            break;
+        }
+    }
+    p->LinkSize = size;
+    for (n = 0; n < t->N; n++) {
+        if (t->I[n].Op == I_BARY)
+            t->I[n].S[0].Num = now[t->I[n].S[0].Num];
+    }
+}
+
+static void Shorten(TR *t)
+{
+    U32 n, k;
+
+    for (n = 0; n < 12; n++) {
+        int less;
+
+        Forward(t);
+        less = Sweep(t);
+        less |= Direct(t);
+        less |= Sweep(t);
+        if (!less)
+            break;
+    }
+    Links(t);
+    Order(t);
+    Pack(t);
+    t->P->Samplers = 0;                 /* a texture that is read for nothing is not read any more */
+    for (n = 0, k = t->N; n < t->N; n++) {
+        if (t->I[n].Op == I_BARY) {
+            t->I[n].Last = 0;
+            k = n;
+        }
+        if (KIND(t->I[n].Op) == 5)
+            t->P->Samplers |= 1u << t->I[n].Samp;
+    }
+    if (k < t->N)
+        t->I[k].Last = 1;               /* (ei): the chip may forget the corners' values after this one */
+}
+
 /* ---- waiting times, flags and the final words ---- */
 
 typedef struct _WAIT {
@@ -1082,7 +1778,6 @@ static void Emit(TR *t, U64 Word)
 
 #define SS (1ull << 44)
 #define SY (1ull << 60)
-#define HALF0 255                       /* our place for hr0.x in the tables */
 
 static void Finish(TR *t)
 {
@@ -1095,55 +1790,25 @@ static void Finish(TR *t)
     for (n = 0; n < t->N; n++) {
         INS *i = &t->I[n];
         const U32 kind = KIND(i->Op);
-        U32 src[8], srcs = 0, dst[4], dsts = 0, wait = 0, end = i->Op == I_END;
+        U32 wait = 0, end = i->Op == I_END;
         U64 flags = 0;
+        USE u;
 
-        /* what does it read and write? */
-        for (k = 0; k < i->N; k++) {
-            if (i->S[k].File == F_REG)
-                src[srcs++] = i->S[k].Num;
-        }
-        if (i->Op == I_BARY)
-            src[srcs++] = 1;            /* r0.xy */
-        if (kind == 5) {
-            src[srcs++] = i->S[0].Num + 1u;
-            if (i->Three)
-                src[srcs++] = i->S[0].Num + 2u;
-        }
-        if (i->Op == I_ADDR)
-            src[srcs++] = HALF0;
-        if (i->Op == I_MOVREL)
-            src[srcs++] = A0;
-        if (i->Op == I_KILL)
-            src[srcs++] = P0;
-        if (i->Op == I_F2S) {
-            dst[dsts++] = HALF0;
-        } else if (kind == 5) {
-            for (k = 0; k < 4; k++)
-                dst[dsts++] = i->Dst + k;
-        } else if (kind != 0) {
-            dst[dsts++] = i->Dst;
-        }
-        for (k = 0; k < srcs; k++) {
-            int gap = kind == 0 || kind >= 4 ? 6 : 3, ready;
+        Uses(i, &u);
+        for (k = 0; k < u.Srcs; k++) {
+            const int ready = w.Ready[u.Src[k]] + (int)Gap(i, u.Src[k]);
 
-            if (w.Ss[src[k]])
+            if (w.Ss[u.Src[k]])
                 flags |= SS;
-            if (w.Sy[src[k]])
+            if (w.Sy[u.Src[k]])
                 flags |= SY;
-            if (src[k] == A0 || src[k] == P0)
-                gap = 6;
-            else if (kind == 3 && i->S[2].File == F_REG && src[k] == i->S[2].Num &&
-                     !(i->S[0].File == F_REG && i->S[0].Num == src[k]) && i->S[1].Num != src[k] && i->Op == I_MAD)
-                gap = 1;                /* the number that is added is read two cycles later */
-            ready = w.Ready[src[k]] + gap;
             if (ready > w.Now + (int)wait)
                 wait = (U32)(ready - w.Now);
         }
-        for (k = 0; k < dsts; k++) {
-            if (w.Ss[dst[k]] || w.Used[dst[k]])
+        for (k = 0; k < u.Dsts; k++) {
+            if (w.Ss[u.Dst[k]] || w.Used[u.Dst[k]])
                 flags |= SS;
-            if (w.Sy[dst[k]])
+            if (w.Sy[u.Dst[k]])
                 flags |= SY;
         }
         if (end) {                      /* everything has to be there */
@@ -1176,18 +1841,18 @@ static void Finish(TR *t)
             Zero(w.Sy, sizeof(w.Sy));
         Emit(t, Encode(i) | flags);
         w.Now++;
-        for (k = 0; k < srcs; k++) {
+        for (k = 0; k < u.Srcs; k++) {
             if (kind >= 4)
-                w.Used[src[k]] = 1;
-            if (src[k] < REGS && src[k] > top)
-                top = src[k];
+                w.Used[u.Src[k]] = 1;
+            if (u.Src[k] < REGS && u.Src[k] > top)
+                top = u.Src[k];
         }
-        for (k = 0; k < dsts; k++) {
-            w.Ready[dst[k]] = kind >= 4 ? -1000 : w.Now - 1 + 1;
-            w.Ss[dst[k]] = kind == 4;
-            w.Sy[dst[k]] = kind == 5;
-            if (dst[k] < REGS && dst[k] > top)
-                top = dst[k];
+        for (k = 0; k < u.Dsts; k++) {
+            w.Ready[u.Dst[k]] = kind >= 4 ? -1000 : w.Now - 1 + 1;
+            w.Ss[u.Dst[k]] = kind == 4;
+            w.Sy[u.Dst[k]] = kind == 5;
+            if (u.Dst[k] < REGS && u.Dst[k] > top)
+                top = u.Dst[k];
         }
     }
     t->P->Regs = top / 4 + 1;
@@ -1272,6 +1937,9 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
     if (t->Err)
         return t->Err;
     Put(t, I_END, SH_NONE)->N = 0;
+    Shorten(t);
+    if (t->Err)
+        return t->Err;
     if (t->Pixel) {
         for (k = 0; k < 4; k++)
             Out->Color[k] = t->Out[k];
@@ -1290,6 +1958,9 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
     top = t->Next / 4;
     if (Out->Regs < top)
         Out->Regs = top;
-    Out->Half = t->Relative ? 1 : 0;
+    for (k = 0; k < t->N; k++) {
+        if (t->I[k].Op == I_F2S)
+            Out->Half = 1;
+    }
     return t->Err;
 }

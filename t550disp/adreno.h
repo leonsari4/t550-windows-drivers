@@ -19,6 +19,11 @@
 #define AD_HANG      13     /* a later job did not end */
 #define AD_DRAW      14     /* the first drawings were wrong (trial.c) */
 
+/* why it does not run at 400 MHz (registry Live\FastWhy) */
+#define AD_FAST_BUSY  1     /* a job was still running: asked again */
+#define AD_FAST_CLOCK 2     /* the clock did not follow */
+#define AD_FAST_WRONG 3     /* the small pictures after it were wrong, or did not end */
+
 #define AD_BATCH     16     /* most copies per call of AdrenoCopy */
 
 #define AD_WORDS     7000   /* most words per call of AdrenoRun */
@@ -51,6 +56,8 @@ typedef struct _ADRENO {
     /* for the report */
     ULONG           Version, Copies, Batches, Lists, LongestUs, Irqs, IrqErrors, Mask;
     ULONGLONG       SumUs;
+    BOOLEAN         Fast;           /* 400 MHz */
+    ULONG           FastWhy;        /* AD_FAST_*: why not */
 } ADRENO;
 
 /* PASSIVE_LEVEL, one caller at a time for all but AdrenoIsr */
@@ -59,6 +66,7 @@ VOID    AdrenoStop(ADRENO *A);
 BOOLEAN AdrenoCan(const AD_COPY *C);
 BOOLEAN AdrenoCopy(ADRENO *A, const AD_COPY *C, ULONG N);      /* FALSE = did not end: the chip is out of use then */
 BOOLEAN AdrenoRun(ADRENO *A, const ULONG *Words, ULONG N);      /* a command list of draw.c, up to AD_WORDS words; the same */
+BOOLEAN AdrenoFast(ADRENO *A, BOOLEAN Fast);    /* 400 or 266 MHz; FALSE = not done. 400 only with the voltage for it (t550plat) */
 BOOLEAN AdrenoIsr(ADRENO *A);                                   /* TRUE = it was the chip; then AdrenoDpc has to follow */
 VOID    AdrenoDpc(ADRENO *A);
 ULONG   AdrenoCrc32(const UCHAR *Data, ULONG Len);

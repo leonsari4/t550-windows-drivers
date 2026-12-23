@@ -972,6 +972,7 @@ VOID DvfsStatus(PPLAT P, T550_TEXT *T)
     T550Text(T, "CX / MX        : %u / %u mV (votes %u / %u, floors %u / %u)\r\n",
              PmicSmpsUv(&P->S1, NULL) / 1000, PmicLdoUv(&P->L3, NULL) / 1000,
              P->CxVote, P->MxVote, P->CxFloor, P->MxFloor);
+    T550Text(T, "GPU voltage    : %s, asked for %u times, hottest place %d C\r\n", P->GpuDrop != NULL ? "for 400 MHz" : "for 266 MHz", P->GpuAsked, P->GpuDegC);
     T550Text(T, "L7 (PLL 1.8 V) : %u mV\r\n", PmicLdoUv(&P->L7, &en7) / 1000);
     T550Text(T, "Max allowed    : %u MHz   voltage control: %s   TURBO: %s\r\n",
              g_Freq[GovTopIdx(P)].Khz / 1000, P->VoltOk ? "yes" : P->NoVoltReason,
