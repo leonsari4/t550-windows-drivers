@@ -1372,6 +1372,7 @@ static DECLSPEC_NOINLINE VOID TellLong(UM_DEVICE *D, const PLAN *P)
     UINT i, k;
 
     P->Ps->Told = TRUE;
+    Trace("long program: %s, %u instructions, %u bytes\r\n", D->Stat.Name, P->Ps->Words, P->Ps->Bytes);
     for (i = 0; i < sizeof(desk) && (D->Stat.Name[i] | 32) == (desk[i] | 32); i++) {
     }
     if (i < sizeof(desk) - 1 || !P->Ps->Tokens || InterlockedIncrement(&many) > 2 * T550_LONGS)
