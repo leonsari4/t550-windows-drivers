@@ -159,6 +159,26 @@ VOID LiveReport(SCREEN *s, NTSTATUS Status)
  * programs (x86) get t550um32.dll in SysWOW64. For the display-only mode the entries go again, so that nothing looks for
  * these files.
  */
+/* what programs are told about the graphics chip; without this Windows calls it "Software Adapter" */
+static VOID NameChip(HANDLE K)
+{
+    static const struct {
+        PCWSTR Name, Text;
+    } info[] = {
+        {L"HardwareInformation.AdapterString", L"Qualcomm Adreno 306 T550"},
+        {L"HardwareInformation.ChipType", L"Adreno 306"},
+        {L"HardwareInformation.DacType", L"Internal"},
+        {L"HardwareInformation.BiosString", L"None"},
+    };
+    UNICODE_STRING n;
+    ULONG i;
+
+    for (i = 0; i < ARRAYSIZE(info); i++) {
+        RtlInitUnicodeString(&n, info[i].Name);
+        (VOID)ZwSetValueKey(K, &n, 0, REG_SZ, (PVOID)info[i].Text, (ULONG)(wcslen(info[i].Text) + 1) * sizeof(WCHAR));
+    }
+}
+
 VOID NameUserDriver(SCREEN *s, BOOLEAN Full)
 {
     static const WCHAR name[] = L"t550um.dll\0", name32[] = L"t550um32.dll\0";        /* lists of strings: two zeros at the end */
@@ -167,6 +187,7 @@ VOID NameUserDriver(SCREEN *s, BOOLEAN Full)
 
     if (!NT_SUCCESS(IoOpenDeviceRegistryKey(s->Pdo, PLUGPLAY_REGKEY_DRIVER, KEY_READ | KEY_WRITE, &k)))
         return;
+    NameChip(k);
     RtlInitUnicodeString(&n, L"UserModeDriverName");
     RtlInitUnicodeString(&n32, L"UserModeDriverNameWow");
     if (Full) {

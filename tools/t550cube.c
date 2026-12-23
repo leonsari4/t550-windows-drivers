@@ -237,17 +237,12 @@ static void Cube(float A, float B, float X, float Y, float Z, float Size)
     const float mv[16] = {Size, 0, 0, 0, 0, Size, 0, 0, 0, 0, Size, 0, X, Y, Z, 1};
     const float f = 1.9f, pr[16] = {f * (float)g_H / (float)g_W, 0, 0, 0, 0, f, 0, 0, 0, 0, 20.0f / 19.0f, 1, 0, 0, -20.0f / 19.0f, 0};
     float       r[16], m[16], c[32];
-    int         i, j;
 
     Mul(r, ry, rx);
     Mul(m, r, mv);
     Mul(m, m, pr);
-    for (i = 0; i < 4; i++) {
-        for (j = 0; j < 4; j++) {
-            c[4 * i + j] = m[4 * j + i];
-            c[16 + 4 * i + j] = r[4 * j + i];
-        }
-    }
+    memcpy(c, m, sizeof(m));            /* rows here are columns there: that turns "corner times matrix" into mul(matrix, corner) */
+    memcpy(c + 16, r, sizeof(r));
     ID3D11DeviceContext_UpdateSubresource(g_Ctx, (ID3D11Resource *)g_Consts, 0, NULL, c, 0, 0);
     ID3D11DeviceContext_DrawIndexed(g_Ctx, 36, 0, 0);
 }
@@ -267,7 +262,7 @@ static HRESULT Picture(double Time)
     ID3D11DeviceContext_ClearRenderTargetView(g_Ctx, g_Rt, bg);
     ID3D11DeviceContext_ClearDepthStencilView(g_Ctx, g_Zv, D3D11_CLEAR_DEPTH, 1, 0);
     Cube(t * 0.9f, t * 0.6f, 0, 0, 5, 1);
-    Cube(-t * 1.7f, t * 1.1f, 1.9f * cosf(t * 0.8f), 0.7f * sinf(t * 1.3f), 5 + 1.9f * sinf(t * 0.8f), 0.4f);
+    Cube(-t * 1.7f, t * 1.1f, 1.6f * cosf(t * 0.8f), 0.7f * sinf(t * 1.3f), 5 + 1.6f * sinf(t * 0.8f), 0.4f);
     return IDXGISwapChain_Present(g_Swap, 1, 0);
 }
 
