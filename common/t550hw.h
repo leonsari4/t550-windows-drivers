@@ -172,6 +172,7 @@ typedef struct _T550_WORKER {
 NTSTATUS T550WorkerStart(_Out_ PT550_WORKER W, ULONG PeriodUs, BOOLEAN HighRes, KPRIORITY Priority,
                          _In_ T550_TICK_FN *Fn, _In_opt_ PVOID Context);
 VOID     T550WorkerSetPeriod(_Inout_ PT550_WORKER W, ULONG PeriodUs);
+VOID     T550WorkerKick(_Inout_ PT550_WORKER W);       /* the next tick now; at any level up to DISPATCH_LEVEL */
 VOID     T550WorkerStop(_Inout_ PT550_WORKER W);
 
 #endif /* T550HW_H */

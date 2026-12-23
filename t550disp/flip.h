@@ -26,6 +26,8 @@ typedef struct _FLIP {
     ULONG           Why;
     ULONG           Reg[FLIP_NREG]; /* what the checks saw */
     ULONG           RefreshUs;      /* measured time of one refresh */
+    ULONG           LeadUs;         /* the display unit takes a picture over so long before its counter goes on; 0 = not known */
+    ULONG           LeadSpread;     /* ... and how far the measurements lie apart */
     ULONG           Flips;
     ULONG           LongestWaitUs;
     ULONGLONG       WaitUs;

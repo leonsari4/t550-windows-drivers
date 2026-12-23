@@ -1362,6 +1362,54 @@ static DECLSPEC_NOINLINE BOOL Tighten(PLAN *P, const SOURCE *S, const CALL *C, U
     return TRUE;
 }
 
+/* a long pixel program of Windows' desktop: with everything it is drawn with into the report, once each */
+static DECLSPEC_NOINLINE VOID TellLong(UM_DEVICE *D, const PLAN *P)
+{
+    static volatile LONG many;
+    static const char desk[] = "dwm.exe";
+    const T550_CMD_DRAW_DATA *d = &P->D;
+    T550_LONG *l;
+    UINT i, k;
+
+    P->Ps->Told = TRUE;
+    for (i = 0; i < sizeof(desk) && (D->Stat.Name[i] | 32) == (desk[i] | 32); i++) {
+    }
+    if (i < sizeof(desk) - 1 || !P->Ps->Tokens || InterlockedIncrement(&many) > 2 * T550_LONGS)
+        return;
+    l = UmZero(sizeof(*l));
+    if (!l)
+        return;
+    l->Magic = T550_LONG_MAGIC;
+    l->Words = P->Ps->Bytes / 4;
+    l->Chip = P->Ps->Words;
+    CopyMemory(l->Name, D->Stat.Name, sizeof(l->Name));
+    l->Target[0] = d->Width;
+    l->Target[1] = d->Height;
+    l->Target[2] = d->Format;
+    l->Target[3] = d->Blend;
+    l->Target[4] = (UINT)(d->Clip.Right - d->Clip.Left);
+    l->Target[5] = (UINT)(d->Clip.Bottom - d->Clip.Top);
+    for (i = 0; i < d->Textures && i < ARRAYSIZE(l->Tex); i++) {
+        const T550_TEXTURE *t = &P->T[i];
+        const UINT *s = D->Tss[t->Unit & 15];
+
+        l->Tex[i].Width = t->Width;
+        l->Tex[i].Height = t->Height;
+        l->Tex[i].Format = t->Format;
+        l->Tex[i].Levels = t->Levels;
+        l->Tex[i].Address = s[D3DDDITSS_ADDRESSU] | s[D3DDDITSS_ADDRESSV] << 4 | t->Unit << 16;
+        l->Tex[i].Filter = s[D3DDDITSS_MINFILTER] | s[D3DDDITSS_MAGFILTER] << 4 | s[D3DDDITSS_MIPFILTER] << 8;
+        l->Tex[i].Linear = s[D3DDDITSS_SRGBTEXTURE];
+    }
+    CopyMemory(l->Const, D->Pc, sizeof(l->Const));
+    k = min(l->Words, T550_LONG_WORDS);
+    CopyMemory(l->Token, P->Ps->Tokens, k * sizeof(UINT));
+    for (i = 0; i < k; i++)
+        l->Key = l->Key * 31 + l->Token[i];
+    UmEscape(D, l, sizeof(*l));
+    UmDrop(l);
+}
+
 #define BYTES_MOST  40000               /* corners and indices of one job; a buffer has 64 KB */
 
 static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
@@ -1383,6 +1431,8 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
         Trace("draw: nothing (vs %p error %d, ps %p error %d, target %p)\r\n", D->Vs, D->Vs ? D->Vs->Error : 0, D->Ps, D->Ps ? D->Ps->Error : 0, D->Target);
         return S_OK;
     }
+    if (p.Ps->Words > T550_LONG_FROM && !p.Ps->Told)
+        TellLong(D, &p);
     SetDepth(&p, D->Depth, D->Rs);
     /* where every input of the vertex program comes from */
     for (i = 0; i < p.Vs->Inputs && i < T550_STREAMS; i++) {

@@ -280,6 +280,11 @@ VOID T550WorkerSetPeriod(PT550_WORKER W, ULONG PeriodUs)
     W->PeriodUs = PeriodUs;
 }
 
+VOID T550WorkerKick(PT550_WORKER W)
+{
+    KeSetEvent(&W->Tick, IO_NO_INCREMENT, FALSE);
+}
+
 VOID T550WorkerStop(PT550_WORKER W)
 {
     if (W->Thread != NULL) {

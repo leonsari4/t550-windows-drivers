@@ -1748,6 +1748,40 @@ static void ApBadPrograms(void)
     }
 }
 
+/* the desktop's long pixel programs (blur), word by word with their numbers: to make them faster */
+static void ApLongPrograms(void)
+{
+    static T550_LONG l[T550_LONGS];
+    DWORD            size = sizeof(l), i, k, n;
+
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\Live", L"GpuLongProgram", RRF_RT_REG_BINARY, NULL, l, &size) != ERROR_SUCCESS || size != sizeof(l)) {
+        return;
+    }
+    for (i = 0; i < T550_LONGS; i++) {
+        if (l[i].Magic != T550_LONG_MAGIC) {
+            continue;
+        }
+        l[i].Name[sizeof(l[i].Name) - 1] = 0;
+        Ap("GPU long program: %s: %u instructions, %u words, drawn on %ux%u format %u blending %x, part %ux%u; textures", l[i].Name, l[i].Chip, l[i].Words, l[i].Target[0], l[i].Target[1],
+           l[i].Target[2], l[i].Target[3], l[i].Target[4], l[i].Target[5]);
+        for (k = 0; k < ARRAYSIZE(l[i].Tex) && l[i].Tex[k].Width != 0; k++) {
+            Ap(" %ux%u format %u levels %u address %x filter %x srgb %u;", l[i].Tex[k].Width, l[i].Tex[k].Height, l[i].Tex[k].Format, l[i].Tex[k].Levels, l[i].Tex[k].Address, l[i].Tex[k].Filter,
+               l[i].Tex[k].Linear);
+        }
+        Ap(" numbers");
+        for (n = ARRAYSIZE(l[i].Const); n > 0 && (l[i].Const[n - 1][0] | l[i].Const[n - 1][1] | l[i].Const[n - 1][2] | l[i].Const[n - 1][3]) == 0; n--) {
+        }
+        for (k = 0; k < n; k++) {
+            Ap(" %x %x %x %x,", l[i].Const[k][0], l[i].Const[k][1], l[i].Const[k][2], l[i].Const[k][3]);
+        }
+        Ap(" text:");
+        for (k = 0; k < min(l[i].Words, T550_LONG_WORDS); k++) {
+            Ap(" %x", l[i].Token[k]);
+        }
+        Ap("\r\n");
+    }
+}
+
 /* the GPU mode: this start, and the last start with it (also after a start with a black picture) */
 static void ApGpuMode(void)
 {
@@ -1755,7 +1789,7 @@ static void ApGpuMode(void)
                                    L"FullPreempts", L"FullResets", L"FullPagedKB", L"GpuOn", L"GpuWhy", L"GpuWhyValue",
                                    L"GpuVersion", L"GpuOps", L"CpuOps", L"GpuBatches", L"GpuMs", L"GpuLongestUs", L"GpuIrqs",
                                    L"GpuIrqErrors", L"GpuShows", L"GpuLongestShowUs", L"GpuShowMs", L"JobMs", L"JobLongestUs", L"CpuMs", L"CpuFills",
-                                   L"CpuCopies", L"CpuKB", L"Gap20", L"Gap37", L"Gap54", L"Gap100", L"Gap500", L"Directs", L"BeatsLate", L"FlipTimes", L"FlipMs", L"Job4", L"Job8", L"Job12", L"Job17", L"JobMore", L"GpuMHz", L"FastTimes", L"FastBad", L"FastWhy", L"GpuDegC", L"MPixels", L"PsWork",
+                                   L"CpuCopies", L"CpuKB", L"Gap20", L"Gap37", L"Gap54", L"Gap100", L"Gap500", L"Directs", L"BeatsLate", L"LeadUs", L"LeadSpread", L"LeadFixed", L"FlipTimes", L"FlipMs", L"Job4", L"Job8", L"Job12", L"Job17", L"JobMore", L"GpuMHz", L"FastTimes", L"FastBad", L"FastWhy", L"GpuDegC", L"MPixels", L"PsWork",
                                    L"LateTimes", L"LateMs", L"LateAskMs", L"LateDrawMs", L"HasTiles", L"HasDepth", L"TileRuns", L"TileBlend", L"TileJobs", L"Tiles", L"TileMs", L"TileLongestUs",
                                    L"TileSavedMs", L"TileKinds", L"TileHangs", L"CostTimes", L"CostOpaque", L"CostBlend", L"CostLayer", L"CostTile", L"CostJob", L"CostLoad", L"Unloaded"};
     static const wchar_t *more[] = {L"Boot", L"Seconds", L"Status", L"Active", L"Visible", L"Rotation", L"FlipOn", L"FlipWhy",
@@ -1777,6 +1811,7 @@ static void ApGpuMode(void)
         }
         Ap("\r\n");
         ApBadPrograms();
+        ApLongPrograms();
     }
     if (LastGet(L"Boot") != 0) {
         ApDrawing("last", HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\" T550_DISP_LAST);

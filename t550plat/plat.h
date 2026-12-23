@@ -309,6 +309,15 @@ typedef struct _PLAT {
     /* governor */
     T550_WORKER      Worker;
     BOOLEAN          WorkerRunning;
+    /* signals of t550touch and t550disp (t550sig.h) */
+    PCALLBACK_OBJECT BoostCb;
+    PVOID            BoostReg;
+    volatile LONG64  TouchUs, PictureUs;    /* the last touch, the last picture */
+    ULONG            PictureRun;    /* pictures in a row, each soon after the one before */
+    volatile ULONG   TouchIdx, PictureIdx;  /* what they get, worked out at every tick; 0 = nothing */
+    volatile LONG    Kicked;
+    ULONG            Kicks;
+    ULONGLONG        TouchTimeUs, PictureTimeUs;    /* how long they have kept the speed up */
     ULONG            NumCpu;
     PVOID            PerfBuf;
     ULONG            PerfBufSize;

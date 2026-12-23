@@ -9,6 +9,7 @@
  * ZwQuerySystemInformation(SystemProcessorPerformanceInformation).
  */
 #include "plat.h"
+#include "../common/t550sig.h"
 
 typedef struct _SPPI {
     LARGE_INTEGER IdleTime;
@@ -32,6 +33,10 @@ NTSYSAPI NTSTATUS NTAPI ZwQuerySystemInformation(
 #define ABOVE_HISPEED_DELAY_US  40000
 #define THERMAL_EVERY           8       /* ticks: about 250 ms like stock poll-ms */
 #define UP_FAIL_HOLD_US         1000000 /* after a failed change up: stay below that speed for 1 s */
+#define BOOST_TOUCH_US          1000000 /* the highest speed until so long after a touch: that is when menus and windows open */
+#define BOOST_PICTURE_US        120000  /* while pictures follow each other (an animation): at least the profile's high speed */
+#define BOOST_PICTURE_GAP_US    60000
+#define BOOST_PICTURES          4
 
 /* target load per frequency (percent): stock interactive values; profiles shift them */
 static const ULONG s_TargetLoad[NFREQ] = { 75, 75, 80, 85, 90, 90, 90, 90, 90, 90, 90 };
@@ -237,15 +242,50 @@ static VOID Cap(ULONG *MaxIdx, const CHAR **Why, ULONG Idx, const CHAR *Reason)
     }
 }
 
+/*
+ * The load alone comes too late and says too little: one thread that wanders over four processors looks like a quiet
+ * system, while every step of a dragged window takes one and a half times as long.  So a finger on the screen means full
+ * speed at once, as with Android's touch boost.  t550touch, t550disp -> here; PASSIVE_LEVEL.
+ */
+static CALLBACK_FUNCTION BoostSignal;
+static VOID BoostSignal(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    PPLAT           P = (PPLAT)Context;
+    const ULONGLONG now = T550NowUs();
+    ULONG           want;
+
+    UNREFERENCED_PARAMETER(Argument2);
+    if (P == NULL) {
+        return;
+    }
+    if ((ULONG_PTR)Argument1 == T550_BOOST_TOUCH) {
+        (VOID)InterlockedExchange64(&P->TouchUs, (LONG64)now);
+        want = P->TouchIdx;
+    } else if ((ULONG_PTR)Argument1 == T550_BOOST_PICTURE) {        /* only one thread of t550disp sends these */
+        const ULONGLONG last = (ULONGLONG)InterlockedExchange64(&P->PictureUs, (LONG64)now);
+
+        P->PictureRun = now - last < BOOST_PICTURE_GAP_US ? P->PictureRun + 1 : 1;
+        want = P->PictureRun >= BOOST_PICTURES ? P->PictureIdx : 0;
+    } else {
+        return;
+    }
+    if (P->CurIdx < want && InterlockedExchange(&P->Kicked, 1) == 0) {
+        P->Kicks++;
+        T550WorkerKick(&P->Worker);
+    }
+}
+
 static VOID GovTick(PVOID Context)
 {
     const CHAR        *why;
     PPLAT              P = (PPLAT)Context;
     const GOV_PROFILE *pr;
-    ULONGLONG          now;
+    ULONGLONG          now, since;
     ULONG              load, cur, target, maxIdx, minIdx, mode, userMax, top, prof, hispeed, tries;
     LONG               pct;
+    BOOLEAN            boost;
 
+    (VOID)InterlockedExchange(&P->Kicked, 0);
     MemTick(P);
     load = SampleLoad(P);       /* outside the lock: worker-only data */
 
@@ -258,6 +298,7 @@ static VOID GovTick(PVOID Context)
     }
     cur = P->CurIdx;
     P->TimeInIdxUs[cur] += now - P->IdxSinceUs;
+    since = now - P->IdxSinceUs;
     P->IdxSinceUs = now;
 
     if (!P->HwOk) {
@@ -325,6 +366,19 @@ static VOID GovTick(PVOID Context)
     P->LimWhy = why;
     hispeed = (pr->HispeedIdx >= IDX_TOP) ? maxIdx : min(pr->HispeedIdx, maxIdx);
     P->HispeedIdx = hispeed;
+
+    /* a finger, an animation */
+    boost = mode == T550_PLAT_MODE_AUTO && prof != PROF_SAVER;
+    P->TouchIdx = boost ? maxIdx : 0;
+    P->PictureIdx = boost ? hispeed : 0;
+    if (boost && now - (ULONGLONG)InterlockedCompareExchange64(&P->TouchUs, 0, 0) < BOOST_TOUCH_US) {
+        minIdx = maxIdx;
+        P->TouchTimeUs += since;
+    } else if (boost && P->PictureRun >= BOOST_PICTURES &&
+               now - (ULONGLONG)InterlockedCompareExchange64(&P->PictureUs, 0, 0) < BOOST_PICTURE_US) {
+        minIdx = max(minIdx, hispeed);
+        P->PictureTimeUs += since;
+    }
 
     /* interactive-style choice */
     if (mode == T550_PLAT_MODE_MAX) {
@@ -507,11 +561,21 @@ NTSTATUS GovStart(PPLAT P)
         return s;
     }
     P->WorkerRunning = TRUE;
+    P->BoostCb = T550SigOpen(T550_SIG_BOOST);
+    P->BoostReg = P->BoostCb != NULL ? ExRegisterCallback(P->BoostCb, BoostSignal, P) : NULL;
     return STATUS_SUCCESS;
 }
 
 VOID GovStop(PPLAT P)
 {
+    if (P->BoostReg != NULL) {
+        ExUnregisterCallback(P->BoostReg);      /* waits for one that is under way */
+        P->BoostReg = NULL;
+    }
+    if (P->BoostCb != NULL) {
+        ObDereferenceObject(P->BoostCb);
+        P->BoostCb = NULL;
+    }
     if (P->WorkerRunning) {
         T550WorkerStop(&P->Worker);
         P->WorkerRunning = FALSE;
@@ -575,6 +639,8 @@ VOID GovStatus(PPLAT P, T550_TEXT *T)
              P->Hot105 ? ", EMERGENCY 400 MHz" : "", P->ThermalFloorIdx ? ", cold: min 533 MHz" : "",
              (P->OcHot && InterlockedCompareExchange(&P->OcOn, 0, 0)) ? ", too warm for overclock" : "");
     T550Text(T, "Changes        : %u, failures %u\r\n", P->Transitions, P->Failures);
+    T550Text(T, "Boost          : full speed for touches %u s, high speed for animations %u s, %u times at once%s\r\n",
+             (ULONG)(P->TouchTimeUs / 1000000), (ULONG)(P->PictureTimeUs / 1000000), P->Kicks, P->BoostReg != NULL ? "" : " (not connected)");
     for (i = 0; i < NFREQ; i++) {
         total += P->TimeInIdxUs[i];
     }

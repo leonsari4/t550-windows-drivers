@@ -54,6 +54,7 @@ typedef struct _UM_SHADER {             /* a translated program (sm2.h without t
     SH_STATE           State;           /* what it was translated for */
     struct _UM_SHADER *Next;            /* the same for another state */
     UINT               Route;           /* made by Direct: which coordinates go to which texture */
+    BOOL               Told;            /* a long one, already in the report (T550_LONG) */
     /* where it is in the buffer that is being filled, if Buffer says so */
     UINT               Buffer, Item, ConstBuffer, ConstItem, ConstSerial;
 } UM_SHADER;
@@ -130,6 +131,7 @@ PVOID   UmJob(UM_DEVICE *D, UINT Kind, UINT Bytes);
 UINT    UmListed(UM_DEVICE *D, const UM_RESOURCE *R, BOOL Write);
 VOID    UmTell(UM_DEVICE *D);           /* numbers for the report */
 VOID    UmTellBad(UM_DEVICE *D, const UINT *Code, UINT Words, UINT Error);     /* a program that could not be translated */
+VOID    UmEscape(UM_DEVICE *D, PVOID Data, UINT Bytes);  /* something for the report, to the kernel part */
 UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube);
 HRESULT UmSlow(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From);     /* like UmQuad, by the processor */
 #ifdef UM_TRACE

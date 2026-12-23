@@ -160,6 +160,43 @@ static BOOLEAN ClocksOn(FLIP *F)
 }
 
 /* swaps two equal pictures a few times: invisible, and it shows if and how fast the display unit follows */
+/*
+ * When is a picture taken over?  The counter of refreshes goes on a few ms later (measured in a trace of 1.0.53: about
+ * 5.5).  Windows has to hear of a refresh at the moment of taking over: only then has a picture the whole refresh to get
+ * done, and one that is ready a moment before is not told to be late.
+ */
+static VOID Lead(FLIP *F)
+{
+    ULONG lead[7], n = 0, i, k;
+
+    for (i = 0; i < ARRAYSIZE(lead); i++) {
+        ULONGLONG t0, taken, counted;
+        ULONG     f;
+
+        Point(F, F->Pa[F->Front]);              /* the same picture again */
+        t0 = NowUs();
+        do {
+            KeStallExecutionProcessor(10);
+            taken = NowUs();
+        } while ((Rd(F, CTL0_FLUSH) & FLUSH_RGB0) != 0 && taken - t0 < 40000);
+        f = Rd(F, INTF1_FRAMES);
+        do {
+            KeStallExecutionProcessor(10);
+            counted = NowUs();
+        } while (Rd(F, INTF1_FRAMES) == f && counted - taken < 40000);
+        if (taken - t0 >= 40000 || counted - taken >= 40000)
+            continue;
+        for (k = n++; k > 0 && lead[k - 1] > (ULONG)(counted - taken); k--)
+            lead[k] = lead[k - 1];
+        lead[k] = (ULONG)(counted - taken);
+    }
+    if (n < 5)
+        return;
+    F->LeadSpread = lead[n - 2] - lead[1];      /* a pause of this thread spoils single ones */
+    if (F->LeadSpread < 700 && lead[n / 2] < F->RefreshUs)
+        F->LeadUs = lead[n / 2];
+}
+
 static BOOLEAN Trial(FLIP *F)
 {
     ULONGLONG t0 = 0;
@@ -188,6 +225,8 @@ static BOOLEAN Trial(FLIP *F)
         Show(F, 0);
         (VOID)WaitTaken(F);
     }
+    if (F->Counts)
+        Lead(F);
     F->WaitUs = F->LongestWaitUs = 0;
     return i == TRIALS && F->RefreshUs > 10000 && F->RefreshUs < 25000;
 }

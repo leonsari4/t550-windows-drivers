@@ -180,6 +180,23 @@ typedef struct _T550_BAD {
 } T550_BAD;
 
 /*
+ * The long pixel programs of Windows' desktop, with the numbers and textures they were drawn with first: blur is one of
+ * them, and to make it faster its text has to be known (escape call; registry GpuLongProgram; in the report)
+ */
+#define T550_LONG_MAGIC     0x4E4C3535u
+#define T550_LONG_WORDS     1500
+#define T550_LONGS          3
+#define T550_LONG_FROM      200                         /* so many instructions of the chip make a program a long one */
+typedef struct _T550_LONG {
+    unsigned int Magic, Words, Chip, Key;               /* Words: of the text; Chip: instructions; Key: sum of the text */
+    char         Name[20];
+    unsigned int Target[6];                             /* width, height, format, blending; width and height of the part that is drawn */
+    struct { unsigned int Width, Height, Format, Levels, Address, Filter, Linear; } Tex[4];
+    unsigned int Const[32][4];                          /* floats */
+    unsigned int Token[T550_LONG_WORDS];
+} T550_LONG;
+
+/*
  * What the Direct3D part may offer: the kernel part's answer to its question at the start of a program (registry
  * T550Disp\\Level91 = 1: the service has seen Windows' desktop crash with level 9.3, or somebody has set it)
  */

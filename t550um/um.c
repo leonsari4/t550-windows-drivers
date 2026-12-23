@@ -330,10 +330,19 @@ VOID UmTell(UM_DEVICE *D)
     (VOID)D->Cb.pfnEscapeCb(D->Adapter, &e);
 }
 
+VOID UmEscape(UM_DEVICE *D, PVOID Data, UINT Bytes)
+{
+    D3DDDICB_ESCAPE e;
+
+    ZeroMemory(&e, sizeof(e));
+    e.pPrivateDriverData = Data;
+    e.PrivateDriverDataSize = Bytes;
+    (VOID)D->Cb.pfnEscapeCb(D->Adapter, &e);
+}
+
 VOID UmTellBad(UM_DEVICE *D, const UINT *Code, UINT Words, UINT Error)
 {
     static volatile LONG once;
-    D3DDDICB_ESCAPE e;
     T550_BAD *b;
 
     if (InterlockedExchange(&once, 1))  /* one is enough to find the reason */
@@ -346,10 +355,7 @@ VOID UmTellBad(UM_DEVICE *D, const UINT *Code, UINT Words, UINT Error)
     b->Words = Words;
     CopyMemory(b->Name, D->Stat.Name, sizeof(b->Name));
     CopyMemory(b->Token, Code, min(Words, T550_BAD_WORDS) * sizeof(UINT));
-    ZeroMemory(&e, sizeof(e));
-    e.pPrivateDriverData = b;
-    e.PrivateDriverDataSize = sizeof(*b);
-    (VOID)D->Cb.pfnEscapeCb(D->Adapter, &e);
+    UmEscape(D, b, sizeof(*b));
     UmDrop(b);
 }
 
