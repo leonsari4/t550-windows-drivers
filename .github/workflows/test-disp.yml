@@ -25,6 +25,10 @@ jobs:
           $env:VSDIR = $vs
           cmd /c "tools\build-tools.cmd um"
           if ($LASTEXITCODE -ne 0) { throw 'build failed: t550um' }
+          foreach ($c in 'um32', 'cube', 'cube32') {
+            cmd /c "tools\build-tools.cmd $c"
+            if ($LASTEXITCODE -ne 0) { throw "build failed: $c" }
+          }
           foreach ($d in 't550disp', 't550pep') {
             & "$vs\MSBuild\Current\Bin\amd64\MSBuild.exe" "$d\$d.vcxproj" /nologo /v:minimal /p:Configuration=Release /p:Platform=ARM64 /t:Rebuild
             if ($LASTEXITCODE -ne 0) { throw "build failed: $d" }
@@ -44,4 +48,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: t550um
-          path: out/t550um/t550um.dll
+          path: |
+            out/t550um/t550um.dll
+            out/t550um32/t550um32.dll
+            out/t550cube.exe
+            out/t550cube32.exe

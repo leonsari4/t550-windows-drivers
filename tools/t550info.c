@@ -125,6 +125,8 @@
 #define IDC_REPORT      123
 #define IDC_DISPSW      130     /* T550 screen driver on / off */
 #define IDC_FULLSW      190     /* its GPU mode on / off */
+#define IDC_CUBE        191     /* 3D test: a turning cube, as an ARM64 program */
+#define IDC_CUBE32      192     /* the same as a normal PC program (x86) */
 #define IDC_BTNRESET    131
 #define IDC_HOLDMS      132
 #define IDC_LONGMS      133
@@ -252,7 +254,7 @@ enum { C_CPU, C_BATT, C_USB, C_ROT, C_TOUCH, C_SYS, C_DRV, NCARD };
 static RECT g_CardRc[NCARD];
 
 static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BtnList[T550_BTN_COUNT], g_BtnHold, g_BtnLong, g_BtnReset, g_BtnNote, g_DispNow, g_DispSw, g_FullNow, g_FullSw,
-            g_Readme, g_GpuTest, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset, g_MemFast, g_MemKhz;
+            g_Readme, g_GpuTest, g_Cube, g_Cube32, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset, g_MemFast, g_MemKhz;
 static char g_SdResult[256];         /* last SD card measurement, for the report */
 #define NLBL 22     /* 12..19 = the buttons, 20 and 21 = the hold times */
 static HWND g_Lbl[NLBL];
@@ -2871,6 +2873,8 @@ static void CreateSettings(HWND P)
     g_DispSw = Ctl(P, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, IDC_DISPSW);
     g_FullNow = Ctl(P, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1);
     g_FullSw = Ctl(P, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, IDC_FULLSW);
+    g_Cube = Ctl(P, L"BUTTON", L"3D test", BS_PUSHBUTTON | WS_TABSTOP, IDC_CUBE);
+    g_Cube32 = Ctl(P, L"BUTTON", L"3D test as a PC program (x86)", BS_PUSHBUTTON | WS_TABSTOP, IDC_CUBE32);
     g_Charge = Combo(P, IDC_CHARGE, g_ChargeNames, ARRAYSIZE(g_ChargeNames));
     g_Otg = Ctl(P, L"BUTTON", L"Power USB devices automatically when an OTG adapter is plugged in",
                 BS_AUTOCHECKBOX | WS_TABSTOP, IDC_OTG);
@@ -3083,6 +3087,9 @@ static void LayoutSettings(void)
     y += S(50);
     dw = Place(dw, g_FullSw, cx + pad, y, min(cardW - 2 * pad, S(400)), ctlH);
     y += rowH;
+    dw = Place(dw, g_Cube, cx + pad, y, S(130), ctlH);
+    dw = Place(dw, g_Cube32, cx + pad + S(142), y, S(258), ctlH);
+    y += rowH;
     dw = Place(dw, g_Lbl[10], cx + pad, y, lblW, ctlH);
     dw = Place(dw, g_GpuMode, ctlX, y, ctlW, S(200));
     y += rowH;
@@ -3288,18 +3295,18 @@ static void LoadSettings(void)
     g_Loading = FALSE;
 }
 
-static void OpenReadme(void)
+/* opens a file that the installer has put next to this app */
+static void OpenNext(const wchar_t *Name, const wchar_t *Missing)
 {
-    static const wchar_t name[] = L"README-T550-Drivers.txt";
-    wchar_t              path[MAX_PATH + 32], *slash;
-    DWORD                n = GetModuleFileNameW(NULL, path, MAX_PATH);
+    wchar_t path[MAX_PATH + 32], *slash;
+    DWORD   n = GetModuleFileNameW(NULL, path, MAX_PATH);
 
     if (n == 0 || n >= MAX_PATH || (slash = wcsrchr(path, L'\\')) == NULL) {
         return;
     }
-    wcscpy_s(slash + 1, ARRAYSIZE(path) - (size_t)(slash + 1 - path), name);
+    wcscpy_s(slash + 1, ARRAYSIZE(path) - (size_t)(slash + 1 - path), Name);
     if ((INT_PTR)ShellExecuteW(g_Wnd, L"open", path, NULL, NULL, SW_SHOWNORMAL) <= 32) {
-        MessageBoxW(g_Wnd, L"The README was not found next to this app.", L"T550 Drivers", MB_ICONWARNING);
+        MessageBoxW(g_Wnd, Missing, L"T550 Drivers", MB_ICONWARNING);
     }
 }
 
@@ -4057,6 +4064,12 @@ static void OnCommand(int Id, int Code)
     case IDC_FULLSW:
         SwitchFull();
         break;
+    case IDC_CUBE:
+        OpenNext(L"t550cube.exe", L"The 3D test was not found next to this app.");
+        break;
+    case IDC_CUBE32:
+        OpenNext(L"t550cube32.exe", L"The 3D test was not found next to this app.");
+        break;
     case IDC_OTG:
         (void)SetValue(&GUID_T550_BATT, T550_KEY_BATT_OTG, SendMessageW(g_Otg, BM_GETCHECK, 0, 0) == BST_CHECKED);
         RefreshAll(FALSE);              /* and show what the driver made of it */
@@ -4095,7 +4108,7 @@ static void OnCommand(int Id, int Code)
         MeasureSd();
         break;
     case IDC_README:
-        OpenReadme();
+        OpenNext(L"README-T550-Drivers.txt", L"The README was not found next to this app.");
         break;
     case IDC_COPY:
         PollDrivers();

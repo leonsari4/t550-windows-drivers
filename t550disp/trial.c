@@ -525,7 +525,7 @@ BOOLEAN DrawBench(ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, U
             if (!AllTiles(Lists, ListsPa, &tiles, Words, Room, Run, Context))
                 return FALSE;
             best[kind] = min(best[kind], Us(Clock, t0));
-            if (tiles.Drawn != 1 || tiles.Unloaded != (kind == 5))
+            if (tiles.Drawn != 1 || tiles.Unloaded != (kind == 5 ? 1u : 0u))
                 return FALSE;
         }
     }

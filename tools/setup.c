@@ -1261,7 +1261,7 @@ typedef struct {
 /* the driver's files outside of its package: pnputil leaves them behind */
 static void RemoveDispFiles(void)
 {
-    static const wchar_t *name[] = {L"t550um.dll", L"drivers\\t550pm4.bin", L"drivers\\t550pfp.bin"};
+    static const wchar_t *name[] = {L"t550um.dll", L"drivers\\t550pm4.bin", L"drivers\\t550pfp.bin", L"t550um32.dll"};      /* the last one: SysWOW64 */
     wchar_t dir[MAX_PATH], path[MAX_PATH + 32];
     size_t  i;
 
@@ -1269,6 +1269,9 @@ static void RemoveDispFiles(void)
         return;
     }
     for (i = 0; i < ARRAYSIZE(name); i++) {
+        if (i + 1 == ARRAYSIZE(name) && GetSystemWow64DirectoryW(dir, MAX_PATH) == 0) {
+            break;
+        }
         swprintf(path, ARRAYSIZE(path), L"%s\\%s", dir, name[i]);
         if (!DeleteFileW(path) && GetLastError() != ERROR_FILE_NOT_FOUND) {
             MoveFileExW(path, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);       /* Windows' desktop may have it open */

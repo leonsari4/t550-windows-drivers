@@ -16,6 +16,7 @@ PnpLockdown = 1
 [DestinationDirs]
 DefaultDestDir = 13
 Dev_CopyUm     = 11       ; System32: the Direct3D part, only used in the GPU mode (the driver registers it)
+Dev_CopyUm32   = 10,SysWOW64      ; the same for normal PC programs (x86)
 Dev_CopyCode   = 12       ; System32\drivers: read by the driver when it starts the graphics chip
 
 [SourceDisksNames]
@@ -26,6 +27,7 @@ t550disp.sys = 1,,
 t550pm4.bin  = 1,,
 t550pfp.bin  = 1,,
 t550um.dll   = 1,,
+t550um32.dll = 1,,
 
 [Manufacturer]
 %ProviderName% = T550,NTarm64
@@ -34,7 +36,7 @@ t550um.dll   = 1,,
 %DeviceDesc% = Dev_Install, ACPI\T5500006
 
 [Dev_Install.NT]
-CopyFiles = Dev_CopyFiles, Dev_CopyCode, Dev_CopyUm
+CopyFiles = Dev_CopyFiles, Dev_CopyCode, Dev_CopyUm, Dev_CopyUm32
 
 [Dev_CopyFiles]
 t550disp.sys
@@ -45,6 +47,9 @@ t550pfp.bin
 
 [Dev_CopyUm]
 t550um.dll
+
+[Dev_CopyUm32]
+t550um32.dll
 
 [Dev_Install.NT.Services]
 AddService = t550disp, 0x00000002, Dev_Service
