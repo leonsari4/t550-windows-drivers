@@ -1132,6 +1132,18 @@ static NTSTATUS APIENTRY RCreateAllocation(const HANDLE Adapter, DXGKARG_CREATEA
         a->MaximumRenamingListLength = 0;
         a->Flags.Value = 0;
         a->Flags.CpuVisible = 1;
+#ifdef T550_SIM
+        if (in.Reserved & 1)                            /* tests: which property does Windows refuse? */
+            a->Flags.CpuVisible = 0;
+        if (in.Reserved & 2)
+            a->Flags.Cached = 1;
+        if (in.Reserved & 4)
+            a->EvictionSegmentSet = 1u << (SEGMENT_ID - 1);
+        if (in.Reserved & 8)
+            a->Alignment = 0;
+        if (in.Reserved & 16)
+            a->PreferredSegment.Value = 0;
+#endif
         a->pAllocationUsageHint = NULL;
         a->AllocationPriority = in.Kind == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE
                                     ? D3DDDI_ALLOCATIONPRIORITY_MAXIMUM : D3DDDI_ALLOCATIONPRIORITY_NORMAL;

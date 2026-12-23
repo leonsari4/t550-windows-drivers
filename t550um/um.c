@@ -419,6 +419,8 @@ static HRESULT APIENTRY CreateResource(HANDLE Device, D3DDDIARG_CREATERESOURCE *
         a.VidPnSourceId = A->VidPnSourceId;
         a.Flags.Primary = A->Flags.Primary;
         ZeroMemory(&c, sizeof(c));
+        c.pPrivateDriverData = &info;   /* of the resource: Windows wants some for a shared one */
+        c.PrivateDriverDataSize = sizeof(info);
         c.hResource = A->hResource;
         c.NumAllocations = 1;
         c.pAllocationInfo = &a;
