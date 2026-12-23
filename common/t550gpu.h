@@ -128,6 +128,7 @@ typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTU
     /* the target */
     unsigned int   Index, Format, Offset, Pitch, Width, Height, Srgb;
     T550_BOX       Clip;
+    T550_BOX       Solid;               /* a part of Clip where every pixel gets a new colour, whatever was there; empty = none is known */
     /* words of the chip without any address; the kernel part lets only harmless bits through */
     unsigned int   RenderControl, AlphaRef, SuMode, Blend, BlendControl, BlendColor[4], PolyOffset[2], PointSize;
     unsigned int   View[6];             /* x, y, z: offset and factor (floating point) */

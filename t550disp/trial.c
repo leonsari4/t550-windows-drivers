@@ -201,8 +201,10 @@ static BOOLEAN AllTiles(UCHAR *Lists, ULONG ListsPa, DRAW_TILES *T, ULONG *Words
 /* transparent layers through the small memory have to give the same picture as straight into memory; that way was tried before (DrawTrial) */
 static BOOLEAN LayerTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, ULONG *Words, ULONG Room, TRIAL_RUN Run, PVOID Context, DEPTH_RESULT *Out)
 {
-    static const struct { UCHAR Picture, Glass, L, T, R, B; } layer[] = {
-        {1, 1, 0, 0, DW, DH}, {0, 1, 10, 3, 90, 33}, {1, 0, 70, 20, 97, 39}, {1, 1, 40, 0, 77, DH}, {0, 1, 0, 20, DW, 21}, {0, 0, 33, 33, 34, 34},
+    /* two pictures, one over the other: the first one everywhere, the second one only inside; in both some layers hide others */
+    static const struct { UCHAR Round, Picture, Glass, L, T, R, B; } layer[] = {
+        {0, 1, 1, 0, 0, DW, DH}, {0, 0, 1, 10, 3, 90, 33}, {0, 1, 0, 60, 0, DW, DH}, {0, 1, 1, 40, 0, 77, DH}, {0, 0, 1, 0, 20, DW, 21}, {0, 0, 0, 33, 33, 34, 34},
+        {1, 0, 1, 11, 5, 91, 35}, {1, 0, 0, 11, 5, 91, 35}, {1, 1, 1, 20, 5, 70, 35},
     };
     static const ULONG tint[4] = {0x3E800000, 0x3F000000, 0, 0x3F000000};       /* 0.25, 0.5, 0, 0.5: half transparent */
     struct { T550_CMD_DRAW_DATA D; T550_TEXTURE T; } q;
@@ -210,10 +212,10 @@ static BOOLEAN LayerTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG Lis
     const ULONG     texture = Pa + DEPTH_AT;
     DRAW_TILES      tiles;
     DRAW_ITEM       item[TILE_OWN + 1];
-    ULONG           i, n = DrawBegin(Words);
+    ULONG           i, n = 0, round = ~0u;
 
     C_ASSERT(STRAIGHT_AT + DPITCH * DH <= DEPTH_BYTES && DEPTH16_AT + DZPITCH16 * DH <= STRAIGHT_AT);
-    if (Room < DRAW_BEGIN_MAX + ARRAYSIZE(layer) * DRAW_WORDS_MAX)
+    if (Room < DRAW_BEGIN_MAX + 6 * DRAW_WORDS_MAX)     /* most layers of a round */
         return FALSE;
     for (i = 0; i < DPITCH / 4 * DH; i++) {
         small[i] = straight[i] = Pattern(i);
@@ -227,6 +229,9 @@ static BOOLEAN LayerTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG Lis
     item[TILE_OWN].Bytes = 16;
     item[TILE_OWN].Pa = Pa;
     for (i = 0; i < ARRAYSIZE(layer); i++) {
+        const BOOLEAN first = layer[i].Round != round;
+
+        round = layer[i].Round;
         if (layer[i].Picture) {
             DrawLayer(&q.D, &q.T, DW, DH, DPITCH, Own);
         } else {
@@ -241,18 +246,24 @@ static BOOLEAN LayerTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG Lis
         q.D.Clip.Top = layer[i].T;
         q.D.Clip.Right = layer[i].R;
         q.D.Clip.Bottom = layer[i].B;
-        if (i == 0) {
+        if (!layer[i].Glass)            /* its corners lie around the whole picture */
+            q.D.Solid = q.D.Clip;
+        if (first) {
+            n = DrawBegin(Words);
             if (!DrawTilesFor(&tiles, &q.D, Pa + COLOR_AT, 0, FALSE, Own, s_Job))
                 return FALSE;
             tiles.BinW = tiles.BinH = 32;       /* small ones, so that there are many */
+            tiles.Trust = TRUE;
             DrawTilesHead((ULONG *)(Lists + TILE_LIST_DRAW), &tiles);
         }
         DrawTilesJob((ULONG *)(Lists + TILE_LIST_DRAW), &tiles, &q.D, item, &texture, 0);
         n += DrawWords(Words + n, &q.D, item, Pa + STRAIGHT_AT, &texture, NULL, 0);
-    }
-    if (!Run(Context, Words, n) || !AllTiles(Lists, ListsPa, &tiles, Words, Room, Run, Context)) {
-        Out->Hang = DEPTH_LAYERS;
-        return FALSE;
+        if (i + 1 < ARRAYSIZE(layer) && layer[i + 1].Round == round)
+            continue;
+        if (!Run(Context, Words, n) || !AllTiles(Lists, ListsPa, &tiles, Words, Room, Run, Context)) {
+            Out->Hang = DEPTH_LAYERS;
+            return FALSE;
+        }
     }
     for (i = 0; i < DPITCH / 4 * DH; i++) {
         const ULONG got = small[i], want = straight[i];
@@ -461,7 +472,7 @@ BOOLEAN FormatTrial(volatile UCHAR *Mem, ULONG Pa, const DRAW_ITEM *Own, ULONG *
 
 #define LAYERS  8
 #define SMALLS  32                      /* jobs of one pixel */
-#define KINDS   5
+#define KINDS   6
 
 static ULONG Us(BENCH_CLOCK Clock, ULONGLONG T0)
 {
@@ -475,19 +486,21 @@ BOOLEAN DrawBench(ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, U
     struct { T550_CMD_DRAW_DATA D; T550_TEXTURE T; } q;
     const ULONG texture = Pa + BENCH_BYTES / 2;
     DRAW_TILES  tiles;
-    ULONG       best[KINDS] = {~0u, ~0u, ~0u, ~0u, ~0u}, round, kind, i, n, layer;
+    ULONG       best[KINDS] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u}, round, kind, i, n, layer;
 
     C_ASSERT(BENCH_W * BENCH_H * 4 <= BENCH_BYTES / 2);
     if (Room < DRAW_BEGIN_MAX + LAYERS * DRAW_WORDS_MAX)
         return FALSE;
     for (round = 0; round < 3; round++) {
-        /* straight: without, with transparency; tiles: 1 layer, 1 + LAYERS layers, 1 layer + SMALLS tiny jobs */
+        /* straight: without, with transparency; tiles: 1 layer, 1 + LAYERS layers, 1 layer + SMALLS tiny jobs, 1 layer that hides everything */
         for (kind = 0; kind < KINDS; kind++) {
-            const ULONG layers = kind < 2 ? LAYERS : kind == 2 ? 1 : 1 + (kind == 3 ? LAYERS : SMALLS);
+            const ULONG layers = kind < 2 ? LAYERS : kind == 2 || kind == 5 ? 1 : 1 + (kind == 3 ? LAYERS : SMALLS);
             ULONGLONG   t0;
 
             DrawLayer(&q.D, &q.T, BENCH_W, BENCH_H, BENCH_W * 4, Own);
-            if (kind != 0)
+            if (kind == 5)
+                q.D.Solid = q.D.Clip;
+            else if (kind != 0)
                 Glass(&q.D);
             if (kind < 2) {
                 n = DrawBegin(Words);
@@ -501,6 +514,7 @@ BOOLEAN DrawBench(ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, U
             }
             if (!DrawTilesFor(&tiles, &q.D, Pa, 0, FALSE, Own, s_Job))
                 return FALSE;
+            tiles.Trust = TRUE;         /* only our own numbers are in there now */
             DrawTilesHead((ULONG *)(Lists + TILE_LIST_DRAW), &tiles);
             for (i = 0; i < layers; i++) {
                 if (kind == 4 && i == 1)
@@ -511,7 +525,7 @@ BOOLEAN DrawBench(ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, U
             if (!AllTiles(Lists, ListsPa, &tiles, Words, Room, Run, Context))
                 return FALSE;
             best[kind] = min(best[kind], Us(Clock, t0));
-            if (tiles.Drawn != 1)
+            if (tiles.Drawn != 1 || tiles.Unloaded != (kind == 5))
                 return FALSE;
         }
     }
@@ -527,6 +541,7 @@ BOOLEAN DrawBench(ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, U
     Cost->Job = (best[4] - best[2]) * 1000 / SMALLS;
     layer = Cost->Layer * BENCH_K;
     Cost->Tile = best[2] * 1000 > layer + 1000 ? best[2] * 1000 - layer : 1000;
+    Cost->Load = min(best[2] > best[5] ? (best[2] - best[5]) * 1000 : 0, Cost->Tile);
     Cost->Measured++;
     return TRUE;
 }

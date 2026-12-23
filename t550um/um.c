@@ -1164,6 +1164,13 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
         return E_OUTOFMEMORY;
     d->Adapter = ((UM_ADAPTER *)Adapter)->Runtime;
     d->Stat.Magic = T550_STAT_MAGIC;
+#ifdef UM_TRACE
+    {
+        char x[4];
+
+        d->NoPlace = GetEnvironmentVariableA("T550_NOPLACE", x, sizeof(x)) != 0;
+    }
+#endif
     d->Stat.Devices = (UINT)InterlockedIncrement(&g_Devices);
     {
         WCHAR path[MAX_PATH];

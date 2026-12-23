@@ -992,6 +992,15 @@ BOOLEAN DrawBlends(const T550_CMD_DRAW_DATA *D)
     return (D->Blend & A3_RB_MRT0_CONTROL_READ_DEST_ENABLE) != 0;
 }
 
+/* only the shape comes from the program (Solid): whether the job really writes every pixel of it is checked here */
+BOOLEAN DrawSolid(const T550_CMD_DRAW_DATA *D, const DRAW_CODE *Ps)
+{
+    return D->Solid.Left >= D->Clip.Left && D->Solid.Top >= D->Clip.Top && D->Solid.Left < D->Solid.Right && D->Solid.Top < D->Solid.Bottom &&
+           D->Solid.Right <= D->Clip.Right && D->Solid.Bottom <= D->Clip.Bottom && D->More == 0 && !Ps->Kills && !DrawDepth(D) && !(D->RenderControl & A3_RB_RENDER_CONTROL_ALPHA_TEST) &&
+           (D->Blend & (A3_RB_MRT0_CONTROL_READ_DEST_ENABLE | A3_RB_MRT0_CONTROL_BLEND | A3_RB_MRT0_CONTROL_BLEND2 | A3_RB_MRT0_CONTROL_COMPONENT_ENABLE_MASK)) ==
+           A3_RB_MRT0_CONTROL_COMPONENT_ENABLE(15);
+}
+
 BOOLEAN DrawTilesFor(DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, ULONG Target, ULONG Depth, BOOLEAN Deep, const DRAW_ITEM *Own, TILE_JOB *Job)
 {
     const ULONG c = g_Fmt[Format(D->Format)].Unit, z = Deep ? T550_DEPTH_BYTES(D->ZFormat) : 0;
@@ -1109,6 +1118,13 @@ VOID DrawTilesJob(ULONG *List, DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, const
     j->R = (USHORT)D->Clip.Right;
     j->B = (USHORT)D->Clip.Bottom;
     j->At = T->Words;
+    j->SolidL = j->SolidT = j->SolidR = j->SolidB = 0;
+    if (T->ZFormat == 0 && DrawSolid(D, &Items[D->PsCode].Code)) {
+        j->SolidL = (USHORT)D->Solid.Left;
+        j->SolidT = (USHORT)D->Solid.Top;
+        j->SolidR = (USHORT)D->Solid.Right;
+        j->SolidB = (USHORT)D->Solid.Bottom;
+    }
     T->Box.Left = min(T->Box.Left, D->Clip.Left);
     T->Box.Top = min(T->Box.Top, D->Clip.Top);
     T->Box.Right = max(T->Box.Right, D->Clip.Right);
@@ -1196,7 +1212,9 @@ ULONG DrawTilesSave(ULONG *Out, const DRAW_TILES *T)
     o = One(o, REG_GRAS_SC_CONTROL, A3_GRAS_SC_CONTROL_RENDER_MODE(RB_RESOLVE_PASS) | A3_GRAS_SC_CONTROL_MSAA_SAMPLES(A3_MSAA_ONE) | A3_GRAS_SC_CONTROL_RASTER_MODE(1));
     o = One(o, REG_PC_PRIM_VTX_CNTL, A3_PC_PRIM_VTX_CNTL_STRIDE_IN_VPC(0) | A3_PC_PRIM_VTX_CNTL_POLYMODE_FRONT_PTYPE(A3_PC_DRAW_TRIANGLES) |
             A3_PC_PRIM_VTX_CNTL_POLYMODE_BACK_PTYPE(A3_PC_DRAW_TRIANGLES) | A3_PC_PRIM_VTX_CNTL_PROVOKING_VTX_LAST);
-    o = Two(o, REG_GRAS_SC_WINDOW_SCISSOR_TL, 0, A3_GRAS_SC_WINDOW_SCISSOR_BR_X(T->Width - 1) | A3_GRAS_SC_WINDOW_SCISSOR_BR_Y(T->Height - 1));
+    /* only the part that some job may have changed: what lies around it need not be loaded then */
+    o = Two(o, REG_GRAS_SC_WINDOW_SCISSOR_TL, A3_GRAS_SC_WINDOW_SCISSOR_TL_X(T->Box.Left) | A3_GRAS_SC_WINDOW_SCISSOR_TL_Y(T->Box.Top),
+            A3_GRAS_SC_WINDOW_SCISSOR_BR_X(T->Box.Right - 1) | A3_GRAS_SC_WINDOW_SCISSOR_BR_Y(T->Box.Bottom - 1));
     *o++ = P0(REG_VFD_INDEX_MIN, 4);
     *o++ = 0;
     *o++ = 2;
@@ -1256,16 +1274,26 @@ static ULONG *Call(ULONG *o, ULONG Pa, ULONG Words)
 }
 
 /* every job sets everything that it needs: one that is left out does not matter to those after it */
-ULONG DrawTilesPieces(ULONG *Out, const DRAW_TILES *T, const T550_BOX *Box, ULONG Pa)
+ULONG DrawTilesPieces(ULONG *Out, const DRAW_TILES *T, const T550_BOX *Box, ULONG Pa, BOOLEAN *Hidden)
 {
-    ULONG from = 0, n = 0, some = 0, i;
+    const int left = max(Box->Left, T->Box.Left), top = max(Box->Top, T->Box.Top), right = min(Box->Right, T->Box.Right), bottom = min(Box->Bottom, T->Box.Bottom);
+    ULONG from = 0, n = 0, some = 0, first = 0, i;
 
     C_ASSERT(TILE_PIECE == 4);
+    *Hidden = FALSE;
+    for (i = T->Jobs; i-- > 0 && !*Hidden;) {   /* the last one that hides the whole tile: what comes before it cannot be seen */
+        const TILE_JOB *j = &T->Job[i];
+
+        if (j->SolidL <= left && j->SolidT <= top && j->SolidR >= right && j->SolidB >= bottom && j->SolidL < j->SolidR) {
+            *Hidden = TRUE;
+            first = i;
+        }
+    }
     for (i = 0; i <= T->Jobs; i++) {
         const TILE_JOB *j = i < T->Jobs ? &T->Job[i] : NULL;
         const ULONG     to = j ? j->At : T->Words;
 
-        if (j && j->L < Box->Right && j->R > Box->Left && j->T < Box->Bottom && j->B > Box->Top) {
+        if (j && i >= first && j->L < Box->Right && j->R > Box->Left && j->T < Box->Bottom && j->B > Box->Top) {
             some++;
             continue;
         }
@@ -1280,10 +1308,11 @@ ULONG DrawTilesPieces(ULONG *Out, const DRAW_TILES *T, const T550_BOX *Box, ULON
 }
 
 /* fd3_emit_tile_prep, fd3_emit_tile_renderprep */
-ULONG DrawTilesOne(ULONG *Out, const DRAW_TILES *T, const T550_BOX *Box, const ULONG *Pa, const ULONG *Words)
+ULONG DrawTilesOne(ULONG *Out, const DRAW_TILES *T, const T550_BOX *Box, const ULONG *Pa, const ULONG *Words, BOOLEAN Hidden)
 {
     const ULONG x1 = (ULONG)Box->Left, y1 = (ULONG)Box->Top, x2 = (ULONG)Box->Right - 1, y2 = (ULONG)Box->Bottom - 1;
     ULONG      *o = Out, i;
+    BOOLEAN     h;
 
     o = One(o, REG_RB_MODE_CONTROL, A3_RB_MODE_CONTROL_RENDER_MODE(RB_RENDERING_PASS) | A3_RB_MODE_CONTROL_MARB_CACHE_SPLIT_MODE | A3_RB_MODE_CONTROL_MRT(0));
     o = One(o, REG_PC_VSTREAM_CONTROL, 0);
@@ -1296,8 +1325,8 @@ ULONG DrawTilesOne(ULONG *Out, const DRAW_TILES *T, const T550_BOX *Box, const U
             A3_GRAS_SC_SCREEN_SCISSOR_BR_X(x2) | A3_GRAS_SC_SCREEN_SCISSOR_BR_Y(y2));
     for (i = 0; i < TILE_LISTS; i++) {
         if (i == TILE_LIST_OF_JOBS)
-            o += DrawTilesPieces(o, T, Box, Pa[i]) * TILE_PIECE;
-        else if (Words[i] != 0)
+            o += DrawTilesPieces(o, T, Box, Pa[i], &h) * TILE_PIECE;
+        else if (Words[i] != 0 && !(i == 0 && Hidden && T->Trust))
             o = Call(o, Pa[i], Words[i]);
     }
     o = Cmd(o, CP_WAIT_FOR_IDLE, 0);
@@ -1320,16 +1349,18 @@ VOID DrawTilesLists(UCHAR *Mem, ULONG Pa, const DRAW_TILES *T, ULONG *ListPa, UL
 ULONG DrawTilesRing(ULONG *Out, ULONG Room, DRAW_TILES *T, ULONG *Tile, const ULONG *ListPa, const ULONG *ListWords)
 {
     ULONG    n = DrawBegin(Out), some = 0, pieces;
+    BOOLEAN  hidden;
     T550_BOX box;
 
     n += DrawTilesBegin(Out + n, T);
     for (; DrawTilesPlace(T, *Tile, &box); (*Tile)++) {
-        pieces = DrawTilesPieces(NULL, T, &box, 0);
+        pieces = DrawTilesPieces(NULL, T, &box, 0, &hidden);
         if (pieces == 0)
             continue;                   /* no job touches it */
         if (n + TILE_ONE_MAX + pieces * TILE_PIECE + 3 > Room)
             break;
-        n += DrawTilesOne(Out + n, T, &box, ListPa, ListWords);
+        n += DrawTilesOne(Out + n, T, &box, ListPa, ListWords, hidden);
+        T->Unloaded += hidden && T->Trust;
         some++;
     }
     T->Drawn += some;

@@ -548,15 +548,16 @@ static const char *Resolve(SIM *S, U32 Count)
     const U32 base = cc & 0xFFFFC000, to = (r[REG_RB_COPY_DEST_BASE] >> 4) << 5, tp = r[REG_RB_COPY_DEST_PITCH] << 5, bw = GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_BIN_WIDTH) << 5, mrt = r[REG_RB_MRT0_BUF_INFO], di = r[REG_RB_DEPTH_INFO];
     const U32 unit = ColorUnit(fmt);
     const int x0 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_TL], 0, 14), y0 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_TL], 16, 30), x1 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 0, 14), y1 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 16, 30);
-    double X[2], Y[2]; const char *e; U32 i; int x, y;
+    double X[2], Y[2]; const char *e; U32 i; int x, y, wx0, wy0, wx1, wy1;
 
     if (Count != 2 || !unit || !(r[REG_RB_RENDER_CONTROL] & A3_RB_RENDER_CONTROL_DISABLE_COLOR_PIPE) || GET(info, A3_RB_COPY_DEST_INFO_COMPONENT_ENABLE) != 15 || (info & 3) != A3_LINEAR) return "words for saving";
     if (mode == RB_COPY_RESOLVE) { if (fmt != GET(mrt, A3_RB_MRT0_BUF_INFO_COLOR_FORMAT) || swap != GET(mrt, A3_RB_MRT0_BUF_INFO_COLOR_SWAP) || base != GET(r[REG_RB_MRT0_BUF_BASE], A3_RB_MRT0_BUF_BASE_COLOR_BUF_BASE) << 5) return "saving another picture"; }
     else if (mode == RB_COPY_DEPTH_STENCIL) { if (base != (di >> 11) << 12 || r[REG_RB_DEPTH_PITCH] << 3 != bw * unit || unit != (GET(di, A3_RB_DEPTH_INFO_DEPTH_FORMAT) == A3_DEPTHX_16 ? 2u : 4u) || swap != A3_WZYX) return "saving another depth buffer"; }
     else return "way of saving";
     for (i = 0; i < 2; i++) { e = Corner(S, i, &c[i]); if (e) return e; X[i] = c[i].P[0] / c[i].P[3] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 1]) + F(r[REG_GRAS_CL_VPORT_XOFFSET]); Y[i] = c[i].P[1] / c[i].P[3] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 3]) + F(r[REG_GRAS_CL_VPORT_XOFFSET + 2]); }
-    if (X[0] > x0 || Y[0] > y0 || X[1] <= x1 || Y[1] <= y1 || FL(r[REG_GRAS_SC_WINDOW_SCISSOR_TL], 0, 30) || (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 0, 14) < x1 || (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 16, 30) < y1) return "rectangle does not cover the tile";
-    for (y = y0; y <= y1; y++) for (x = x0; x <= x1; x++) {
+    if (X[0] > x0 || Y[0] > y0 || X[1] <= x1 || Y[1] <= y1 || 0) return "rectangle does not cover the tile";
+    wx0 = (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_TL], 0, 14); wy0 = (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_TL], 16, 30); wx1 = (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 0, 14); wy1 = (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 16, 30);
+    for (y = y0; y <= y1; y++) for (x = x0; x <= x1; x++) if (x >= wx0 && x <= wx1 && y >= wy0 && y <= wy1) {
         const U8 *p = Small(S, x, y, base, bw * unit, unit); U8 *q = S->Mem(S->Context, to + (U32)y * tp + (U32)x * unit, unit); U8 b[16];
         if (!p || !q) return "saving outside the memory";
         for (i = 0; i < unit; i++) b[i] = p[i];

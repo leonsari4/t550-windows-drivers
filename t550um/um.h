@@ -41,9 +41,11 @@ typedef struct _UM_SHADER {             /* a translated program (sm2.h without t
     UINT               Samplers;
     UCHAR              SamplerKind[16];
     UINT               Inputs;
-    struct { UCHAR Usage, Index, Reg; } Input[16];
+    struct { UCHAR Usage, Index, Reg, Number; } Input[16];
     struct { USHORT From; UINT Num[4]; } *Const;
     unsigned long long *Code;
+    SH_PLACE           Place;           /* vertex program: how the processor works out the position */
+    UINT              *Tokens;          /* the program as it came, for that */
     /* where it is in the buffer that is being filled, if Buffer says so */
     UINT               Buffer, Item, ConstBuffer, ConstItem, ConstSerial;
 } UM_SHADER;
@@ -98,6 +100,9 @@ typedef struct _UM_DEVICE {
     UM_SHADER                *QuadVs, *QuadCopy, *QuadFill;
     T550_STAT                 Stat;
     HANDLE                    Adapter;
+#ifdef UM_TRACE
+    BOOL                      NoPlace;                  /* test: draw without Tighten */
+#endif
     UM_RESOURCE              *Empty[2];         /* flat and cube: where a program reads and no texture is set */
 } UM_DEVICE;
 

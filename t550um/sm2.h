@@ -41,6 +41,7 @@ typedef struct _SH_PROGRAM {
     unsigned int       Inputs;
     struct {
         unsigned char Usage, Index, Reg;
+        unsigned char Number;           /* of the input in the program: v# */
     } Input[16];
     unsigned char      Position, PointSize;
     unsigned char      Link[SH_LINKS];  /* vertex program: register that holds it; pixel program: first place of its
@@ -56,5 +57,27 @@ typedef struct _SH_PROGRAM {
 
 /* Tokens: the program as Direct3D gives it, Words = its length */
 int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out);
+
+/*
+ * Where on the screen do the corners end up? For small drawings the processor works this out itself: only with the
+ * instructions of a vertex program that lead to the position.
+ */
+#define SH_PLACE_MAX    96              /* most of these instructions */
+#define SH_PLACE_DEFS   12
+
+typedef struct _SH_PLACE {
+    unsigned int   Count;               /* 0 = cannot be worked out (branches, rare instructions, too long) */
+    unsigned short At[SH_PLACE_MAX];    /* where they begin in the program */
+    unsigned int   Defs;
+    struct {
+        unsigned int Number;
+        float        Num[4];
+    } Def[SH_PLACE_DEFS];
+} SH_PLACE;
+
+void ShPlaceFind(const unsigned int *Tokens, unsigned int Words, SH_PLACE *P);
+
+/* In: inputs v#, Consts: constants c#; 0 = no result */
+int ShPlace(const SH_PLACE *P, const unsigned int *Tokens, float (*In)[4], const float (*Consts)[4], float *Position);
 
 #endif

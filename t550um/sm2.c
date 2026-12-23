@@ -634,11 +634,16 @@ static SRC Power(TR *t, SRC a, SRC b)
 
 /* ---- declarations: a first look through the whole program ---- */
 
-static U32 Length(const TR *t, U32 At)      /* words after the one that names the instruction */
+static U32 LengthOf(const U32 *T, U32 At)   /* words after the one that names the instruction */
 {
-    const U32 tok = t->T[At];
+    const U32 tok = T[At];
 
     return (tok & 0xFFFF) == 0xFFFE ? tok >> 16 & 0x7FFF : tok >> 24 & 15;
+}
+
+static U32 Length(const TR *t, U32 At)
+{
+    return LengthOf(t->T, At);
 }
 
 static void Declare(TR *t)
@@ -747,6 +752,7 @@ static void Declare(TR *t)
             t->In[k] = NOWHERE;
             p->Input[p->Inputs].Usage = (unsigned char)(usage[k] & 31);
             p->Input[p->Inputs].Index = (unsigned char)(usage[k] >> 16 & 15);
+            p->Input[p->Inputs].Number = (unsigned char)k;
             p->Input[p->Inputs].Reg = (unsigned char)Group(t, &t->In[k]);
             p->Inputs++;
         }
@@ -2307,4 +2313,250 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
             Out->Half = 1;
     }
     return t->Err;
+}
+
+/* ---- the position alone, for the processor ---- */
+
+enum { O_ALL, O_DOT3, O_DOT4, O_ONE, O_THREE };         /* which components of the sources an instruction reads */
+
+static int PlaceKind(U32 Op)                            /* -1 = not one that is calculated here */
+{
+    switch (Op) {
+    case 1: case 2: case 3: case 4: case 5: case 10: case 11: case 12: case 13: case 18: case 19: case 34: case 35: case 46: return O_ALL;
+    case 8:                         return O_DOT3;
+    case 9:                         return O_DOT4;
+    case 6: case 7:                 return O_ONE;
+    case 36:                        return O_DOT3;      /* nrm: and those that it writes */
+    case 33:                        return O_THREE;     /* crs */
+    default:                        return -1;
+    }
+}
+
+void ShPlaceFind(const unsigned int *Tokens, unsigned int Words, SH_PLACE *P)
+{
+    static unsigned short at_[4096];                    /* callers take turns */
+    static unsigned char  inside_[4096];
+    unsigned char live[33] = {0};                       /* r0..r31, a0: bit per component */
+    U32  at, n = 0, deep = 0, k, c, pos = 15;
+
+    Zero(P, sizeof(*P));
+    if (Words < 2 || (Tokens[0] & 0xFFFFFF00u) != 0xFFFE0200u)
+        return;
+    for (at = 1; at < Words && Tokens[at] != 0xFFFF; at += 1 + LengthOf(Tokens, at)) {
+        const U32 op = Tokens[at] & 0xFFFF;
+
+        if (at + LengthOf(Tokens, at) >= Words)
+            return;
+        if (op == 81) {
+            union { U32 U; float F; } v;
+
+            if (P->Defs == SH_PLACE_DEFS)
+                return;
+            P->Def[P->Defs].Number = INDEX(Tokens[at + 1]);
+            for (k = 0; k < 4; k++) {
+                v.U = Tokens[at + 2 + k];
+                P->Def[P->Defs].Num[k] = v.F;
+            }
+            P->Defs++;
+        }
+        if (op == 0 || op == 31 || op == 81 || op == 47 || op == 48 || op == 0xFFFE)
+            continue;
+        if ((op >= 25 && op <= 30) || op == 38 || op == 39 || op == 44 || op == 45 || op == 96)
+            return;                                     /* loops and calls */
+        if (op == 40 || op == 41) {
+            deep++;
+            continue;
+        }
+        if (op == 42)
+            continue;
+        if (op == 43) {
+            deep--;
+            continue;
+        }
+        if (n == 4096)
+            return;
+        at_[n] = (unsigned short)at;
+        inside_[n++] = deep != 0;
+    }
+    /* from the end to the start: who writes what is still wanted? */
+    while (n-- > 0) {
+        const U32 tok = Tokens[at_[n]], op = tok & 0xFFFF, d = Tokens[at_[n] + 1], mask = d >> 16 & 15, ty = TYPE(d), num = INDEX(d), end = at_[n] + 1 + LengthOf(Tokens, at_[n]);
+        U32 want;
+        int kind;
+
+        if (ty == R_RAST && num == 0)
+            want = pos & mask;
+        else if (ty == R_TEMP && num < 32)
+            want = live[num] & mask;
+        else if (ty == R_ADDR && num == 0)
+            want = live[32] & mask;
+        else
+            want = 0;
+        if (want == 0)
+            continue;
+        kind = PlaceKind(op);
+        if (kind < 0 || inside_[n] || (tok >> 28 & 1) || P->Count == SH_PLACE_MAX) {
+            P->Count = 0;                               /* a branch decides about it, or it is not known here */
+            return;
+        }
+        if (ty == R_RAST)
+            pos &= ~want;
+        else
+            live[ty == R_ADDR ? 32 : num] &= (unsigned char)~want;
+        P->At[P->Count++] = at_[n];
+        for (at = at_[n] + 2; at < end; at++) {
+            const U32 s = Tokens[at], r = INDEX(s);
+            U32 need = kind == O_ALL ? want : kind == O_ONE ? 1 : kind == O_DOT4 ? 15 : 7, got = 0;
+
+            if (op == 36)
+                need |= want;
+            for (c = 0; c < 4; c++) {
+                if (need >> c & 1)
+                    got |= 1u << (s >> (16 + 2 * c) & 3);
+            }
+            if (TYPE(s) == R_TEMP && r < 32) {
+                live[r] |= (unsigned char)got;
+            } else if (TYPE(s) == R_CONST) {
+                if (s >> 13 & 1) {                      /* c[n + a0.x] */
+                    if (++at >= end || TYPE(Tokens[at]) != R_ADDR) {
+                        P->Count = 0;
+                        return;
+                    }
+                    live[32] |= (unsigned char)(1u << (Tokens[at] >> 16 & 3));
+                }
+            } else if (TYPE(s) != R_INPUT || r >= 16) {
+                P->Count = 0;
+                return;
+            }
+        }
+    }
+    if (pos != 0)                                       /* a part of it is never written */
+        P->Count = 0;
+}
+
+static float Root(float V)                              /* 1 / square root, V > 0 */
+{
+    union { U32 U; float F; } x;
+    U32 k;
+
+    x.F = V;
+    x.U = 0x5F3759DF - (x.U >> 1);
+    for (k = 0; k < 4; k++)
+        x.F = x.F * (1.5f - 0.5f * V * x.F * x.F);
+    return x.F;
+}
+
+/* are two numbers so close that the chip, which rounds a little differently, may decide the other way? */
+static int Close(float A, float B)
+{
+    const float d = A > B ? A - B : B - A, a = A < 0 ? -A : A;
+
+    return d <= 1e-5f * (a > 1.0f ? a : 1.0f);
+}
+
+static float Down(float V)                              /* the next lower whole number */
+{
+    int n;
+
+    if (!(V > -8388608.0f && V < 8388608.0f))
+        return V;
+    n = (int)V;
+    return (float)n > V ? (float)(n - 1) : (float)n;
+}
+
+int ShPlace(const SH_PLACE *P, const unsigned int *Tokens, float (*In)[4], const float (*Consts)[4], float *Position)
+{
+    float r[33][4], s[3][4], o[4];                      /* what is read was written before: ShPlaceFind has seen to it, or it is an error of the program */
+    U32   n, k, c;
+
+    if (P->Count == 0)
+        return 0;
+    Zero(r, sizeof(r));
+    for (n = P->Count; n-- > 0;) {                      /* they were found from the end to the start */
+        const U32 at = P->At[n], tok = Tokens[at], op = tok & 0xFFFF, d = Tokens[at + 1], mask = d >> 16 & 15, end = at + 1 + LengthOf(Tokens, at);
+        float *to = TYPE(d) == R_RAST ? Position : r[TYPE(d) == R_ADDR ? 32 : INDEX(d)], v;
+        U32 a = at + 2;
+
+        for (k = 0; k < 3 && a < end; k++, a++) {
+            const U32 q = Tokens[a], mod = q >> 24 & 15;
+            const float *from;
+
+            if (TYPE(q) == R_TEMP) {
+                from = r[INDEX(q)];
+            } else if (TYPE(q) == R_INPUT) {
+                from = In[INDEX(q)];
+            } else {
+                int i = (int)INDEX(q);
+
+                if (q >> 13 & 1)
+                    i += (int)r[32][Tokens[++a] >> 16 & 3];
+                if (i < 0 || i > 255)
+                    return 0;
+                from = Consts[i];
+                for (c = 0; c < P->Defs; c++) {
+                    if (P->Def[c].Number == (U32)i)
+                        from = P->Def[c].Num;
+                }
+            }
+            for (c = 0; c < 4; c++) {
+                v = from[q >> (16 + 2 * c) & 3];
+                if ((mod == 11 || mod == 12) && v < 0)
+                    v = -v;
+                s[k][c] = mod == 1 || mod == 12 ? -v : v;
+            }
+        }
+        for (c = 0; c < 4; c++) {
+            const float x = s[0][c], y = s[1][c], z = s[2][c];
+
+            switch (op) {
+            case 1:  o[c] = x; break;
+            case 2:  o[c] = x + y; break;
+            case 3:  o[c] = x - y; break;
+            case 4:  o[c] = x * y + z; break;
+            case 5:  o[c] = x * y; break;
+            case 6:  if (s[0][0] == 0) return 0; o[c] = 1.0f / s[0][0]; break;
+            case 7:  v = s[0][0] < 0 ? -s[0][0] : s[0][0]; if (!(v > 0)) return 0; o[c] = Root(v); break;
+            case 8:  o[c] = s[0][0] * s[1][0] + s[0][1] * s[1][1] + s[0][2] * s[1][2]; break;
+            case 9:  o[c] = s[0][0] * s[1][0] + s[0][1] * s[1][1] + s[0][2] * s[1][2] + s[0][3] * s[1][3]; break;
+            case 10: o[c] = x < y ? x : y; break;
+            case 11: o[c] = x > y ? x : y; break;
+            case 12: case 13:
+                if ((mask >> c & 1) && Close(x, y))
+                    return 0;
+                o[c] = (x < y) == (op == 12) ? 1.0f : 0.0f;
+                break;
+            case 18: o[c] = x * (y - z) + z; break;
+            case 19:
+                if ((mask >> c & 1) && Close(x, Down(x + 0.5f)))
+                    return 0;
+                o[c] = x - Down(x);
+                break;
+            case 33: { const U32 p = (c + 1) % 3, q = (c + 2) % 3; o[c] = s[0][p] * s[1][q] - s[0][q] * s[1][p]; break; }
+            case 34:
+                if ((mask >> c & 1) && x != 0 && Close(x, 0))
+                    return 0;
+                o[c] = x > 0 ? 1.0f : x < 0 ? -1.0f : 0.0f;
+                break;
+            case 35: o[c] = x < 0 ? -x : x; break;
+            case 36: v = s[0][0] * s[0][0] + s[0][1] * s[0][1] + s[0][2] * s[0][2]; if (!(v > 0)) return 0; o[c] = x * Root(v); break;
+            case 46:
+                if ((mask >> c & 1) && Close(x + 0.5f, Down(x + 1.0f)))
+                    return 0;
+                o[c] = Down(x + 0.5f);
+                break;
+            default: return 0;
+            }
+            if (d >> 20 & 1)
+                o[c] = o[c] > 0 ? (o[c] < 1.0f ? o[c] : 1.0f) : 0.0f;
+        }
+        for (c = 0; c < 4; c++) {
+            if (mask >> c & 1)
+                to[c] = o[c];
+        }
+    }
+    for (c = 0; c < 4; c++) {
+        if (!(Position[c] > -1e9f && Position[c] < 1e9f))      /* also: not a number */
+            return 0;
+    }
+    return 1;
 }

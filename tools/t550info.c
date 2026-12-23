@@ -1753,7 +1753,7 @@ static void ApGpuMode(void)
                                    L"GpuIrqErrors", L"GpuShows", L"GpuLongestShowUs", L"GpuShowMs", L"JobMs", L"JobLongestUs", L"CpuMs", L"CpuFills",
                                    L"CpuCopies", L"CpuKB", L"Gap20", L"Gap37", L"Gap54", L"Gap100", L"Gap500", L"Directs", L"BeatsLate", L"FlipTimes", L"FlipMs", L"Job4", L"Job8", L"Job12", L"Job17", L"JobMore", L"GpuMHz", L"FastTimes", L"FastBad", L"FastWhy", L"GpuDegC", L"MPixels", L"PsWork",
                                    L"LateTimes", L"LateMs", L"LateAskMs", L"LateDrawMs", L"HasTiles", L"HasDepth", L"TileRuns", L"TileBlend", L"TileJobs", L"Tiles", L"TileMs", L"TileLongestUs",
-                                   L"TileSavedMs", L"TileKinds", L"TileHangs", L"CostTimes", L"CostOpaque", L"CostBlend", L"CostLayer", L"CostTile", L"CostJob"};
+                                   L"TileSavedMs", L"TileKinds", L"TileHangs", L"CostTimes", L"CostOpaque", L"CostBlend", L"CostLayer", L"CostTile", L"CostJob", L"CostLoad", L"Unloaded"};
     static const wchar_t *more[] = {L"Boot", L"Seconds", L"Status", L"Active", L"Visible", L"Rotation", L"FlipOn", L"FlipWhy",
                                     L"Flips"};
     static DWORD trace[96 * 3];
