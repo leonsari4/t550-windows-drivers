@@ -671,7 +671,10 @@ static const char *Draw(SIM *S, U32 Init, U32 Count, U32 Pa, U32 Bytes)
             for (k = 0; k < 3; k++) { x[k] = c[k].P[0] / c[k].P[3] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 1]); y[k] = c[k].P[1] / c[k].P[3] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 3]); if (!(c[k].P[3] > 0)) hidden = 0; }
             det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
             if (hidden && ((det > 0) == ((su & A3_GRAS_SU_MODE_CONTROL_FRONT_CW) != 0) ? (su & A3_GRAS_SU_MODE_CONTROL_CULL_FRONT) != 0 : (su & A3_GRAS_SU_MODE_CONTROL_CULL_BACK) != 0)) continue;
-            for (k = 0; k < 3; k++) { static CORNER x, y; x = c[k]; y = c[(k + 1) % 3]; e = Line(S, &x, &y); if (e) return e; }
+            S->Reg[REG_GRAS_SU_MODE_CONTROL] = su & ~(A3_GRAS_SU_MODE_CONTROL_CULL_FRONT | A3_GRAS_SU_MODE_CONTROL_CULL_BACK);
+            for (k = 0, e = 0; k < 3 && !e; k++) { static CORNER from, to; from = c[k]; to = c[(k + 1) % 3]; e = Line(S, &from, &to); }
+            S->Reg[REG_GRAS_SU_MODE_CONTROL] = su;
+            if (e) return e;
             continue;
         }
         e = Triangle(S, &c[0], &c[1], &c[2]); if (e) return e;

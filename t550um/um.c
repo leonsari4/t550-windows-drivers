@@ -102,8 +102,12 @@ static const struct {
     {D3DDDIFMT_R32F, T_TEX | T_RT | FORMATOP_AUTOGENMIPMAP | FORMATOP_NOALPHABLEND | FORMATOP_NOFILTER, 32, 1},
     {D3DDDIFMT_G32R32F, T_TEX | T_RT | FORMATOP_AUTOGENMIPMAP | FORMATOP_NOALPHABLEND | FORMATOP_NOFILTER, 64, 1},
     {D3DDDIFMT_A32B32G32R32F, T_TEX | T_RT | FORMATOP_AUTOGENMIPMAP | FORMATOP_NOALPHABLEND | FORMATOP_NOFILTER, 128, 1},
+    /* only for Direct3D 9 itself: Direct3D 11 has no names for them */
+    {D3DDDIFMT_X1R5G5B5, T_TEX, 16, 1},
+    {D3DDDIFMT_X4R4G4B4, T_TEX, 16, 1},
 };
 #define LATE_FORMATS 5
+#define OLD_FORMATS  2
 
 static BOOL FormatSize(UINT Format, UINT *Bits, UINT *Block)
 {
@@ -233,7 +237,7 @@ static const UINT g_Query[] = {D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_OCCLUSION,
 static HRESULT APIENTRY GetCaps(HANDLE Adapter, CONST D3DDDIARG_GETCAPS *A)
 {
     const BOOL low = ((UM_ADAPTER *)Adapter)->Level < 0x9300, old = ((UM_ADAPTER *)Adapter)->Old;
-    const UINT formats = ARRAYSIZE(g_Format) - (low && !old ? LATE_FORMATS : 0);
+    const UINT formats = ARRAYSIZE(g_Format) - (old ? 0 : low ? LATE_FORMATS + OLD_FORMATS : OLD_FORMATS);
     HRESULT hr = S_OK;
     UINT i;
 

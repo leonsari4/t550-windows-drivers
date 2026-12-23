@@ -216,6 +216,8 @@ static const struct {
     {23, 2, 1, TFMT_5_6_5_UNORM, RB_R5G6B5_UNORM, A3_WXYZ, RB_R5G6B5_UNORM, SW(Z_, Y_, X_, I_)},        /* R5G6B5 */
     {25, 2, 1, TFMT_5_5_5_1_UNORM, NO, 0, 0, SW(Z_, Y_, X_, W_)},                                       /* A1R5G5B5 */
     {26, 2, 1, TFMT_4_4_4_4_UNORM, NO, 0, 0, SW(Z_, Y_, X_, W_)},                                       /* A4R4G4B4 */
+    {24, 2, 1, TFMT_5_5_5_1_UNORM, NO, 0, 0, SW(Z_, Y_, X_, I_)},                                       /* X1R5G5B5 */
+    {30, 2, 1, TFMT_4_4_4_4_UNORM, NO, 0, 0, SW(Z_, Y_, X_, I_)},                                       /* X4R4G4B4 */
     {28, 1, 1, TFMT_8_UNORM, RB_A8_UNORM, A3_WZYX, RB_A8_UNORM, SW(O_, O_, O_, X_)},                    /* A8 */
     {50, 1, 1, TFMT_8_UNORM, RB_R8_UNORM, A3_WZYX, RB_R8G8B8A8_UNORM, SW(X_, X_, X_, I_)},              /* L8 */
     {51, 2, 1, TFMT_8_8_UNORM, RB_R8G8_UNORM, A3_WZYX, RB_R8G8_UNORM, SW(X_, X_, X_, Y_)},              /* A8L8 */

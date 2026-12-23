@@ -14,7 +14,7 @@ app (status and settings). Download it from [Releases](../../releases).
 | `t550keys` | Volume keys, Home = Windows key. A short press of the power key and the cover turn the screen off and on; holding the power key opens "slide to shut down". Every button can get another action in the app: ready-made ones, a custom key combination, or a program, file or web page. |
 | `t550batt` | Battery level and time left, charging like Android (4.30 V, Samsung's temperature rules), power for USB devices on an OTG adapter with hot-plug. |
 | `t550accel` | Rotation sensor: the screen turns with the tablet (unless the rotation lock is on). Also reads the CM3323 light sensor for Windows (approximate lux). |
-| `t550disp` | **Work in progress:** GPU driver for the Adreno 306 ("Qualcomm Adreno 306 T550"). In the GPU mode the graphics chip draws Windows' desktop and every program that uses Direct3D up to feature level 9.3: ARM64 programs and, not yet tested on the tablet, normal PC programs (x86). Pictures are swapped tear-free by the display unit. No OpenGL, video or Direct3D 9 for old games yet. T550 Drivers > Settings > Graphics has a small **3D test**. A start that ends within its first minute switches the GPU mode off. |
+| `t550disp` | **Work in progress:** GPU driver for the Adreno 306 ("Qualcomm Adreno 306 T550"). In the GPU mode the graphics chip draws Windows' desktop and every program that uses Direct3D 11 up to feature level 9.3 or Direct3D 9 (shader model 3.0, not yet tested on the tablet): ARM64 programs and normal PC programs (x86). Pictures are swapped tear-free by the display unit. No OpenGL, video, DirectDraw or Direct3D 8 yet. T550 Drivers > Settings > Graphics has a small **3D test**. A start that ends within its first minute switches the GPU mode off. |
 | `t550pep` | New, not yet tested on the tablet: processor power plug-in that tells Windows the real CPU speed, so that Task Manager can show it. It only reads the clock; `t550plat` still sets it. Needs firmware v0.59. |
 | `t550info` | The **T550 Drivers** app: overview (CPU speed graph, load per core, battery, USB, rotation, system, every driver's state), settings with the overclock sliders, and a report to copy or save. Also the **T550 power mode helper** service (`t550info.exe /service`), which passes the Windows power mode to `t550plat`. |
 
@@ -105,11 +105,11 @@ the drivers moved here; their tags point at the same source.
 | `t550batt/` | MAX77849 fuel gauge, charger and MUIC; Windows battery; OTG power |
 | `t550accel/` | LIS2HH12 accelerometer for screen rotation, CM3323 light sensor |
 | `t550disp/` | WDDM driver: screen, tear-free swaps, and the GPU mode (graphics memory, checked drawing jobs, Adreno 306 commands, tiles with depth and stencil test). `sim.c` is a simulated chip for tests and not part of a release |
-| `t550um/` | Direct3D part (user mode): Direct3D 9 driver interface (Windows' Direct3D 11 reaches feature level 9.3 through it), translator from shader model 2.x to the Adreno 306. Two builds: `t550um.dll` (ARM64) and `t550um32.dll` (x86) |
+| `t550um/` | Direct3D part (user mode): Direct3D 9 driver interface (Windows' Direct3D 11 reaches feature level 9.3 through it), translator from shader model 1.1 to 3.0 to the Adreno 306. Two builds: `t550um.dll` (ARM64) and `t550um32.dll` (x86) |
 | `t550pep/` | Processor power plug-in (PEP): reports the CPU speed to Windows |
 | `gpu/` | Microcode for the GPU test, from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware). Copyright Qualcomm Technologies, under its own licence (`LICENSE.qcom.txt`): binary only, for devices with their chips |
 | `tools/` | `t550info.c` (app and power mode helper), `setup.c` (installer), `guidcheck.c` (checks the power setting GUIDs against the Windows SDK during the build), icon, resources, build script |
 
 ## Not included yet
 
-Wi-Fi, Bluetooth, sound, brightness by Windows' slider, faster SD card, Direct3D 9, OpenGL and video on the GPU.
+Wi-Fi, Bluetooth, sound, brightness by Windows' slider, faster SD card, OpenGL and video on the GPU.

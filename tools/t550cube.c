@@ -1,17 +1,19 @@
 /*
- * t550cube.c - small 3D test for the SM-T550: a turning cube, drawn with Direct3D 11 at feature level 9
+ * t550cube.c - small 3D test for the SM-T550: a turning cube, drawn with Direct3D 11 at feature level 9, or (/9) with
+ * Direct3D 9 the way old games do it: without programs of its own, Windows does light and textures
  *
  * The title of the window says who draws (the graphics chip or the processor), the level and the pictures per second.
  * There are two builds, for ARM64 and as a normal PC program (x86, t550cube32.exe): both kinds of programs reach the
  * graphics chip through their own part of the driver (t550um.dll, t550um32.dll).
  *
- * t550cube.exe /test SECONDS LOG: runs that long, writes the results into LOG and ends (the report of the app does this).
+ * t550cube.exe [/9] /test SECONDS LOG: runs that long, writes the results into LOG and ends (the report of the app does this).
  */
 #define COBJMACROS
 #define INITGUID
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <d3d9.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +36,7 @@ static IDXGISwapChain         *g_Swap;
 static ID3D11RenderTargetView *g_Rt;
 static ID3D11DepthStencilView *g_Zv;
 static ID3D11Buffer           *g_Consts;
+static IDirect3DDevice9       *g_Dev9;
 static UINT                    g_W, g_H;
 static wchar_t                 g_Who[160];
 
@@ -105,17 +108,42 @@ static BOOL Device(HWND Wnd)
     return TRUE;
 }
 
+static const signed char g_Face[6][4][3] = {
+    {{-1, -1, -1}, {-1, 1, -1}, {1, -1, -1}, {1, 1, -1}}, {{1, -1, 1}, {1, 1, 1}, {-1, -1, 1}, {-1, 1, 1}}, {{-1, -1, 1}, {-1, 1, 1}, {-1, -1, -1}, {-1, 1, -1}},
+    {{1, -1, -1}, {1, 1, -1}, {1, -1, 1}, {1, 1, 1}}, {{-1, 1, -1}, {-1, 1, 1}, {1, 1, -1}, {1, 1, 1}}, {{-1, -1, 1}, {-1, -1, -1}, {1, -1, 1}, {1, -1, -1}}};
+static const signed char g_Normal[6][3] = {{0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}};
+static CORNER g_Corner[24];
+static WORD   g_Index[36];
+static DWORD  g_Pixel[128 * 128];
+
+static void Shape(void)
+{
+    int i, k;
+
+    for (i = 0; i < 24; i++) {
+        for (k = 0; k < 3; k++) {
+            g_Corner[i].P[k] = g_Face[i / 4][i % 4][k];
+            g_Corner[i].N[k] = g_Normal[i / 4][k];
+        }
+        g_Corner[i].T[0] = (float)(i % 4 >> 1);
+        g_Corner[i].T[1] = (float)(1 - (i & 1));
+    }
+    for (i = 0; i < 36; i++) {
+        static const BYTE o[6] = {0, 1, 2, 2, 1, 3};
+
+        g_Index[i] = (WORD)(4 * (i / 6) + o[i % 6]);
+    }
+    for (i = 0; i < 128 * 128; i++) {   /* wooden boards with a frame */
+        const int x = i % 128, y = i / 128, edge = x < 6 || y < 6 || x > 121 || y > 121, grain = (x * 7 + (y / 32) * 53 + ((x * y) >> 5)) & 15;
+
+        g_Pixel[i] = edge ? 0xFF304050 : 0xFF000000 | (DWORD)(150 + grain * 4 - (y % 32 == 0) * 70) << 16 | (DWORD)(100 + grain * 3 - (y % 32 == 0) * 60) << 8 | (DWORD)(55 + grain * 2);
+    }
+}
+
 static BOOL Things(void)
 {
-    static const signed char face[6][4][3] = {
-        {{-1, -1, -1}, {-1, 1, -1}, {1, -1, -1}, {1, 1, -1}}, {{1, -1, 1}, {1, 1, 1}, {-1, -1, 1}, {-1, 1, 1}}, {{-1, -1, 1}, {-1, 1, 1}, {-1, -1, -1}, {-1, 1, -1}},
-        {{1, -1, -1}, {1, 1, -1}, {1, -1, 1}, {1, 1, 1}}, {{-1, 1, -1}, {-1, 1, 1}, {1, 1, -1}, {1, 1, 1}}, {{-1, -1, 1}, {-1, -1, -1}, {1, -1, 1}, {1, -1, -1}}};
-    static const signed char normal[6][3] = {{0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}};
     static const D3D11_INPUT_ELEMENT_DESC l[] = {{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
         {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0}, {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0}};
-    static CORNER v[24];
-    static WORD   ix[36];
-    static DWORD  px[128 * 128];
     HMODULE       h = LoadLibraryW(L"d3dcompiler_47.dll");
     pD3DCompile   cc = h ? (pD3DCompile)(void *)GetProcAddress(h, "D3DCompile") : NULL;
     ID3DBlob     *b = NULL, *p = NULL, *e = NULL;
@@ -133,7 +161,6 @@ static BOOL Things(void)
     D3D11_SAMPLER_DESC  sd;
     D3D11_RASTERIZER_DESC rd;
     UINT                stride = sizeof(CORNER), zero = 0;
-    int                 i, k;
 
     if (!cc || FAILED(cc(g_Vs, sizeof(g_Vs) - 1, "vs", NULL, NULL, "main", "vs_4_0_level_9_1", 0, 0, &b, &e)) ||
         FAILED(cc(g_Ps, sizeof(g_Ps) - 1, "ps", NULL, NULL, "main", "ps_4_0_level_9_1", 0, 0, &p, &e))) {
@@ -144,37 +171,17 @@ static BOOL Things(void)
         FAILED(ID3D11Device_CreatePixelShader(g_Dev, ID3D10Blob_GetBufferPointer(p), ID3D10Blob_GetBufferSize(p), NULL, &ps))) {
         return FALSE;
     }
-    for (i = 0; i < 24; i++) {
-        for (k = 0; k < 3; k++) {
-            v[i].P[k] = face[i / 4][i % 4][k];
-            v[i].N[k] = normal[i / 4][k];
-        }
-        v[i].T[0] = (float)(i % 4 >> 1);
-        v[i].T[1] = (float)(1 - (i & 1));
-    }
-    for (i = 0; i < 6; i++) {
-        static const BYTE o[6] = {0, 1, 2, 2, 1, 3};
-
-        for (k = 0; k < 6; k++) {
-            ix[6 * i + k] = (WORD)(4 * i + o[k]);
-        }
-    }
-    for (i = 0; i < 128 * 128; i++) {   /* wooden boards with a frame */
-        const int x = i % 128, y = i / 128, edge = x < 6 || y < 6 || x > 121 || y > 121, grain = (x * 7 + (y / 32) * 53 + ((x * y) >> 5)) & 15;
-
-        px[i] = edge ? 0xFF304050 : 0xFF000000 | (DWORD)(150 + grain * 4 - (y % 32 == 0) * 70) << 16 | (DWORD)(100 + grain * 3 - (y % 32 == 0) * 60) << 8 | (DWORD)(55 + grain * 2);
-    }
     memset(&bd, 0, sizeof(bd));
     memset(&sr, 0, sizeof(sr));
-    bd.ByteWidth = sizeof(v);
+    bd.ByteWidth = sizeof(g_Corner);
     bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    sr.pSysMem = v;
+    sr.pSysMem = g_Corner;
     if (FAILED(ID3D11Device_CreateBuffer(g_Dev, &bd, &sr, &vb))) {
         return FALSE;
     }
-    bd.ByteWidth = sizeof(ix);
+    bd.ByteWidth = sizeof(g_Index);
     bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
-    sr.pSysMem = ix;
+    sr.pSysMem = g_Index;
     if (FAILED(ID3D11Device_CreateBuffer(g_Dev, &bd, &sr, &ib))) {
         return FALSE;
     }
@@ -188,7 +195,7 @@ static BOOL Things(void)
     td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    sr.pSysMem = px;
+    sr.pSysMem = g_Pixel;
     sr.SysMemPitch = 512;
     if (FAILED(ID3D11Device_CreateTexture2D(g_Dev, &td, &sr, &t)) || FAILED(ID3D11Device_CreateShaderResourceView(g_Dev, (ID3D11Resource *)t, NULL, &tv))) {
         return FALSE;
@@ -229,22 +236,43 @@ static BOOL Things(void)
     return TRUE;
 }
 
-/* two cubes, the small one flies around and through the large one: without a depth test that looks wrong at once */
-static void Cube(float A, float B, float X, float Y, float Z, float Size)
+/* where a cube is: turned by A and B, its size and place, then what the eye sees. All in Direct3D 9's order (corner times matrix) */
+static void Place(float *R, float *M, float *Eye, float A, float B, float X, float Y, float Z, float Size)
 {
     const float ca = cosf(A), sa = sinf(A), cb = cosf(B), sb = sinf(B);
     const float ry[16] = {ca, 0, -sa, 0, 0, 1, 0, 0, sa, 0, ca, 0, 0, 0, 0, 1}, rx[16] = {1, 0, 0, 0, 0, cb, sb, 0, 0, -sb, cb, 0, 0, 0, 0, 1};
     const float mv[16] = {Size, 0, 0, 0, 0, Size, 0, 0, 0, 0, Size, 0, X, Y, Z, 1};
     const float f = 1.9f, pr[16] = {f * (float)g_H / (float)g_W, 0, 0, 0, 0, f, 0, 0, 0, 0, 20.0f / 19.0f, 1, 0, 0, -20.0f / 19.0f, 0};
-    float       r[16], m[16], c[32];
 
-    Mul(r, ry, rx);
-    Mul(m, r, mv);
-    Mul(m, m, pr);
+    Mul(R, ry, rx);
+    Mul(M, R, mv);
+    memcpy(Eye, pr, sizeof(pr));
+}
+
+/* two cubes, the small one flies around and through the large one: without a depth test that looks wrong at once */
+static void Cube(float A, float B, float X, float Y, float Z, float Size)
+{
+    float r[16], m[16], eye[16], c[32];
+
+    if (g_Dev9) {
+        Place(r, m, eye, A, B, X, Y, Z, Size);
+        (void)IDirect3DDevice9_SetTransform(g_Dev9, D3DTS_WORLD, (const D3DMATRIX *)m);
+        (void)IDirect3DDevice9_SetTransform(g_Dev9, D3DTS_PROJECTION, (const D3DMATRIX *)eye);
+        (void)IDirect3DDevice9_DrawIndexedPrimitiveUP(g_Dev9, D3DPT_TRIANGLELIST, 0, 24, 12, g_Index, D3DFMT_INDEX16, g_Corner, sizeof(CORNER));
+        return;
+    }
+    Place(r, m, eye, A, B, X, Y, Z, Size);
+    Mul(m, m, eye);
     memcpy(c, m, sizeof(m));            /* rows here are columns there: that turns "corner times matrix" into mul(matrix, corner) */
     memcpy(c + 16, r, sizeof(r));
     ID3D11DeviceContext_UpdateSubresource(g_Ctx, (ID3D11Resource *)g_Consts, 0, NULL, c, 0, 0);
     ID3D11DeviceContext_DrawIndexed(g_Ctx, 36, 0, 0);
+}
+
+static void Both(float T)
+{
+    Cube(T * 0.9f, T * 0.6f, 0, 0, 5, 1);
+    Cube(-T * 1.7f, T * 1.1f, 1.6f * cosf(T * 0.8f), 0.7f * sinf(T * 1.3f), 5 + 1.6f * sinf(T * 0.8f), 0.4f);
 }
 
 static HRESULT Picture(double Time)
@@ -253,6 +281,17 @@ static HRESULT Picture(double Time)
     const float    t = (float)fmod(Time, 1000.0);
     D3D11_VIEWPORT vp;
 
+    if (g_Dev9) {
+        HRESULT hr;
+
+        (void)IDirect3DDevice9_Clear(g_Dev9, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF0D1729, 1, 0);
+        hr = IDirect3DDevice9_BeginScene(g_Dev9);
+        if (SUCCEEDED(hr)) {
+            Both(t);
+            hr = IDirect3DDevice9_EndScene(g_Dev9);
+        }
+        return FAILED(hr) ? hr : IDirect3DDevice9_Present(g_Dev9, NULL, NULL, NULL, NULL);
+    }
     memset(&vp, 0, sizeof(vp));
     vp.Width = (float)g_W;
     vp.Height = (float)g_H;
@@ -261,9 +300,80 @@ static HRESULT Picture(double Time)
     ID3D11DeviceContext_RSSetViewports(g_Ctx, 1, &vp);
     ID3D11DeviceContext_ClearRenderTargetView(g_Ctx, g_Rt, bg);
     ID3D11DeviceContext_ClearDepthStencilView(g_Ctx, g_Zv, D3D11_CLEAR_DEPTH, 1, 0);
-    Cube(t * 0.9f, t * 0.6f, 0, 0, 5, 1);
-    Cube(-t * 1.7f, t * 1.1f, 1.6f * cosf(t * 0.8f), 0.7f * sinf(t * 1.3f), 5 + 1.6f * sinf(t * 0.8f), 0.4f);
+    Both(t);
     return IDXGISwapChain_Present(g_Swap, 1, 0);
+}
+
+/* the old way: light, texture and fog by Windows' fixed pipeline */
+static BOOL Old(HWND Wnd)
+{
+    HMODULE               h = LoadLibraryW(L"d3d9.dll");
+    IDirect3D9 *(WINAPI  *mk)(UINT) = h ? (IDirect3D9 *(WINAPI *)(UINT))(void *)GetProcAddress(h, "Direct3DCreate9") : NULL;
+    IDirect3D9            *d = mk ? mk(D3D_SDK_VERSION) : NULL;
+    IDirect3DTexture9     *t;
+    D3DADAPTER_IDENTIFIER9 id;
+    D3DPRESENT_PARAMETERS  p;
+    D3DLOCKED_RECT         l;
+    D3DMATERIAL9           m;
+    D3DLIGHT9              g;
+    D3DCAPS9               c;
+    const float            near_ = 3.5f, far_ = 9.0f;
+    int                    y;
+
+    if (!d) {
+        return FALSE;
+    }
+    memset(&p, 0, sizeof(p));
+    p.BackBufferWidth = g_W;
+    p.BackBufferHeight = g_H;
+    p.BackBufferFormat = D3DFMT_X8R8G8B8;
+    p.BackBufferCount = 1;
+    p.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    p.hDeviceWindow = Wnd;
+    p.Windowed = TRUE;
+    p.EnableAutoDepthStencil = TRUE;
+    p.AutoDepthStencilFormat = D3DFMT_D24S8;
+    p.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+    if (FAILED(IDirect3D9_CreateDevice(d, 0, D3DDEVTYPE_HAL, Wnd, D3DCREATE_HARDWARE_VERTEXPROCESSING, &p, &g_Dev9)) ||
+        FAILED(IDirect3DDevice9_CreateTexture(g_Dev9, 128, 128, 1, 0, D3DFMT_X8R8G8B8, D3DPOOL_MANAGED, &t, NULL)) || FAILED(IDirect3DTexture9_LockRect(t, 0, &l, NULL, 0))) {
+        return FALSE;
+    }
+    for (y = 0; y < 128; y++) {
+        memcpy((BYTE *)l.pBits + y * l.Pitch, &g_Pixel[128 * y], 512);
+    }
+    (void)IDirect3DTexture9_UnlockRect(t, 0);
+    memset(&id, 0, sizeof(id));
+    memset(&c, 0, sizeof(c));
+    (void)IDirect3D9_GetAdapterIdentifier(d, 0, 0, &id);
+    (void)IDirect3D9_GetDeviceCaps(d, 0, D3DDEVTYPE_HAL, &c);
+    swprintf(g_Who, ARRAYSIZE(g_Who), L"%hs (%hs), Direct3D 9, shader model %u", _strnicmp(id.Driver, "d3d10warp", 9) == 0 ? "PROCESSOR (no 3D acceleration)" : id.Description, id.Driver,
+             (unsigned)(c.PixelShaderVersion >> 8 & 255));
+    memset(&m, 0, sizeof(m));
+    m.Diffuse.r = m.Diffuse.g = m.Diffuse.b = m.Diffuse.a = 1;
+    m.Ambient = m.Diffuse;
+    memset(&g, 0, sizeof(g));
+    g.Type = D3DLIGHT_DIRECTIONAL;
+    g.Diffuse.r = g.Diffuse.g = g.Diffuse.b = 0.8f;
+    g.Direction.x = -0.4f;
+    g.Direction.y = -0.7f;
+    g.Direction.z = 0.9f;
+    (void)IDirect3DDevice9_SetMaterial(g_Dev9, &m);
+    (void)IDirect3DDevice9_SetLight(g_Dev9, 0, &g);
+    (void)IDirect3DDevice9_LightEnable(g_Dev9, 0, TRUE);
+    (void)IDirect3DDevice9_SetRenderState(g_Dev9, D3DRS_LIGHTING, TRUE);
+    (void)IDirect3DDevice9_SetRenderState(g_Dev9, D3DRS_AMBIENT, 0x404040);
+    (void)IDirect3DDevice9_SetRenderState(g_Dev9, D3DRS_CULLMODE, D3DCULL_NONE);
+    (void)IDirect3DDevice9_SetRenderState(g_Dev9, D3DRS_NORMALIZENORMALS, TRUE);
+    (void)IDirect3DDevice9_SetRenderState(g_Dev9, D3DRS_FOGENABLE, TRUE);
+    (void)IDirect3DDevice9_SetRenderState(g_Dev9, D3DRS_FOGCOLOR, 0x0D1729);
+    (void)IDirect3DDevice9_SetRenderState(g_Dev9, D3DRS_FOGTABLEMODE, D3DFOG_LINEAR);
+    (void)IDirect3DDevice9_SetRenderState(g_Dev9, D3DRS_FOGSTART, *(const DWORD *)&near_);
+    (void)IDirect3DDevice9_SetRenderState(g_Dev9, D3DRS_FOGEND, *(const DWORD *)&far_);
+    (void)IDirect3DDevice9_SetFVF(g_Dev9, D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1);
+    (void)IDirect3DDevice9_SetTexture(g_Dev9, 0, (IDirect3DBaseTexture9 *)t);
+    (void)IDirect3DDevice9_SetSamplerState(g_Dev9, 0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    (void)IDirect3DDevice9_SetSamplerState(g_Dev9, 0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    return TRUE;
 }
 
 static void Tell(const wchar_t *File, const wchar_t *Text)
@@ -318,7 +428,8 @@ int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, LPWSTR Line, int Show)
     AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     w = CreateWindowW(L"T550Cube", L"T550 3D test", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, Inst, NULL);
     ShowWindow(w, Show ? Show : SW_SHOWNORMAL);
-    if (!Device(w) || !Things()) {
+    Shape();
+    if (wcsstr(Line, L"/9") ? !Old(w) : !Device(w) || !Things()) {
         if (limit > 0) {
             Tell(file, L"Direct3D does not start\n");
         } else {
