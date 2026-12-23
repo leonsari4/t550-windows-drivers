@@ -122,12 +122,20 @@ typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTU
     /* words of the chip without any address; the kernel part lets only harmless bits through */
     unsigned int   RenderControl, AlphaRef, SuMode, Blend, BlendControl, BlendColor[4], PolyOffset[2], PointSize;
     unsigned int   View[6];             /* x, y, z: offset and factor (floating point) */
+    /*
+     * The depth buffer, as large as the target or larger; ZFormat 0 = none. A job that neither tests nor writes it names
+     * it too: then the kernel part can draw all jobs of a picture together. The last four are words of the chip.
+     */
+    unsigned int   ZIndex, ZFormat, ZOffset, ZPitch;
+    unsigned int   DepthControl, StencilControl, StencilMask[2];        /* StencilMask: front and back */
     /* the programs */
     unsigned char  Position, PointReg, Color, Pad1;
     unsigned char  Streams, Links, Textures, Pad;
     T550_STREAM    Stream[T550_STREAMS];
     T550_LINK      Link[T550_LINKS];
 } T550_CMD_DRAW_DATA;
+
+#define T550_DEPTH_BYTES(F)         ((F) == 80 ? 2u : (F) == 75 || (F) == 77 ? 4u : 0u)      /* D16, D24S8, D24X8; 0 = no depth format */
 
 typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T550_CMD_FILL_DATA) & 7) == 0 &&
                             (sizeof(T550_CMD_ITEM_DATA) & 7) == 0 && (sizeof(T550_CMD_DRAW_DATA) & 7) == 0 &&
@@ -139,6 +147,16 @@ typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T55
 /* what the Direct3D part tells the driver about itself now and then, for the report (escape call) */
 #define T550_STAT_MAGIC     0x35355453u
 #define T550_STATS          6           /* programs that are remembered */
+
+/* a kind of picture and what the driver has found out about it (t550disp/render.c, WantTiles); for the report (registry GpuKinds) */
+#define T550_KINDS          64
+typedef struct _T550_KIND {
+    unsigned int Key, Used;                             /* Used: when it was last seen, 0 = free */
+    unsigned int Seen, Known;                           /* pictures; of them timed */
+    unsigned int Part;                                  /* the part of its areas that is really drawn, in 1/256 */
+    unsigned int Us[2];                                 /* straight into memory, through the chip's own memory; 0 = not measured */
+    unsigned int KPixels;                               /* 1024 pixels that its drawings may touch at most */
+} T550_KIND;
 
 /* the job that took the chip longest, for the report (registry GpuSlow) */
 #define T550_SLOW_DRAWS     28

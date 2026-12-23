@@ -358,19 +358,66 @@ static double Op(U32 op, double s, double d, double fs, double fd)
     return op == BLEND_DST_PLUS_SRC ? s * fs + d * fd : op == BLEND_SRC_MINUS_DST ? s * fs - d * fd : op == BLEND_DST_MINUS_SRC ? d * fd - s * fs : op == BLEND_MIN_DST_SRC ? (s < d ? s : d) : (s > d ? s : d);
 }
 
+/* place of a pixel in the small memory, NULL = not in this tile */
+static U8 *Small(SIM *S, int x, int y, U32 Base, U32 Pitch, U32 Unit)
+{
+    const U32 *r = S->Reg; const int ox = (int)GET(r[REG_RB_WINDOW_OFFSET], A3_RB_WINDOW_OFFSET_X), oy = (int)GET(r[REG_RB_WINDOW_OFFSET], A3_RB_WINDOW_OFFSET_Y);
+    const U32 at = Base + (U32)(y - oy) * Pitch + (U32)(x - ox) * Unit;
+
+    if (x < ox || y < oy || (U32)(x - ox) >= GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_BIN_WIDTH) << 5 || at + Unit > sizeof(S->Small)) return 0;
+    return S->Small + at;
+}
+
+static int Compare(U32 f, U32 a, U32 b) { return (f & 1 && a < b) || (f & 2 && a == b) || (f & 4 && a > b); }
+static U32 StencilOp(U32 op, U32 v, U32 ref)
+{
+    switch (op) { case A3_STENCIL_ZERO: return 0; case A3_STENCIL_REPLACE: return ref; case A3_STENCIL_INCR_CLAMP: return v < 255 ? v + 1 : 255; case A3_STENCIL_DECR_CLAMP: return v ? v - 1 : 0;
+    case A3_STENCIL_INVERT: return ~v & 255; case A3_STENCIL_INCR_WRAP: return (v + 1) & 255; case A3_STENCIL_DECR_WRAP: return (v - 1) & 255; default: return v; }
+}
+
+/* the depth and stencil test of one pixel; *Pass = it is drawn. In memory: 24 bits of depth, below them 8 bits of stencil */
+static const char *DepthTest(SIM *S, int x, int y, double Z, int Back, int *Pass)
+{
+    const U32 *r = S->Reg, dc = r[REG_RB_DEPTH_CONTROL], sc = r[REG_RB_STENCIL_CONTROL], di = r[REG_RB_DEPTH_INFO], fmt = GET(di, A3_RB_DEPTH_INFO_DEPTH_FORMAT), unit = fmt == A3_DEPTHX_16 ? 2 : 4;
+    const U32 base = (di >> 11) << 12, pitch = r[REG_RB_DEPTH_PITCH] << 3, bf = Back && (sc & A3_RB_STENCIL_CONTROL_STENCIL_ENABLE_BF), rm = r[bf ? REG_RB_STENCILREFMASK_BF : REG_RB_STENCILREFMASK], ops = bf ? sc >> 12 : sc;
+    U32 max = fmt == A3_DEPTHX_16 ? 0xFFFF : 0xFFFFFF, z, old, st, v; int ok, sten = (sc & A3_RB_STENCIL_CONTROL_STENCIL_ENABLE) != 0; U8 *p;
+
+    *Pass = 1;
+    if (!(dc & (A3_RB_DEPTH_CONTROL_Z_TEST_ENABLE | A3_RB_DEPTH_CONTROL_Z_WRITE_ENABLE)) && !sten) return 0;
+    if (r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS) return "depth test without the small memory";
+    if (fmt > A3_DEPTHX_24_8 || pitch != (GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_BIN_WIDTH) << 5) * unit || (sten && fmt != A3_DEPTHX_24_8)) return "depth words";
+    p = Small(S, x, y, base, pitch, unit); if (!p) return "depth outside the small memory";
+    v = Le(p, unit); old = unit == 4 ? v >> 8 : v; st = v & 255; z = (U32)(Clamp(Z, 0, 1) * max + 0.5);
+    if (sten) {
+        const U32 mask = rm >> 8 & 255, wr = rm >> 16 & 255, ref = rm & 255;
+        if ((rm >> 24) != 255) return "stencil masks";
+        if (!Compare(ops >> 8 & 7, ref & mask, st & mask)) { st = (st & ~wr) | (StencilOp(ops >> 11 & 7, st, ref) & wr); *Pass = 0; }
+        else {
+            ok = !(dc & A3_RB_DEPTH_CONTROL_Z_TEST_ENABLE) || Compare(GET(dc, A3_RB_DEPTH_CONTROL_ZFUNC), z, old);
+            st = (st & ~wr) | (StencilOp(ok ? ops >> 14 & 7 : ops >> 17 & 7, st, ref) & wr); *Pass = ok;
+        }
+    } else *Pass = !(dc & A3_RB_DEPTH_CONTROL_Z_TEST_ENABLE) || Compare(GET(dc, A3_RB_DEPTH_CONTROL_ZFUNC), z, old);
+    if (*Pass && (dc & A3_RB_DEPTH_CONTROL_Z_WRITE_ENABLE)) old = z;
+    v = unit == 4 ? old << 8 | st : old;
+    for (z = 0; z < unit; z++) p[z] = (U8)(v >> 8 * z);
+    return 0;
+}
+
 static const char *Pixel(SIM *S, int x, int y, const double *Color)
 {
-    const U32 *r = S->Reg, info = r[REG_RB_MRT0_BUF_INFO], fmt = GET(info, A3_RB_MRT0_BUF_INFO_COLOR_FORMAT), swap = GET(info, A3_RB_MRT0_BUF_INFO_COLOR_SWAP), ctl = r[REG_RB_MRT0_CONTROL], bc = r[REG_RB_MRT0_BLEND_CONTROL];
+    const U32 *r = S->Reg, info = r[REG_RB_MRT0_BUF_INFO], fmt = GET(info, A3_RB_MRT0_BUF_INFO_COLOR_FORMAT), ctl = r[REG_RB_MRT0_CONTROL], bc = r[REG_RB_MRT0_BLEND_CONTROL];
     const U32 base = GET(r[REG_RB_MRT0_BUF_BASE], A3_RB_MRT0_BUF_BASE_COLOR_BUF_BASE) << 5, pitch = GET(info, A3_RB_MRT0_BUF_INFO_COLOR_BUF_PITCH) << 5, en = GET(ctl, A3_RB_MRT0_CONTROL_COMPONENT_ENABLE);
-    const int isfloat = fmt == RB_R16G16_FLOAT || fmt == RB_R16G16B16A16_FLOAT, srgb = (info & A3_RB_MRT0_BUF_INFO_COLOR_SRGB) != 0; double s[4], d[4] = {0, 0, 0, 1}, bcolor[4], o[4]; U32 unit, v = 0; int i; U8 *p;
+    const int isfloat = fmt == RB_R16G16_FLOAT || fmt == RB_R16G16B16A16_FLOAT, srgb = (info & A3_RB_MRT0_BUF_INFO_COLOR_SRGB) != 0; double s[4], d[4] = {0, 0, 0, 1}, bcolor[4], o[4]; U32 unit, v = 0, swap = GET(info, A3_RB_MRT0_BUF_INFO_COLOR_SWAP); int i; U8 *p;
 
     unit = fmt == RB_R8G8B8A8_UNORM || fmt == RB_R16G16_UNORM || fmt == RB_R16G16_FLOAT ? 4 : fmt == RB_R5G6B5_UNORM || fmt == RB_R8G8_UNORM ? 2 : fmt == RB_A8_UNORM || fmt == RB_R8_UNORM ? 1 : fmt == RB_R16G16B16A16_FLOAT ? 8 : 0;
     if (!unit) return "target format";
-    if (pitch % (32 * unit < 128 ? 128 : 32 * unit)) return "target pitch";
-    p = S->Mem(S->Context, base + (U32)y * pitch + (U32)x * unit, unit); if (!p) return "target outside the memory";
-    if ((r[REG_RB_RENDER_CONTROL] & A3_RB_RENDER_CONTROL_ALPHA_TEST)) {
-        const double a = Color[3], q = Half(r[REG_RB_ALPHA_REF] >> 16); const U32 f = GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_ALPHA_TEST_FUNC);
-        if (!((f & 1 && a < q) || (f & 2 && a == q) || (f & 4 && a > q))) return 0;
+    if (r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS ? pitch % (32 * unit < 128 ? 128 : 32 * unit) : pitch != (GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_BIN_WIDTH) << 5) * unit) return "target pitch";
+    if (r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS) {
+        if ((info & A3_RB_MRT0_BUF_INFO_COLOR_TILE_MODE_MASK) != A3_RB_MRT0_BUF_INFO_COLOR_TILE_MODE(A3_LINEAR)) return "target order in memory";
+        p = S->Mem(S->Context, base + (U32)y * pitch + (U32)x * unit, unit); if (!p) return "target outside the memory";
+    } else {
+        if ((info & A3_RB_MRT0_BUF_INFO_COLOR_TILE_MODE_MASK) != A3_RB_MRT0_BUF_INFO_COLOR_TILE_MODE(A3_TILE_32X32)) return "target order in the small memory";
+        p = Small(S, x, y, base, pitch, unit); if (!p) return "target outside the small memory";
     }
     switch (fmt) {
     case RB_R8G8B8A8_UNORM: for (i = 0; i < 4; i++) d[i] = p[i] / 255.0; break;
@@ -380,7 +427,9 @@ static const char *Pixel(SIM *S, int x, int y, const double *Color)
     case RB_R16G16_UNORM: d[0] = Le(p, 2) / 65535.0; d[1] = Le(p + 2, 2) / 65535.0; break;
     default: for (i = 0; i < (int)unit / 2; i++) d[i] = Half(Le(p + 2 * i, 2)); break;
     }
-    if (swap == A3_WXYZ) { const double q = d[0]; d[0] = d[2]; d[2] = q; } else if (swap != A3_WZYX) return "target order";
+    if (swap != A3_WXYZ && swap != A3_WZYX) return "target order";
+    if (!(r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS)) swap = A3_WZYX;     /* turned round when it is saved */
+    if (swap == A3_WXYZ) { const double q = d[0]; d[0] = d[2]; d[2] = q; }
     if (srgb) for (i = 0; i < 3; i++) d[i] = ToLinear(d[i]);
     for (i = 0; i < 4; i++) { s[i] = isfloat ? Color[i] : Clamp(Color[i], 0, 1); bcolor[i] = Half(r[REG_RB_BLEND_RED + i] >> 16); }
     if ((ctl & A3_RB_MRT0_CONTROL_BLEND) != 0 && !(ctl & A3_RB_MRT0_CONTROL_READ_DEST_ENABLE)) return "blending without the old picture";
@@ -406,7 +455,7 @@ static const char *Pixel(SIM *S, int x, int y, const double *Color)
 /* works in homogeneous coordinates, so corners behind the eye need no clipping */
 static const char *Triangle(SIM *S, const CORNER *a, const CORNER *b, const CORNER *c)
 {
-    static TH t[4]; const U32 *r = S->Reg; const CORNER *v[3]; double X[3], Y[3], W[3], E[3][3], det; int i, x, y, k, q, x0, y0, x1, y1; const char *e;
+    static TH t[4]; const U32 *r = S->Reg; const CORNER *v[3]; double X[3], Y[3], W[3], E[3][3], det, zz[4], bias = 0; int i, x, y, k, q, x0, y0, x1, y1, back; const char *e;
     const U32 su = r[REG_GRAS_SU_MODE_CONTROL], n = GET(r[REG_VPC_ATTR], A3_VPC_ATTR_TOTALATTR), cr = GET(r[REG_SP_FS_MRT0_REG], A3_SP_FS_MRT0_REG_REGID), units = GET(r[REG_SP_FS_LENGTH_REG], A3_SP_FS_LENGTH_REG_SHADERLENGTH);
 
     v[0] = a; v[1] = b; v[2] = c;
@@ -416,7 +465,15 @@ static const char *Triangle(SIM *S, const CORNER *a, const CORNER *b, const CORN
     if (det == 0 || det != det) return 0;
     /* y points down on the screen: a positive area is clockwise */
     if ((det > 0) == ((su & A3_GRAS_SU_MODE_CONTROL_FRONT_CW) != 0) ? (su & A3_GRAS_SU_MODE_CONTROL_CULL_FRONT) != 0 : (su & A3_GRAS_SU_MODE_CONTROL_CULL_BACK) != 0) return 0;
+    back = (det > 0) != ((su & A3_GRAS_SU_MODE_CONTROL_FRONT_CW) != 0);
+    if (su & A3_GRAS_SU_MODE_CONTROL_POLY_OFFSET) {     /* units of half a step of the depth buffer */
+        double g[2]; const double f = F(r[REG_GRAS_CL_VPORT_XOFFSET + 5]);
+        for (k = 0; k < 2; k++) { double a0 = 0; for (i = 0; i < 3; i++) a0 += E[i][k] * v[i]->P[2]; g[k] = Abs(a0 / det * f); }
+        bias = (g[0] > g[1] ? g[0] : g[1]) * ((int)(r[REG_GRAS_SU_POLY_OFFSET_SCALE] << 8) >> 8) / 1048576.0 + (int)r[REG_GRAS_SU_POLY_OFFSET_SCALE + 1] / 64.0 / 2 / (GET(r[REG_RB_DEPTH_INFO], A3_RB_DEPTH_INFO_DEPTH_FORMAT) == A3_DEPTHX_16 ? 65535.0 : 16777215.0);
+    }
     x0 = (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_TL], 0, 14); y0 = (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_TL], 16, 30); x1 = (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 0, 14); y1 = (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 16, 30);
+    { const int a0 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_TL], 0, 14), b0 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_TL], 16, 30), a1 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 0, 14), b1 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 16, 30);
+      if (x0 < a0) x0 = a0; if (y0 < b0) y0 = b0; if (x1 > a1) x1 = a1; if (y1 > b1) y1 = b1; }
     for (y = y0 & ~1; y <= y1; y += 2) for (x = x0 & ~1; x <= x1; x += 2) {
         int in = 0;
         for (q = 0; q < 4; q++) {
@@ -427,7 +484,7 @@ static const char *Triangle(SIM *S, const CORNER *a, const CORNER *b, const CORN
             }
             for (i = 0; i < 3; i++) w += l[i];
             if (!(w > 0)) ok = 0;
-            { double zc = 0, wc = 0; for (i = 0; i < 3; i++) { zc += l[i] * v[i]->P[2]; wc += l[i] * v[i]->P[3]; } if (zc < -1e-9 * Abs(wc) || zc > wc * (1 + 1e-9)) ok = 0; }
+            { double zc = 0, wc = 0; for (i = 0; i < 3; i++) { zc += l[i] * v[i]->P[2]; wc += l[i] * v[i]->P[3]; } if (zc < -1e-9 * Abs(wc) || zc > wc * (1 + 1e-9)) ok = 0; zz[q] = wc != 0 ? zc / wc * F(r[REG_GRAS_CL_VPORT_XOFFSET + 5]) + F(r[REG_GRAS_CL_VPORT_XOFFSET + 4]) + bias : 0; }
             for (i = 0; i < 256; i++) t[q].R[i] = 0x7FC00000;
             t[q].H0 = t[q].A0 = t[q].P0 = 0; t[q].Dead = !ok; in |= ok;
             for (k = 0; k < (int)n; k++) { double s = 0; for (i = 0; i < 3; i++) s += l[i] * v[i]->V[k]; t[q].V[k] = GET(r[REG_VPC_VARYING_INTERP0_MODE + k / 16] >> 2 * (k % 16), A3_SP_VS_CTRL_REG0_THREADMODE) ? a->V[k] : w != 0 ? s / w : 0; }
@@ -436,10 +493,41 @@ static const char *Triangle(SIM *S, const CORNER *a, const CORNER *b, const CORN
         if (!in) continue;
         e = Run(S, S->Fs, units, 1, t, 4); if (e) return e;
         for (q = 0; q < 4; q++) if (!t[q].Dead) {
-            double o[4]; for (k = 0; k < 4; k++) o[k] = F(t[q].R[(cr + k) & 255]);
+            double o[4]; int pass; for (k = 0; k < 4; k++) o[k] = F(t[q].R[(cr + k) & 255]);
+            if (r[REG_RB_RENDER_CONTROL] & A3_RB_RENDER_CONTROL_ALPHA_TEST) { const double a = o[3], lim = Half(r[REG_RB_ALPHA_REF] >> 16); const U32 f = GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_ALPHA_TEST_FUNC); if (!((f & 1 && a < lim) || (f & 2 && a == lim) || (f & 4 && a > lim))) continue; }
+            e = DepthTest(S, x + (q & 1), y + (q >> 1), zz[q], back, &pass); if (e) return e;
+            if (!pass) continue;
             e = Pixel(S, x + (q & 1), y + (q >> 1), o); if (e) return e;
         }
     }
+    return 0;
+}
+
+/* from the small memory to the real one; what is under the rectangle and inside the tile */
+static const char *Resolve(SIM *S, U32 Count)
+{
+    static CORNER c[2]; const U32 *r = S->Reg, cc = r[REG_RB_COPY_CONTROL], info = r[REG_RB_COPY_DEST_INFO], fmt = GET(info, A3_RB_COPY_DEST_INFO_FORMAT), swap = GET(info, A3_RB_COPY_DEST_INFO_SWAP), mode = GET(cc, A3_RB_COPY_CONTROL_MODE);
+    const U32 base = cc & 0xFFFFC000, to = (r[REG_RB_COPY_DEST_BASE] >> 4) << 5, tp = r[REG_RB_COPY_DEST_PITCH] << 5, bw = GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_BIN_WIDTH) << 5, mrt = r[REG_RB_MRT0_BUF_INFO], di = r[REG_RB_DEPTH_INFO];
+    const U32 unit = fmt == RB_R8G8B8A8_UNORM || fmt == RB_R16G16_UNORM || fmt == RB_R16G16_FLOAT ? 4 : fmt == RB_R5G6B5_UNORM || fmt == RB_R8G8_UNORM ? 2 : fmt == RB_A8_UNORM || fmt == RB_R8_UNORM ? 1 : fmt == RB_R16G16B16A16_FLOAT ? 8 : 0;
+    const int x0 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_TL], 0, 14), y0 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_TL], 16, 30), x1 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 0, 14), y1 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 16, 30);
+    double X[2], Y[2]; const char *e; U32 i; int x, y;
+
+    if (Count != 2 || !unit || !(r[REG_RB_RENDER_CONTROL] & A3_RB_RENDER_CONTROL_DISABLE_COLOR_PIPE) || GET(info, A3_RB_COPY_DEST_INFO_COMPONENT_ENABLE) != 15 || (info & 3) != A3_LINEAR) return "words for saving";
+    if (mode == RB_COPY_RESOLVE) { if (fmt != GET(mrt, A3_RB_MRT0_BUF_INFO_COLOR_FORMAT) || swap != GET(mrt, A3_RB_MRT0_BUF_INFO_COLOR_SWAP) || base != GET(r[REG_RB_MRT0_BUF_BASE], A3_RB_MRT0_BUF_BASE_COLOR_BUF_BASE) << 5) return "saving another picture"; }
+    else if (mode == RB_COPY_DEPTH_STENCIL) { if (base != (di >> 11) << 12 || r[REG_RB_DEPTH_PITCH] << 3 != bw * unit || unit != (GET(di, A3_RB_DEPTH_INFO_DEPTH_FORMAT) == A3_DEPTHX_16 ? 2u : 4u) || swap != A3_WZYX) return "saving another depth buffer"; }
+    else return "way of saving";
+    for (i = 0; i < 2; i++) { e = Corner(S, i, &c[i]); if (e) return e; X[i] = c[i].P[0] / c[i].P[3] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 1]) + F(r[REG_GRAS_CL_VPORT_XOFFSET]); Y[i] = c[i].P[1] / c[i].P[3] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 3]) + F(r[REG_GRAS_CL_VPORT_XOFFSET + 2]); }
+    if (X[0] > x0 || Y[0] > y0 || X[1] <= x1 || Y[1] <= y1 || FL(r[REG_GRAS_SC_WINDOW_SCISSOR_TL], 0, 30) || (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 0, 14) < x1 || (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 16, 30) < y1) return "rectangle does not cover the tile";
+    for (y = y0; y <= y1; y++) for (x = x0; x <= x1; x++) {
+        const U8 *p = Small(S, x, y, base, bw * unit, unit); U8 *q = S->Mem(S->Context, to + (U32)y * tp + (U32)x * unit, unit); U8 b[8];
+        if (!p || !q) return "saving outside the memory";
+        for (i = 0; i < unit; i++) b[i] = p[i];
+        if (swap == A3_WXYZ && unit == 4) { b[0] = p[2]; b[2] = p[0]; }
+        else if (swap == A3_WXYZ && fmt == RB_R5G6B5_UNORM) { const U32 v = Le(p, 2), w = v >> 11 | (v & 0x7E0) | (v & 31) << 11; b[0] = (U8)w; b[1] = (U8)(w >> 8); }
+        else if (swap != A3_WZYX) return "order for saving";
+        for (i = 0; i < unit; i++) q[i] = b[i];
+    }
+    S->Tiles++;
     return 0;
 }
 
@@ -447,11 +535,22 @@ static const char *Draw(SIM *S, U32 Init, U32 Count, U32 Pa, U32 Bytes)
 {
     static CORNER c[3]; const U32 *r = S->Reg; const U32 prim = Init & 63, src = Init >> 6 & 3, two = Init >> 11 & 1 ? 4 : 2; const char *e; U32 i, k, tris;
     const U32 W = FL(r[REG_RB_FRAME_BUFFER_DIMENSION], 0, 13), H = FL(r[REG_RB_FRAME_BUFFER_DIMENSION], 14, 27), vl = GET(r[REG_SP_VS_LENGTH_REG], A3_SP_VS_LENGTH_REG_SHADERLENGTH), fl = GET(r[REG_SP_FS_LENGTH_REG], A3_SP_FS_LENGTH_REG_SHADERLENGTH);
-    const U8 *ix = 0; const U32 *p;
+    const U8 *ix = 0; const U32 *p; int resolve = 0;
 
     if (Count == 0) return 0;
-    if (!(r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS) || GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_BIN_WIDTH) != (W + 31) / 32) return "render mode";
-    if (FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 0, 14) != W - 1 || FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 16, 30) != H - 1 || r[REG_GRAS_SC_SCREEN_SCISSOR_TL] || FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 0, 14) >= W || FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 16, 30) >= H) return "scissor";
+    if (r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS) {
+        if (GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_BIN_WIDTH) != (W + 31) / 32 || (r[REG_RB_RENDER_CONTROL] & A3_RB_RENDER_CONTROL_ENABLE_GMEM) || r[REG_RB_WINDOW_OFFSET]) return "render mode";
+        if (FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 0, 14) != W - 1 || FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 16, 30) != H - 1 || r[REG_GRAS_SC_SCREEN_SCISSOR_TL]) return "scissor";
+    } else {
+        const U32 bw = GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_BIN_WIDTH), ox = GET(r[REG_RB_WINDOW_OFFSET], A3_RB_WINDOW_OFFSET_X), oy = GET(r[REG_RB_WINDOW_OFFSET], A3_RB_WINDOW_OFFSET_Y), bh = GET(r[REG_VSC_BIN_SIZE], A3_VSC_BIN_SIZE_HEIGHT);
+        if (!(r[REG_RB_RENDER_CONTROL] & A3_RB_RENDER_CONTROL_ENABLE_GMEM) || bw == 0 || bh == 0 || bw != GET(r[REG_VSC_BIN_SIZE], A3_VSC_BIN_SIZE_WIDTH) || ox % (32 * bw) || oy % (32 * bh)) return "tile";
+        if (FL(r[REG_GRAS_SC_SCREEN_SCISSOR_TL], 0, 14) != ox || FL(r[REG_GRAS_SC_SCREEN_SCISSOR_TL], 16, 30) != oy || FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 0, 14) != (ox + 32 * bw < W ? ox + 32 * bw : W) - 1 ||
+            FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 16, 30) != (oy + 32 * bh < H ? oy + 32 * bh : H) - 1) return "scissor of a tile";
+        if (GET(r[REG_RB_MODE_CONTROL], A3_RB_MODE_CONTROL_RENDER_MODE) == RB_RESOLVE_PASS) resolve = 1;
+        if (GET(r[REG_GRAS_SC_CONTROL], A3_GRAS_SC_CONTROL_RENDER_MODE) != (resolve ? RB_RESOLVE_PASS : RB_RENDERING_PASS) || GET(r[REG_GRAS_SC_CONTROL], A3_GRAS_SC_CONTROL_RASTER_MODE) != (U32)resolve) return "raster mode";
+    }
+    if (resolve != (prim == DI_PT_RECTLIST)) return "rectangle";
+    if (FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 0, 14) >= W || FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 16, 30) >= H) return "scissor";
     if (GET(r[REG_SP_VS_PARAM_REG], A3_SP_VS_PARAM_REG_TOTALVSOUTVAR) > 16 || !FL(r[REG_GRAS_CL_CLIP_CNTL], 12, 12) != !GET(r[REG_VPC_ATTR], A3_VPC_ATTR_TOTALATTR)) return "values";
     /* long programs are read from memory while they run */
     for (k = 0; k < 2; k++) {
@@ -464,6 +563,7 @@ static const char *Draw(SIM *S, U32 Init, U32 Count, U32 Pa, U32 Bytes)
     if (src == DI_SRC_SEL_DMA) { if (Bytes != Count * two || (Pa & 3)) return "index words"; ix = S->Mem(S->Context, Pa, Bytes); if (!ix) return "indices outside the memory"; }
     S->Draws++; S->Drawn = 1;
 #define IX(n) (ix ? Le(ix + (n) * two, two) : (n))
+    if (resolve) return Resolve(S, Count);
     if (prim == DI_PT_TRILIST) tris = Count / 3;
     else if (prim == DI_PT_TRISTRIP || prim == DI_PT_TRIFAN) tris = Count < 3 ? 0 : Count - 2;
     else {      /* points and lines: only their corners are worked out */
@@ -485,6 +585,7 @@ const char *SimRun(SIM *S, const U32 *Words, U32 N)
     while (at < N) {
         const U32 h = Words[at], n = FL(h, 16, 29) + 1, *d = &Words[at + 1], op = h >> 8 & 255;
 
+        if (h == 0x80000000) { at++; continue; }
         if (n > N - at - 1) return "packet longer than the list";
         at += n + 1;
         if (h >> 30 == 0) {
@@ -499,6 +600,13 @@ const char *SimRun(SIM *S, const U32 *Words, U32 N)
         switch (op) {
         case CP_WAIT_FOR_IDLE: idle = 1; break;
         case CP_NOP: case CP_INVALIDATE_STATE: case CP_EVENT_WRITE: break;
+        case CP_SET_BIN: if (n != 3 || d[0]) return "bin packet"; break;
+        case CP_INDIRECT_BUFFER_PFE: {
+            const U32 *list = n == 2 && d[1] ? (const U32 *)S->Mem(S->Context, d[0], d[1] * 4) : 0;
+            if (!list || (d[0] & 3) || S->Depth) return "list in memory";
+            S->Depth = 1; e = SimRun(S, list, d[1]); S->Depth = 0; if (e) return e;
+            idle = 0;
+            break; }
         case CP_DRAW_INDX:
             if ((n != 3 && n != 5) || d[0] || (d[1] >> 6 & 3) != (n == 5 ? DI_SRC_SEL_DMA : DI_SRC_SEL_AUTO_INDEX)) return "draw packet";
             e = Draw(S, d[1], d[2], n == 5 ? d[3] : 0, n == 5 ? d[4] : 0); if (e) return e;
