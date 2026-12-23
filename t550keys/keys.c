@@ -31,6 +31,7 @@
 #include "../common/t550ioctl.h"
 #include "../common/t550vhf.h"
 #include "../common/t550act.h"
+#include "../common/t550sig.h"
 
 /* {6FE69556-704A-47A0-8F24-C28D936FDA47}: 0 = display off, 1 = on, 2 = dimmed */
 DEFINE_GUID(T550_GUID_CONSOLE_DISPLAY_STATE, 0x6fe69556, 0x704a, 0x47a0, 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47);
@@ -149,6 +150,7 @@ typedef struct _KEYS {
     BOOLEAN          PonOk;
     ULONG            Presses[5];
     ULONG            Samples;
+    PCALLBACK_OBJECT BoostCb;           /* to t550plat (t550sig.h) */
 
     /* button actions */
     T550_ACTQ        ActQ;
@@ -532,6 +534,9 @@ static VOID KeysTick(PVOID Context)
         K->PulseUp = 0;
     }
     b = SampleButtons(K);
+    if (b != K->Raw && K->BoostCb != NULL) {        /* the Home key opens the Start menu when it is let go: be at full speed by then */
+        ExNotifyCallback(K->BoostCb, (PVOID)(ULONG_PTR)T550_BOOST_TOUCH, NULL);
+    }
 
     /* debounce: accept a state seen in two samples in a row */
     if (b == K->Raw) {
@@ -781,6 +786,7 @@ static NTSTATUS KeysD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     K->Raw = K->Stable = SampleButtons(K);
     K->PkFired = T550_BTN_POWER;        /* a power key held since before the start does nothing */
     K->PulseUp = 0;
+    K->BoostCb = T550SigOpen(T550_SIG_BOOST);
     s = T550WorkerStart(&K->Worker, POLL_US, FALSE, LOW_REALTIME_PRIORITY, KeysTick, K);
     if (NT_SUCCESS(s)) {
         K->Running = TRUE;
@@ -810,6 +816,10 @@ static NTSTATUS KeysD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     if (K->Running) {
         T550WorkerStop(&K->Worker);
         K->Running = FALSE;
+    }
+    if (K->BoostCb != NULL) {
+        ObDereferenceObject(K->BoostCb);
+        K->BoostCb = NULL;
     }
     /* never leave the screen dark */
     K->Dimmed = FALSE;

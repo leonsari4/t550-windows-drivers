@@ -33,6 +33,24 @@ jobs:
             & "$vs\MSBuild\Current\Bin\amd64\MSBuild.exe" "$d\$d.vcxproj" /nologo /v:minimal /p:Configuration=Release /p:Platform=ARM64 /t:Rebuild
             if ($LASTEXITCODE -ne 0) { throw "build failed: $d" }
           }
+      - name: Build the other drivers (only to see that they compile, and for the emulator)
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10\Lib\wdf\kmdf\ARM64"
+          $minor = Get-ChildItem $kits -Directory | ForEach-Object { [int]($_.Name -split '\.')[1] } | Where-Object { $_ -ge 15 } | Sort-Object | Select-Object -First 1
+          foreach ($d in 't550plat', 't550touch', 't550keys', 't550batt', 't550accel') {
+            & "$vs\MSBuild\Current\Bin\amd64\MSBuild.exe" "$d\$d.vcxproj" /nologo /v:minimal /p:Configuration=Release /p:Platform=ARM64 "/p:KMDF_VERSION_MINOR=$minor" /t:Rebuild
+            if ($LASTEXITCODE -ne 0) { throw "build failed: $d" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: others
+          path: |
+            out/t550plat/*.sys
+            out/t550touch/*.sys
+            out/t550keys/*.sys
+            out/t550batt/*.sys
+            out/t550accel/*.sys
       - uses: actions/upload-artifact@v4
         with:
           name: t550disp

@@ -21,13 +21,46 @@ static __forceinline VOID SclLow(PT550_I2C b)     { T550Wr(b->Tlmm, TLMM_CFG(b->
 static __forceinline VOID SclRelease(PT550_I2C b) { T550Wr(b->Tlmm, TLMM_CFG(b->Scl), b->SclCfgIn); }
 static __forceinline ULONG SdaGet(PT550_I2C b)    { return T550TlmmGet(b->Tlmm, b->Sda); }
 static __forceinline ULONG SclGet(PT550_I2C b)    { return T550TlmmGet(b->Tlmm, b->Scl); }
-static __forceinline VOID Half(PT550_I2C b)       { KeStallExecutionProcessor(b->HalfUs); }
+
+/*
+ * KeStallExecutionProcessor binds the thread to its processor first and lets it go afterwards: measured on the T550, a bit
+ * took 14 us instead of the 6 us that were asked for, and one place of a finger 2.8 ms. The processor's own timer
+ * (19.2 MHz, the same for all cores) can be read directly.
+ */
+#ifndef T550_TICKS                      /* the test on the PC has its own */
+#if defined(_M_ARM64)
+#define T550_SETTLE()   __dsb(_ARM64_BARRIER_SY)     /* the write to the pin has left the processor */
+#define T550_TICKS()    (__isb(_ARM64_BARRIER_SY), (ULONGLONG)_ReadStatusReg(ARM64_CNTVCT))
+#else
+#define T550_SETTLE()   ((void)0)
+#define T550_TICKS()    0ULL
+#endif
+#endif
+
+static __forceinline VOID Ticks(ULONG n)
+{
+    ULONGLONG t;
+
+    T550_SETTLE();
+    t = T550_TICKS();
+    while (T550_TICKS() - t < n) {
+        YieldProcessor();
+    }
+}
+
+/* the low time has two parts: the data line changes between them. The high time is one part */
+static __forceinline VOID Half(PT550_I2C b)       { if (b->Low != 0) { Ticks(b->Low); } else { KeStallExecutionProcessor(b->HalfUs); } }
+static __forceinline VOID High(PT550_I2C b)       { if (b->Low != 0) { Ticks(b->High); } else { KeStallExecutionProcessor(b->HalfUs); } }
 
 static NTSTATUS WaitHigh(PT550_I2C b, ULONG Gpio, ULONG TimeoutUs)
 {
-    ULONG t = TimeoutUs;
+    ULONG t = TimeoutUs, quick = b->Low != 0 ? 40 : 0;
 
     while (!T550TlmmGet(b->Tlmm, Gpio)) {
+        if (quick != 0) {               /* a line that nobody holds is up within 0.3 us */
+            quick--;
+            continue;
+        }
         if (t-- == 0) {
             return STATUS_IO_TIMEOUT;
         }
@@ -52,13 +85,16 @@ static NTSTATUS Start(PT550_I2C b)
     if (!NT_SUCCESS(s)) {
         return s;
     }
+    if (b->Low != 0) {
+        Half(b);                        /* the second part of the low time, if this START follows a byte */
+    }
     s = SclHigh(b);
     if (!NT_SUCCESS(s)) {
         return s;
     }
-    Half(b);
+    High(b);
     SdaLow(b);
-    Half(b);
+    High(b);
     SclLow(b);
     Half(b);
     return STATUS_SUCCESS;
@@ -70,7 +106,7 @@ static VOID Stop(PT550_I2C b)
     SdaLow(b);
     Half(b);
     (VOID)SclHigh(b);
-    Half(b);
+    High(b);
     SdaRelease(b);
     (VOID)WaitHigh(b, b->Sda, I2C_RISE_TIMEOUT_US);
     Half(b);
@@ -94,7 +130,7 @@ static NTSTATUS WriteByte(PT550_I2C b, UCHAR Byte)
         if (!NT_SUCCESS(s)) {
             return s;
         }
-        Half(b);
+        High(b);
         SclLow(b);
         Half(b);
     }
@@ -106,7 +142,7 @@ static NTSTATUS WriteByte(PT550_I2C b, UCHAR Byte)
     if (!NT_SUCCESS(s)) {
         return s;
     }
-    Half(b);
+    High(b);
     nack = SdaGet(b);
     SclLow(b);
     Half(b);
@@ -127,7 +163,7 @@ static NTSTATUS ReadByte(PT550_I2C b, UCHAR *Byte, BOOLEAN Ack)
         if (!NT_SUCCESS(s)) {
             return s;
         }
-        Half(b);
+        High(b);
         v = (UCHAR)((v << 1) | (SdaGet(b) ? 1 : 0));
         SclLow(b);
         Half(b);
@@ -144,7 +180,7 @@ static NTSTATUS ReadByte(PT550_I2C b, UCHAR *Byte, BOOLEAN Ack)
     if (!NT_SUCCESS(s)) {
         return s;
     }
-    Half(b);
+    High(b);
     SclLow(b);
     Half(b);
     SdaRelease(b);
@@ -197,6 +233,77 @@ VOID T550I2cInit(PT550_I2C b, PT550_MMIO Tlmm, ULONG Sda, ULONG Scl, ULONG HalfU
 
     T550I2cRecover(b);
     b->Recoveries = 0;
+}
+
+/* the time until a released line reads high, in ticks; an interruption only makes it longer, so the shortest of eight counts */
+static ULONG RiseTicks(PT550_I2C b, BOOLEAN Clock, ULONG Limit)
+{
+    ULONG best = Limit, n;
+
+    for (n = 0; n < 8; n++) {
+        ULONGLONG t;
+        ULONG     d;
+
+        SclLow(b);                      /* with the clock line low no chip takes the data line for a START */
+        KeStallExecutionProcessor(2);
+        SdaLow(b);
+        KeStallExecutionProcessor(5);
+        if (Clock) {
+            SdaRelease(b);
+            KeStallExecutionProcessor(5);
+            t = T550_TICKS();
+            SclRelease(b);
+        } else {
+            t = T550_TICKS();
+            SdaRelease(b);
+        }
+        while (!(Clock ? SclGet(b) : SdaGet(b)) && T550_TICKS() - t < Limit) {
+        }
+        d = (ULONG)min(T550_TICKS() - t, (ULONGLONG)Limit);
+        best = min(best, d);
+        KeStallExecutionProcessor(5);
+        SclRelease(b);
+        KeStallExecutionProcessor(5);
+    }
+    return best;
+}
+
+/*
+ * Exact timing from now on. The speed of the processor's timer is measured against Windows' clock (0.5 ms), and how long the
+ * lines need to come up: if one of them gives nonsense, everything stays as it was. FALSE = as it was.
+ */
+BOOLEAN T550I2cFast(PT550_I2C b, ULONG LowNs, ULONG HighNs)
+{
+    ULONGLONG us, ticks, perMs;
+    ULONG     rise;
+
+    b->Low = b->High = b->RiseNs = b->BitNs = 0;
+    if (LowNs == 0) {
+        return FALSE;
+    }
+    us = T550NowUs();
+    ticks = T550_TICKS();
+    KeStallExecutionProcessor(500);
+    ticks = T550_TICKS() - ticks;
+    us = T550NowUs() - us;
+    if (us < 400 || us > 100000 || ticks == 0) {
+        return FALSE;
+    }
+    perMs = ticks * 1000 / us;
+    if (perMs < 1000 || perMs > 4000000) {          /* 1 MHz .. 4 GHz */
+        return FALSE;
+    }
+    rise = RiseTicks(b, FALSE, (ULONG)(perMs / 100));                   /* 10 us at most */
+    rise = max(rise, RiseTicks(b, TRUE, (ULONG)(perMs / 100)));
+    b->RiseNs = (ULONG)((ULONGLONG)rise * 1000000 / perMs);
+    if (b->RiseNs > 1500) {             /* no resistors that are worth the name */
+        return FALSE;
+    }
+    LowNs = max(LowNs / 2, b->RiseNs + 250);        /* the data line has to be up well before the clock line */
+    b->High = (ULONG)((perMs * HighNs + 999999) / 1000000) + 1;
+    b->Low = (ULONG)((perMs * LowNs + 999999) / 1000000) + 1;
+    b->BitNs = (ULONG)((ULONGLONG)(2 * b->Low + b->High) * 1000000 / perMs);
+    return TRUE;
 }
 
 static NTSTATUS XferOnce(PT550_I2C b, UCHAR Addr, const UCHAR *Wr, ULONG WrLen, UCHAR *Rd, ULONG RdLen)

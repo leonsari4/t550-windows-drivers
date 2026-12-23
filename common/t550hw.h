@@ -76,6 +76,9 @@ typedef struct _T550_I2C {
     ULONG      Sda;
     ULONG      Scl;
     ULONG      HalfUs;       /* half clock period, microseconds */
+    ULONG      Low, High;    /* exact timing (T550I2cFast): each half of the low time and the high time, in ticks of the processor's timer; 0 = HalfUs counts */
+    ULONG      RiseNs;       /* measured then: how long the slower line needs to come up */
+    ULONG      BitNs;        /* and what a bit takes at least */
     ULONG      SdaCfgIn;     /* cached CFG values: released (input) / driven low */
     ULONG      SdaCfgOut;
     ULONG      SclCfgIn;
@@ -88,6 +91,7 @@ typedef struct _T550_I2C {
 
 VOID     T550I2cInit(_Out_ PT550_I2C Bus, _In_ PT550_MMIO Tlmm, ULONG Sda, ULONG Scl, ULONG HalfUs);
 VOID     T550I2cRecover(_Inout_ PT550_I2C Bus);
+BOOLEAN  T550I2cFast(_Inout_ PT550_I2C Bus, ULONG LowNs, ULONG HighNs);     /* after T550I2cInit; LowNs 0 = back to HalfUs */
 NTSTATUS T550I2cXfer(_Inout_ PT550_I2C Bus, UCHAR Addr,
                      _In_reads_opt_(WrLen) const UCHAR *Wr, ULONG WrLen,
                      _Out_writes_opt_(RdLen) UCHAR *Rd, ULONG RdLen);
