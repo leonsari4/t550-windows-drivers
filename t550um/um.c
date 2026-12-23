@@ -189,11 +189,9 @@ static VOID Caps9(D3DCAPS9 *c, BOOL Low, BOOL Old)
     c->MaxVertexShader30InstructionSlots = 512;
     c->VertexTextureFilterCaps = 0;
     c->MaxVShaderInstructionsExecuted = c->MaxPShaderInstructionsExecuted = 65535;
-    if (Old) {                          /* shader model 2.x; Windows turns light, fog and texture stages of old programs into programs of that kind */
+    if (Old) {                          /* shader model 3; Windows turns light, fog and texture stages of old games into programs by itself */
         c->PrimitiveMiscCaps |= 0x2000 /* D3DPMISCCAPS_FOGINFVF */ | D3DPMISCCAPS_CLIPPLANESCALEDPOINTS | D3DPMISCCAPS_PERSTAGECONSTANT;
         c->RasterCaps |= D3DPRASTERCAPS_FOGVERTEX | D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_ZFOG | D3DPRASTERCAPS_WFOG | D3DPRASTERCAPS_FOGRANGE | D3DPRASTERCAPS_COLORPERSPECTIVE;
-        c->TextureCaps &= ~(DWORD)(D3DPTEXTURECAPS_VOLUMEMAP | D3DPTEXTURECAPS_MIPVOLUMEMAP);
-        c->VolumeTextureFilterCaps = c->VolumeTextureAddressCaps = c->MaxVolumeExtent = 0;
         c->TextureOpCaps = 0x03FEFFFF;                  /* everything but D3DTOP_PREMODULATE */
         c->VertexProcessingCaps = D3DVTXPCAPS_TEXGEN | D3DVTXPCAPS_MATERIALSOURCE7 | D3DVTXPCAPS_DIRECTIONALLIGHTS | D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER |
             D3DVTXPCAPS_TEXGEN_SPHEREMAP;
@@ -201,9 +199,17 @@ static VOID Caps9(D3DCAPS9 *c, BOOL Low, BOOL Old)
         c->MaxUserClipPlanes = T550_PLANES;
         c->MaxVertexBlendMatrices = 4;
         c->MaxVertexBlendMatrixIndex = 8;
-        c->VertexShaderVersion = D3DVS_VERSION(2, 0);
+        /* model 3 needs these bits; that there are no such textures yet is said by the list of formats */
+        c->TextureCaps |= D3DPTEXTURECAPS_TEXREPEATNOTSCALEDBYSIZE;
+        c->VertexTextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT;
+        c->SrcBlendCaps |= D3DPBLENDCAPS_BOTHSRCALPHA | D3DPBLENDCAPS_BOTHINVSRCALPHA;
+        c->VertexShaderVersion = D3DVS_VERSION(3, 0);
+        c->PixelShaderVersion = D3DPS_VERSION(3, 0);
         c->VS20Caps.StaticFlowControlDepth = 4;
-        c->MaxVertexShader30InstructionSlots = 0;
+        c->PS20Caps.Caps |= D3DPS20CAPS_PREDICATION;
+        c->PS20Caps.DynamicFlowControlDepth = 24;
+        c->PS20Caps.StaticFlowControlDepth = 4;
+        c->MaxVertexShader30InstructionSlots = c->MaxPixelShader30InstructionSlots = 512;
     }
     if (Low) {
         c->PrimitiveMiscCaps &= ~(DWORD)(D3DPMISCCAPS_INDEPENDENTWRITEMASKS | D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING);
@@ -750,6 +756,14 @@ static HRESULT APIENTRY Unlock(HANDLE Device, CONST D3DDDIARG_UNLOCK *A)
     return S_OK;
 }
 
+/* without waiting: not possible here, then Windows waits for the thread that draws and asks Lock */
+static HRESULT APIENTRY LockAsync(HANDLE Device, D3DDDIARG_LOCKASYNC *A)
+{
+    (VOID)Device;
+    (VOID)A;
+    return E_NOTIMPL;
+}
+
 /* a surface as the kernel part sees it: 4 bytes per pixel, whatever they mean */
 static VOID Pic(UM_DEVICE *D, const UM_RESOURCE *R, UINT Sub, BOOL Write, T550_PIC *P)
 {
@@ -1244,6 +1258,7 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
     f->pfnDestroyResource = DestroyResource;
     f->pfnLock = Lock;
     f->pfnUnlock = Unlock;
+    f->pfnLockAsync = LockAsync;
     f->pfnOpenResource = OpenResource;
     f->pfnQueryResourceResidency = QueryResidency;
     f->pfnSetRenderTarget = SetRenderTarget;

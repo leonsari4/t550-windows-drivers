@@ -141,7 +141,7 @@ static BOOLEAN Instruction(ULONGLONG Word, DRAW_CODE *C, BOOLEAN *End)
         if (op > 5 || (hi & 0x181FFF00u) != 0x00100000u || (lo & 0xFFFF3F00u) != 0)
             return FALSE;
         return Source(C, 0, lo & 0xFF) && Target(C, dst);
-    case 5:                             /* sam, samb: full size, the same unit for both parts; HI_SS is part of the type here */
+    case 5:                             /* sam, samb, saml: full size, the same unit for both parts; HI_SS is part of the type here */
         op = hi >> 22 & 31;
         if (op == 14 || op == 15) {     /* dsx, dsy: one number in, one out */
             if (((ULONG)(Word >> 32) & 0x083FFF00u) != 0x00001100u || (lo & 0xFFFFFE01u) != 1 || !C->Pixel)
@@ -149,7 +149,7 @@ static BOOLEAN Instruction(ULONGLONG Word, DRAW_CODE *C, BOOLEAN *End)
             C->Slopes = TRUE;
             return Source(C, 0, lo >> 1 & 0xFF) && Target(C, dst);
         }
-        if ((op != 3 && op != 4) || ((ULONG)(Word >> 32) & 0x083EF000u) != 0x00001000u || (lo & 1) != 1 || (lo & 0x001E0000u) != 0 || lo >> 29 != 0)
+        if (op < 3 || op > 5 || ((ULONG)(Word >> 32) & 0x083EF000u) != 0x00001000u || (lo & 1) != 1 || (lo & 0x001E0000u) != 0 || lo >> 29 != 0)
             return FALSE;
         if ((lo >> 21 & 15) != (lo >> 25 & 15) || (hi >> 8 & 15) == 0 || !C->Pixel)
             return FALSE;
@@ -157,7 +157,7 @@ static BOOLEAN Instruction(ULONGLONG Word, DRAW_CODE *C, BOOLEAN *End)
             if (!Source(C, 0, (lo >> 1 & 0xFF) + k))
                 return FALSE;
         }
-        if (op == 4 ? !Source(C, 0, lo >> 9 & 0xFF) : (lo & 0x1FE00u) != 0)
+        if (op != 3 ? !Source(C, 0, lo >> 9 & 0xFF) : (lo & 0x1FE00u) != 0)
             return FALSE;
         C->Samplers |= 1u << (lo >> 21 & 15);
         return Target(C, dst) && Target(C, dst + 3);

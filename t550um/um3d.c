@@ -5,8 +5,7 @@
  * everything it needs: the corners that are really used, indices, constants and the translated programs. What the
  * jobs of one buffer have in common goes into the buffer only once.
  *
- * Not yet: volume textures, the depth test together with several targets, loops whose number of rounds comes with the
- * drawing, textures with gradients of their own.
+ * Not yet: volume textures, textures for corners, the depth test together with several targets.
  */
 #define D3D_UMD_INTERFACE_VERSION D3D_UMD_INTERFACE_VERSION_WIN8
 #include <windows.h>
@@ -28,6 +27,7 @@ typedef struct _PLAN {                  /* a drawing job before it goes into the
     UM_RESOURCE       *Target, *Depth;
     BOOL               NoColor;         /* there is no picture, only a depth buffer: it stands for the target and no colour is written */
     UM_SHADER         *Vs, *Ps;
+    BOOL               Direct;          /* Vs is one of Direct's */
     const FLOAT      (*Vc)[4], (*Pc)[4];
     const BOOL        *Vb, *Pb;         /* NULL = no on/off constants */
     FLOAT              Plane[T550_PLANES][4];           /* clip planes, D.Shape >> 4 of them */
@@ -89,7 +89,10 @@ static UM_SHADER *Translate(CONST UINT *Tokens, UINT Bytes, BOOL Pixel, const SH
         s->Position = p.Position;
         s->PointSize = p.PointSize;
         CopyMemory(s->Color, p.Color, sizeof(s->Color));
+        CopyMemory(s->Key, p.Key, sizeof(s->Key));
         s->Kills = p.Kills;
+        s->Faces = p.Faces;
+        s->Ints = p.Ints;
         s->Samplers = p.Samplers;
         s->Inputs = p.Inputs;
         CopyMemory(s->Link, p.Link, sizeof(s->Link));
@@ -134,26 +137,46 @@ static UINT FogKind(const UM_DEVICE *D, const UM_SHADER *Vs)
     return kind[mode] | (mode != 0 && D->Wide ? SH_FOG_W : 0);
 }
 
-/* the pixel program for the state that is set: with fog, and (model 1) for the kinds of textures; translated when first needed */
+static BOOL Same(const SH_STATE *A, const SH_STATE *B)
+{
+    const UINT *a = (const UINT *)A, *b = (const UINT *)B;
+    UINT i;
+
+    for (i = 0; i < sizeof(*A) / 4 && a[i] == b[i]; i++) {
+    }
+    return i == sizeof(*A) / 4;
+}
+
+/*
+ * The program for the state that is set, translated when first needed: pixel programs with fog, for the kinds of textures
+ * (model 1) and for the side of the triangles; loops that run as often as a constant says. Vs: for a pixel program.
+ */
 static UM_SHADER *Fitting(const UM_DEVICE *D, const UM_SHADER *Vs, UM_SHADER *S)
 {
     UM_SHADER *v;
-    SH_STATE st = {0};
+    SH_STATE st;
     UINT i;
 
-    if (S->Error || S->Model > 2)
+    if (S->Error || (!S->Pixel && S->Ints == 0))
         return S;
-    st.Fog = FogKind(D, Vs);
-    for (i = 0; i < 6 && S->Model == 1; i++) {
+    ZeroMemory(&st, sizeof(st));
+    if (S->Pixel && S->Model < 3)
+        st.Fog = FogKind(D, Vs);
+    for (i = 0; i < 6 && S->Pixel && S->Model == 1; i++) {
         const UM_RESOURCE *t = D->Tex[i];
 
         if (t && t->Count == 6 * t->Levels)
             st.Cube |= 1u << i;
     }
-    for (v = S; v && (v->State.Cube != st.Cube || v->State.Fog != st.Fog); v = v->Next) {
+    st.Back = S->Faces && D->Back;
+    for (i = 0; i < 16 && S->Ints != 0; i++) {
+        if (S->Ints >> i & 1)
+            CopyMemory(st.Int[i], S->Pixel ? D->Pi[i] : D->Vi[i], sizeof(st.Int[i]));
+    }
+    for (v = S; v && !Same(&v->State, &st); v = v->Next) {
     }
     if (!v) {
-        v = Translate(S->Tokens, S->Bytes, TRUE, &st);
+        v = Translate(S->Tokens, S->Bytes, S->Pixel, &st);
         if (!v)
             return S;
         v->Next = S->Next;
@@ -162,17 +185,24 @@ static UM_SHADER *Fitting(const UM_DEVICE *D, const UM_SHADER *Vs, UM_SHADER *S)
     return v->Error ? S : v;            /* too long with it: better without fog than not at all */
 }
 
-/* the constants that stand for states: bump matrices and fog */
-static VOID OwnConsts(UM_DEVICE *D)
+/* the constants that stand for states: bump matrices or the sizes of the textures, fog, view */
+static VOID OwnConsts(UM_DEVICE *D, const UM_SHADER *S, const UINT *View)
 {
     const float range = D->MaxZ - D->MinZ, density = AsFloat(D->Rs[D3DDDIRS_FOGDENSITY]), from = AsFloat(D->Rs[D3DDDIRS_FOGSTART]), to = AsFloat(D->Rs[D3DDDIRS_FOGEND]);
     const UINT mode = D->Rs[D3DDDIRS_FOGTABLEMODE], color = D->Rs[D3DDDIRS_FOGCOLOR];
     const UINT *now = (const UINT *)D->Pc[SH_OWN_CONSTS];
-    float c[SH_FOG_NUM + 1 - SH_OWN_CONSTS][4], scale, offset = 0;
+    float c[SH_VIEW + 1 - SH_OWN_CONSTS][4], scale, offset = 0;
     UINT i;
 
     ZeroMemory(c, sizeof(c));
-    for (i = 0; i < 6; i++) {
+    for (i = 0; i < 16 && S->Model > 1; i++) {
+        const UM_RESOURCE *t = D->Tex[i];
+        const UINT first = t ? min(D->Tss[i][D3DDDITSS_MAXMIPLEVEL], t->Levels - 1) : 0;
+
+        c[SH_TEX_SIZE - SH_OWN_CONSTS + i][0] = t ? (float)t->Surf[first].Width : 1.0f;
+        c[SH_TEX_SIZE - SH_OWN_CONSTS + i][1] = t ? (float)t->Surf[first].Height : 1.0f;
+    }
+    for (i = 0; i < 6 && S->Model == 1; i++) {
         const UINT *t = D->Tss[i];
         float *m = c[SH_BUMP - SH_OWN_CONSTS + 2 * i];
 
@@ -195,6 +225,10 @@ static VOID OwnConsts(UM_DEVICE *D)
         offset += scale * D->MinZ;
         scale *= range;
     }
+    c[SH_VIEW - SH_OWN_CONSTS][0] = AsFloat(View[1]);
+    c[SH_VIEW - SH_OWN_CONSTS][1] = AsFloat(View[0]);
+    c[SH_VIEW - SH_OWN_CONSTS][2] = AsFloat(View[3]);
+    c[SH_VIEW - SH_OWN_CONSTS][3] = AsFloat(View[2]);
     c[SH_FOG_NUM - SH_OWN_CONSTS][0] = scale;
     c[SH_FOG_NUM - SH_OWN_CONSTS][1] = offset;
     for (i = 0; i < sizeof(c) / 4 && now[i] == ((const UINT *)c)[i]; i++) {
@@ -272,6 +306,8 @@ static HRESULT APIENTRY DropShader(HANDLE Device, HANDLE Shader)
 static HRESULT APIENTRY DropDecl(HANDLE Device, HANDLE Decl)
 {
     UmForget(Device, Decl);
+    if (Decl)
+        (VOID)DropShader(Device, ((UM_DECL *)Decl)->Direct);
     UmDrop(Decl);
     return S_OK;
 }
@@ -393,6 +429,24 @@ static HRESULT APIENTRY SetPixelShaderConstB(HANDLE Device, CONST D3DDDIARG_SETP
 
     d->PcSerial++;
     return Bools(d->Pb, A->Register, A->Count, Data);
+}
+
+static HRESULT Whole(INT (*To)[4], UINT First, UINT Count, CONST INT *From)
+{
+    if (First >= 16 || Count > 16 - First)
+        return E_INVALIDARG;
+    CopyMemory(To[First], From, (SIZE_T)Count * 16);
+    return S_OK;
+}
+
+static HRESULT APIENTRY SetVertexShaderConstI(HANDLE Device, CONST D3DDDIARG_SETVERTEXSHADERCONSTI *A, CONST INT *Data)
+{
+    return Whole(((UM_DEVICE *)Device)->Vi, A->Register, A->Count, Data);
+}
+
+static HRESULT APIENTRY SetPixelShaderConstI(HANDLE Device, CONST D3DDDIARG_SETPIXELSHADERCONSTI *A, CONST INT *Data)
+{
+    return Whole(((UM_DEVICE *)Device)->Pi, A->Register, A->Count, Data);
 }
 
 static HRESULT APIENTRY SetStreamSourceFreq(HANDLE Device, CONST D3DDDIARG_SETSTREAMSOURCEFREQ *A)
@@ -702,16 +756,19 @@ static VOID SetColorOff(T550_CMD_DRAW_DATA *D)
 /* which values go from the corners to the pixels: in the order in which the pixel program numbers them */
 static VOID SetLinks(PLAN *P, BOOL Flat, BOOL Sprite)
 {
-    UINT at = 0, i, k;
+    UINT at = 0, i, k, use;
 
     for (;;) {
         for (i = 0; i < SH_LINKS && P->Ps->Link[i] != at; i++) {
         }
         if (i == SH_LINKS || P->D.Links >= T550_LINKS)
             break;
-        P->D.Link[P->D.Links].Reg = P->Vs->Link[i];
+        for (k = 0; k < SH_LINKS && (P->Vs->Link[k] == SH_NONE || P->Vs->Key[k] != P->Ps->Key[i]); k++) {
+        }
+        use = P->Ps->Key[i] >> 4;
+        P->D.Link[P->D.Links].Reg = k < SH_LINKS ? P->Vs->Link[k] : T550_NO_REG;
         P->D.Link[P->D.Links].Mask = P->Ps->LinkMask[i];
-        P->D.Link[P->D.Links].Flat = Sprite && i < SH_LINK_COL(0) ? T550_LINK_SPRITE : Flat && (i == SH_LINK_COL(0) || i == SH_LINK_COL(1)) ? T550_LINK_FLAT : 0;
+        P->D.Link[P->D.Links].Flat = Sprite && use == D3DDECLUSAGE_TEXCOORD ? T550_LINK_SPRITE : Flat && use == D3DDECLUSAGE_COLOR ? T550_LINK_FLAT : 0;
         P->D.Links++;
         for (k = 0; k < 4; k++)
             at += P->Ps->LinkMask[i] >> k & 1;
@@ -754,6 +811,114 @@ static BOOL SetOthers(UM_DEVICE *D, PLAN *P)
     return TRUE;
 }
 
+/*
+ * Corners that lie on the screen already (POSITIONT: x, y in pixels, depth, 1/w): Direct3D has no program for them, so
+ * here is one that only passes the values on. Route: which coordinates each texture stage gets, 3 bits for each; pixel
+ * programs that Windows makes from texture stages (they begin with a comment "TEXT$FF") read t# by stage.
+ */
+static UM_SHADER *Direct(const UM_DEVICE *D)
+{
+#define VT(t, n)   (0x80000000u | (UINT)(t) << 28 | (n))
+#define VD(t, n, m) (VT(t, n) | (UINT)(m) << 16)
+#define VS_(t, n, s) (VT(t, n) | (UINT)(s) << 16)
+    UM_DECL *const d = D->Decl;
+    const UINT *t = D->Ps ? D->Ps->Tokens : NULL;
+    const BOOL stages = t && D->Ps->Bytes > 16 && t[1] == 0x0002FFFE && t[2] == 0x54584554 && t[3] == 0x00464624;
+    UINT route = 0, i, n = 0, v = 0, c[160], color[2] = {0, 0}, coord[8] = {0}, fog = 0, size = 0;
+    UM_SHADER *s;
+
+    for (i = 0; i < 8; i++)
+        route |= (stages ? min(D->Tss[i][D3DDDITSS_TEXCOORDINDEX] & 0xFFFF, 7u) : i) << 3 * i;
+    for (s = d->Direct; s && s->Route != route; s = s->Next) {
+    }
+    if (s)
+        return s;
+    c[n++] = 0xFFFE0200;
+    for (i = 0; i < d->Count && v < 16; i++) {
+        const UINT use = d->E[i].Usage, k = d->E[i].UsageIndex;
+
+        if (use == D3DDECLUSAGE_POSITIONT && k == 0)
+            ;                           /* always v0 */
+        else if (use == D3DDECLUSAGE_COLOR && k < 2 && !color[k])
+            color[k] = ++v;
+        else if (use == D3DDECLUSAGE_TEXCOORD && k < 8 && !coord[k])
+            coord[k] = ++v;
+        else if (use == D3DDECLUSAGE_FOG && k == 0 && !fog)
+            fog = ++v;
+        else if (use == D3DDECLUSAGE_PSIZE && k == 0 && !size)
+            size = ++v;
+        else
+            continue;
+        c[n++] = 0x0200001F;            /* dcl */
+        c[n++] = 0x80000000u | k << 16 | use;
+        c[n++] = VD(1, use == D3DDECLUSAGE_POSITIONT ? 0 : v, 15);
+    }
+#define INS3(op, d_, a, b) (c[n++] = 0x03000000u | (op), c[n++] = (d_), c[n++] = (a), c[n++] = (b))
+#define INS2(op, d_, a)    (c[n++] = 0x02000000u | (op), c[n++] = (d_), c[n++] = (a))
+    INS3(5, VD(0, 1, 1), VS_(1, 0, 0xFF), VS_(1, 0, 0xFF));                     /* mul r1.x, v0.w, v0.w */
+    INS3(13, VD(0, 1, 1), VS_(2, 1, 0x00), VS_(0, 1, 0x00));                    /* sge r1.x, 0, r1.x: 1/w = 0 counts as 1 */
+    INS3(2, VD(0, 1, 1), VS_(0, 1, 0x00), VS_(1, 0, 0xFF));                     /* add r1.x, r1.x, v0.w */
+    INS2(6, VD(0, 0, 8), VS_(0, 1, 0x00));                                      /* rcp r0.w, r1.x */
+    c[n++] = 0x04000004;                                                        /* mad r0.xy, v0, c0.xyxx, c0.zwxx */
+    c[n++] = VD(0, 0, 3);
+    c[n++] = VS_(1, 0, 0xE4);
+    c[n++] = VS_(2, 0, 0x04);
+    c[n++] = VS_(2, 0, 0x0E);
+    INS2(1, VD(0, 0, 4), VS_(1, 0, 0xE4));                                      /* mov r0.z, v0 */
+    INS3(5, VD(0, 0, 7), VS_(0, 0, 0xE4), VS_(0, 0, 0xFF));                     /* mul r0.xyz, r0, r0.w */
+    INS2(1, VD(4, 0, 15), VS_(0, 0, 0xE4));                                     /* mov oPos, r0 */
+    INS2(1, VD(5, 0, 15), color[0] ? VS_(1, color[0], 0xE4) : VS_(2, 1, 0x55)); /* oD0: without a colour white */
+    INS2(1, VD(5, 1, 15), color[1] ? VS_(1, color[1], 0xE4) : VS_(2, 1, 0x00)); /* oD1: ... and black */
+    INS2(1, VD(4, 1, 15), fog ? VS_(1, fog, 0x00) : color[1] ? VS_(1, color[1], 0xFF) : VS_(2, 1, 0x55));       /* oFog */
+    if (size)
+        INS2(1, VD(4, 2, 15), VS_(1, size, 0x00));
+    for (i = 0; i < 8; i++) {
+        const UINT k = coord[route >> 3 * i & 7];
+
+        if (k)
+            INS2(1, VD(6, i, 15), VS_(1, k, 0xE4));
+    }
+    c[n++] = 0x0000FFFF;
+#undef INS2
+#undef INS3
+#undef VS_
+#undef VD
+#undef VT
+    s = Translate(c, n * 4, FALSE, NULL);
+    if (s) {
+        s->Route = route;
+        s->Next = d->Direct;
+        d->Direct = s;
+    }
+    return s;
+}
+
+/* the constants of those programs: from pixels to the chip's -1..1 over the whole view of the job; 0 and 1 */
+static VOID DirectConsts(UM_DEVICE *D, const UINT *View)
+{
+    const float c[2][4] = {{1.0f / AsFloat(View[1]), 1.0f / AsFloat(View[3]), -AsFloat(View[0]) / AsFloat(View[1]), -AsFloat(View[2]) / AsFloat(View[3])}, {0, 1.0f, 0, 0}};
+    UINT i;
+
+    for (i = 0; i < 8 && ((const UINT *)c)[i] == ((const UINT *)D->Dc)[i]; i++) {
+    }
+    if (i < 8) {
+        CopyMemory(D->Dc, c, sizeof(c));
+        D->DcSerial++;
+    }
+}
+
+/* are the corners of this declaration on the screen already? */
+static BOOL OnScreen(const UM_DECL *D)
+{
+    UINT i;
+
+    for (i = 0; D && i < D->Count; i++) {
+        if (D->E[i].Usage == D3DDECLUSAGE_POSITIONT)
+            return TRUE;
+    }
+    return FALSE;
+}
+
 /* the size of a point in 1/16 pixel; not larger than the capabilities say */
 static UINT Sixteenth(UINT V)
 {
@@ -767,12 +932,14 @@ static BOOL PlanState(UM_DEVICE *D, PLAN *P, UINT Prim)
 {
     const UINT *rs = D->Rs;
     T550_CMD_DRAW_DATA *d = &P->D;
+    const BOOL direct = !D->Vs && OnScreen(D->Decl);
     UINT i, k;
 
     d->Prim = Prim;
-    P->Vs = D->Vs;
-    P->Ps = D->Vs && D->Ps && !D->Vs->Error ? Fitting(D, D->Vs, D->Ps) : D->Ps;
-    P->Vc = (const FLOAT (*)[4])D->Vc;
+    P->Vs = direct ? Direct(D) : D->Vs ? Fitting(D, NULL, D->Vs) : NULL;
+    P->Ps = P->Vs && D->Ps && !P->Vs->Error ? Fitting(D, P->Vs, D->Ps) : D->Ps;
+    P->Vc = direct ? (const FLOAT (*)[4])D->Dc : (const FLOAT (*)[4])D->Vc;
+    P->Direct = direct;
     P->Pc = (const FLOAT (*)[4])D->Pc;
     P->Vb = D->Vb;
     P->Pb = D->Pb;
@@ -791,6 +958,11 @@ static BOOL PlanState(UM_DEVICE *D, PLAN *P, UINT Prim)
     d->View[3] = AsWord((float)D->View.Height * -0.5f);
     d->View[4] = AsWord(D->MinZ);
     d->View[5] = AsWord(D->MaxZ - D->MinZ);
+    if (direct) {                       /* the depth is ready, too */
+        d->View[4] = 0;
+        d->View[5] = AsWord(1.0f);
+        DirectConsts(D, d->View);
+    }
     if (rs[D3DDDIRS_ALPHATESTENABLE]) {
         const UINT v = rs[D3DDDIRS_ALPHAREF] & 255, f = rs[D3DDDIRS_ALPHAFUNC];
 
@@ -808,7 +980,7 @@ static BOOL PlanState(UM_DEVICE *D, PLAN *P, UINT Prim)
     }
     d->Shape |= (UCHAR)T550_SHAPE_PLANES(k);
     if (P->Ps->Own)
-        OwnConsts(D);
+        OwnConsts(D, P->Ps, d->View);
     SetBlend(d, rs);
     if (P->NoColor)
         SetColorOff(d);
@@ -1277,7 +1449,7 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
 #else
         if (Tighten(&p, s, C, low, high - low + 1, corners))
 #endif
-            hr = Emit(D, &p, s, low, NULL, high - low + 1, ix, corners, D->VcSerial, D->PcSerial);
+            hr = Emit(D, &p, s, low, NULL, high - low + 1, ix, corners, p.Direct ? D->DcSerial : D->VcSerial, D->PcSerial);
         UmDrop(ix);
         Trace("draw: type %u, %u corners of %u..%u -> %08lx\r\n", C->Prim, corners, low, high, hr);
         return hr;
@@ -1293,9 +1465,28 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
         for (a = 0; a < now; a++)
             for (b = 0; b < k; b++)
                 order[a * k + b] = Number(C, Place(C->Prim, n + a, b));
-        hr = Emit(D, &p, s, 0, order, now * k, NULL, now * k, D->VcSerial, D->PcSerial);
+        hr = Emit(D, &p, s, 0, order, now * k, NULL, now * k, p.Direct ? D->DcSerial : D->VcSerial, D->PcSerial);
     }
     Trace("draw: type %u, %u primitives in pieces of %u -> %08lx\r\n", C->Prim, C->Count, each, hr);
+    return hr;
+}
+
+/* pixel programs that ask for the side (vFace): it is the same for a whole job, so both sides are drawn one after the other */
+static HRESULT Sides(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
+{
+    const UINT cull = D->Rs[D3DDDIRS_CULLMODE];
+    HRESULT hr;
+
+    D->Back = C->Prim >= D3DPT_TRIANGLELIST && cull == D3DCULL_CW;
+    if (!D->Ps || !D->Ps->Faces || C->Prim < D3DPT_TRIANGLELIST || cull == D3DCULL_CW || cull == D3DCULL_CCW)
+        return Draw(D, C, Stream0Offset);
+    D->Rs[D3DDDIRS_CULLMODE] = D3DCULL_CCW;
+    hr = Draw(D, C, Stream0Offset);
+    D->Rs[D3DDDIRS_CULLMODE] = D3DCULL_CW;
+    D->Back = TRUE;
+    if (SUCCEEDED(hr))
+        hr = Draw(D, C, Stream0Offset);
+    D->Rs[D3DDDIRS_CULLMODE] = cull;
     return hr;
 }
 
@@ -1306,7 +1497,7 @@ static HRESULT Copies(UM_DEVICE *D, const CALL *C)
     HRESULT hr = S_OK;
 
     for (D->Instance = 0; D->Instance < many && SUCCEEDED(hr); D->Instance++)
-        hr = Draw(D, C, 0);
+        hr = Sides(D, C, 0);
     D->Instance = 0;
     return hr;
 }
@@ -1521,7 +1712,7 @@ VOID UmDrawInit(UM_DEVICE *D)
 {
     UINT i;
 
-    D->VcSerial = D->PcSerial = 1;
+    D->VcSerial = D->PcSerial = D->DcSerial = 1;
     D->MaxZ = 1.0f;
     D->Rs[D3DDDIRS_COLORWRITEENABLE] = D->Rs[D3DDDIRS_COLORWRITEENABLE1] = D->Rs[D3DDDIRS_COLORWRITEENABLE2] = D->Rs[D3DDDIRS_COLORWRITEENABLE3] = 15;
     D->Rs[D3DDDIRS_SRCBLEND] = D->Rs[D3DDDIRS_SRCBLENDALPHA] = D3DBLEND_ONE;
@@ -1565,6 +1756,8 @@ VOID UmDrawFuncs(D3DDDI_DEVICEFUNCS *F)
     F->pfnSetVertexShaderConst = SetVertexShaderConst;
     F->pfnSetVertexShaderConstB = SetVertexShaderConstB;
     F->pfnSetPixelShaderConstB = SetPixelShaderConstB;
+    F->pfnSetVertexShaderConstI = SetVertexShaderConstI;
+    F->pfnSetPixelShaderConstI = SetPixelShaderConstI;
     F->pfnSetStreamSourceFreq = SetStreamSourceFreq;
     F->pfnSetStreamSource = SetStreamSource;
     F->pfnSetStreamSourceUm = SetStreamSourceUm;

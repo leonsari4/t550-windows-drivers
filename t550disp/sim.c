@@ -183,7 +183,7 @@ static const char *Level(SIM *S, U32 Unit, U32 Face, U32 L, U32 Smooth, double u
 }
 
 /* four neighbouring pixels at a time, for the size of the level */
-static const char *Sample(SIM *S, U32 Unit, int Three, double P[4][3], const double *Bias, double Out[4][4])
+static const char *Sample(SIM *S, U32 Unit, int Three, double P[4][3], const double *Bias, int Named, double Out[4][4])       /* Named: Bias is the level itself */
 {
     const U32 *t = S->Tex[Unit], *s = S->Samp[Unit], type = GET(t[0], A3_TEX_CONST0_TYPE), last = GET(t[0], A3_TEX_CONST0_MIPLVLS);
     const double w = GET(t[1], A3_TEX_CONST1_WIDTH), h = GET(t[1], A3_TEX_CONST1_HEIGHT); double uv[4][2], q[4]; U32 face[4], i, k; const char *e;
@@ -203,7 +203,7 @@ static const char *Sample(SIM *S, U32 Unit, int Three, double P[4][3], const dou
     for (i = 0; i < 4; i++) {
         const double dx = (uv[i | 1][0] - uv[i & 2][0]) * w, dy = (uv[i | 1][1] - uv[i & 2][1]) * h, ex = (uv[i | 2][0] - uv[i & 1][0]) * w, ey = (uv[i | 2][1] - uv[i & 1][1]) * h;
         const double a = dx * dx + dy * dy, b = ex * ex + ey * ey, m = a > b ? a : b;
-        double lod = (m > 0 ? Log2(m) / 2 : -20) + Bias[i] + (double)((int)(FL(s[1], 0, 10) << 21) >> 21) / 64, lo = FL(s[1], 22, 31) / 64.0, hi = FL(s[1], 12, 21) / 64.0;
+        double lod = (Named ? 0 : m > 0 ? Log2(m) / 2 : -20) + Bias[i] + (double)((int)(FL(s[1], 0, 10) << 21) >> 21) / 64, lo = FL(s[1], 22, 31) / 64.0, hi = FL(s[1], 12, 21) / 64.0;
         const U32 mag = GET(s[0], A3_TEX_SAMP0_XY_MAG), min = GET(s[0], A3_TEX_SAMP0_XY_MIN); U32 smooth, l; double f;
 
         lod = Clamp(lod, lo, hi < last + 0.0 || last == 0 ? hi : last);
@@ -257,8 +257,8 @@ static const char *Run(SIM *S, const U32 *Code, U32 Units, int Pixel, TH *T, U32
                 { const float g = op == 14 ? (float)(F(T[1].R[s]) - F(T[0].R[s])) : (float)(F(T[2].R[s]) - F(T[0].R[s])); for (i = 0; i < 4; i++) T[i].R[d] = B(g); }
                 continue;
             }
-            for (i = 0; i < 4; i++) { for (k = 0; k < 3; k++) P[i][k] = F(T[i].R[(s + k) & 255]); bias[i] = (hi >> 22 & 31) == 4 ? F(T[i].R[lo >> 9 & 255]) : 0; }
-            e = Sample(S, unit, three, P, bias, out); if (e) return e;
+            for (i = 0; i < 4; i++) { for (k = 0; k < 3; k++) P[i][k] = F(T[i].R[(s + k) & 255]); bias[i] = op == 4 || op == 5 ? F(T[i].R[lo >> 9 & 255]) : 0; }
+            e = Sample(S, unit, three, P, bias, op == 5, out); if (e) return e;
             if (d + 4 > foot) return "register beyond the footprint";
             for (i = 0; i < 4; i++) for (k = 0; k < 4; k++) if (hi >> (8 + k) & 1) T[i].R[d + k] = B((float)out[i][k]);
             continue;

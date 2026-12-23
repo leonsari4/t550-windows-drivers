@@ -38,7 +38,9 @@ typedef struct _UM_SHADER {             /* a translated program (sm2.h without t
     UINT               Words, Consts;
     UCHAR              Position, PointSize, Kills;
     UCHAR              Color[4];        /* one for each picture */
-    UCHAR              Link[SH_LINKS], LinkMask[SH_LINKS];
+    UCHAR              Link[SH_LINKS], LinkMask[SH_LINKS], Key[SH_LINKS];
+    UCHAR              Faces;
+    UINT               Ints;
     UINT               Samplers;
     UCHAR              SamplerKind[16];
     UINT               Inputs;
@@ -47,15 +49,17 @@ typedef struct _UM_SHADER {             /* a translated program (sm2.h without t
     unsigned long long *Code;
     SH_PLACE           Place;           /* vertex program: how the processor works out the position */
     UINT              *Tokens;          /* the program as it came, for that and for its variants */
-    UINT               Bytes, Model;    /* of Tokens; shader model 1, 2 */
+    UINT               Bytes, Model;    /* of Tokens; shader model 1, 2, 3 */
     BOOL               Own;             /* reads constants that this driver fills in (SH_OWN_CONSTS) */
     SH_STATE           State;           /* what it was translated for */
-    struct _UM_SHADER *Next;            /* pixel program: the same for another state */
+    struct _UM_SHADER *Next;            /* the same for another state */
+    UINT               Route;           /* made by Direct: which coordinates go to which texture */
     /* where it is in the buffer that is being filled, if Buffer says so */
     UINT               Buffer, Item, ConstBuffer, ConstItem, ConstSerial;
 } UM_SHADER;
 
 typedef struct _UM_DECL {               /* where the corners' values are */
+    UM_SHADER         *Direct;          /* programs for corners that lie on the screen already (POSITIONT), one for each Route */
     UINT               Count;
     D3DDDIVERTEXELEMENT E[1];
 } UM_DECL;
@@ -99,6 +103,10 @@ typedef struct _UM_DEVICE {
     UINT                      IndexBytes;
     FLOAT                     Vc[256][4], Pc[256][4];
     BOOL                      Vb[16], Pb[16];           /* on/off constants */
+    INT                       Vi[16][4], Pi[16][4];     /* whole-number constants */
+    BOOL                      Back;                     /* the back sides of the triangles are being drawn */
+    FLOAT                     Dc[2][4];                 /* constants of the programs made by Direct */
+    UINT                      DcSerial;
     UINT                      VcSerial, PcSerial;       /* count up with every change */
     UINT                      Freq[16];                 /* of each stream: D3DSTREAMSOURCE_* */
     UINT                      Instance;                 /* the copy that is being drawn */
