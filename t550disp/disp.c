@@ -89,11 +89,14 @@ static BOOLEAN GuardStart(SCREEN *s)
         RegPut(k, L"ArmedBoot", boot);
         (VOID)ZwFlushKey(k);
         s->Armed = TRUE;
-    /* right after the installation the change is live: the real test is the next start of Windows */
-    } else if (RegGet(k, L"InstallBoot") != boot || RegGet(k, L"Confirmed") != 0) {
+    /*
+     * Right after the installation the change is live, and Windows may start the driver more than once: the real test is
+     * the next start of Windows. A mark from here would make that one look like the start after a failure.
+     */
+    } else if (RegGet(k, L"InstallBoot") != boot) {
         RegPut(k, L"ArmedBoot", boot);
         (VOID)ZwFlushKey(k);
-        s->Armed = RegGet(k, L"Confirmed") != 0;
+        s->Armed = TRUE;
     }
     ZwClose(k);
     return TRUE;
