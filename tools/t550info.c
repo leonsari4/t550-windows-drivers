@@ -122,7 +122,6 @@
 #define IDC_COPY        120
 #define IDC_SAVE        121
 #define IDC_AUTO        122
-#define IDC_REPORT      123
 #define IDC_DISPSW      130     /* T550 screen driver on / off */
 #define IDC_FULLSW      190     /* its GPU mode on / off */
 #define IDC_CUBE        191     /* 3D test: a turning cube, as an ARM64 program */
@@ -245,7 +244,16 @@ static HINSTANCE g_Inst;
 static UINT      g_Dpi = 96;
 static HWND      g_Wnd, g_Page[3];
 static int       g_Tab;
+static HWND      g_View[3], g_Sheet[3];     /* per page: the window with the scroll bar, and the tall sheet in it with all contents */
 static int       g_Scroll[3], g_ContentH[3];
+/* the view as it is on the screen, in memory */
+static struct {
+    HDC      Dc;
+    HBITMAP  Bmp;
+    HGDIOBJ  Old;
+    int      W, H, Kind, Pos;
+    LONGLONG When;                      /* of the last step; 0: not to be used again */
+} g_Back;
 static HFONT     g_FTitle, g_FSub, g_FTab, g_FCardT, g_FBig, g_FUnit, g_FText, g_FSmall, g_FUi, g_FSec, g_FMono;
 static HBRUSH    g_BrBg, g_BrCard;
 static ULONG     g_Tick;
@@ -263,7 +271,7 @@ static HWND g_Lbl[NLBL];
 static BOOL g_OcCrashOff;   /* registry: overclock was switched off after a bad shut down */
 #define NSEC 7     /* 5 = graphics, placed between rotation and help; 6 = buttons, placed after the screen */
 static RECT g_Sec[NSEC];
-static HWND g_Copy, g_Save, g_Auto, g_Edit;
+static HWND g_Copy, g_Save, g_Auto;
 static WNDPROC g_ComboProc, g_TrackProc;
 
 static const wchar_t *g_SecTitle[NSEC] = {L"Processor", L"Screen", L"Battery and USB", L"Rotation",
@@ -1783,6 +1791,26 @@ static void ApLongPrograms(void)
             Ap(" %x", l[i].Token[k]);
         }
         Ap("\r\n");
+        /* one drawing with it: what goes in and what comes out */
+        Ap("GPU long drawing: %s: number %u, pixels before %x %x %x %x, after %x %x %x %x; textures", l[i].Name, l[i].Draw, l[i].Before[0], l[i].Before[1], l[i].Before[2], l[i].Before[3],
+           l[i].After[0], l[i].After[1], l[i].After[2], l[i].After[3]);
+        for (k = 0; k < ARRAYSIZE(l[i].Seen); k++) {
+            Ap(" opacity %u..%u mean %u color %06x;", l[i].Seen[k].Low, l[i].Seen[k].High, l[i].Seen[k].Mean, l[i].Seen[k].Color);
+        }
+        Ap(" corners");
+        for (k = 0; k < min(l[i].Inputs, ARRAYSIZE(l[i].In)); k++) {
+            Ap(" %x: %x %x %x %x / %x %x %x %x,", l[i].In[k].Kind, l[i].In[k].First[0], l[i].In[k].First[1], l[i].In[k].First[2], l[i].In[k].First[3], l[i].In[k].Last[0], l[i].In[k].Last[1],
+               l[i].In[k].Last[2], l[i].In[k].Last[3]);
+        }
+        Ap(" numbers");
+        for (k = 0; k < ARRAYSIZE(l[i].VsConst); k++) {
+            Ap(" %x %x %x %x,", l[i].VsConst[k][0], l[i].VsConst[k][1], l[i].VsConst[k][2], l[i].VsConst[k][3]);
+        }
+        Ap(" text of %u words:", l[i].VsWords);
+        for (k = 0; k < min(l[i].VsWords, T550_LONG_VS); k++) {
+            Ap(" %x", l[i].VsToken[k]);
+        }
+        Ap("\r\n");
     }
 }
 
@@ -2071,16 +2099,96 @@ static void BuildReport(void)
     g_ReportW[ARRAYSIZE(g_ReportW) - 1] = 0;
 }
 
+/* the report on its page: long lines go on below, under the value they belong to */
+#define REP_LINES 8000
+#define REP_INDENT 18
+static struct { int At; short Len, Col; } g_RepLine[REP_LINES];
+static int g_RepLines, g_RepW, g_RepH;      /* lines; size of a character */
+
+static void SizeSheet(int Kind);
+static void PanStop(void);
+
+static void LayoutReportText(void)
+{
+    HDC         dc = GetDC(g_Sheet[2]);
+    HGDIOBJ     old;
+    TEXTMETRICW tm;
+    RECT        rc;
+    int         cols, i = 0;
+
+    if (dc == NULL) {
+        return;
+    }
+    old = SelectObject(dc, g_FMono);
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    ReleaseDC(g_Sheet[2], dc);
+    GetClientRect(g_View[2], &rc);
+    g_RepW = max(1, (int)tm.tmAveCharWidth);
+    g_RepH = max(1, (int)(tm.tmHeight + tm.tmExternalLeading));
+    cols = max(40, min(((int)rc.right - 2 * S(12)) / g_RepW, 1000));
+    g_RepLines = 0;
+    while (g_ReportW[i] != 0 && g_RepLines < REP_LINES) {
+        int e = i, col = 0, indent = 0, k;
+
+        while (g_ReportW[e] != 0 && g_ReportW[e] != L'\r' && g_ReportW[e] != L'\n') {
+            e++;
+        }
+        for (k = i; k < e && k < i + REP_INDENT + 4; k++) {     /* "name           : value" */
+            if (g_ReportW[k] == L':' && k + 1 < e && g_ReportW[k + 1] == L' ') {
+                indent = k + 2 - i;
+                break;
+            }
+        }
+        do {
+            int len = min(e - i, cols - col);
+
+            if (i + len < e) {                                  /* rather between two words */
+                for (k = len; k > len / 2 && g_ReportW[i + k] != L' '; k--) {
+                }
+                if (k > len / 2) {
+                    len = k;
+                }
+            }
+            g_RepLine[g_RepLines].At = i;
+            g_RepLine[g_RepLines].Len = (short)len;
+            g_RepLine[g_RepLines].Col = (short)col;
+            g_RepLines++;
+            i += len;
+            while (i < e && g_ReportW[i] == L' ') {
+                i++;
+            }
+            col = indent;
+        } while (i < e && g_RepLines < REP_LINES);
+        i = e;
+        if (g_ReportW[i] == L'\r') {
+            i++;
+        }
+        if (g_ReportW[i] == L'\n') {
+            i++;
+        }
+    }
+    g_ContentH[2] = g_RepLines * g_RepH + 2 * S(10);
+}
+
+static void PaintReport(HDC Dc, const RECT *R)
+{
+    int i, first = max(0, ((int)R->top - S(10)) / max(1, g_RepH)), last = min(g_RepLines - 1, ((int)R->bottom - S(10)) / max(1, g_RepH));
+
+    SelectObject(Dc, g_FMono);
+    SetTextColor(Dc, COL_TEXT);
+    SetBkMode(Dc, TRANSPARENT);
+    for (i = first; i <= last; i++) {
+        TextOutW(Dc, S(12) + g_RepLine[i].Col * g_RepW, S(10) + i * g_RepH, g_ReportW + g_RepLine[i].At, g_RepLine[i].Len);
+    }
+}
+
 static void UpdateReportView(void)
 {
-    int first = (int)SendMessageW(g_Edit, EM_GETFIRSTVISIBLELINE, 0, 0);
-
     BuildReport();
-    SendMessageW(g_Edit, WM_SETREDRAW, FALSE, 0);
-    SetWindowTextW(g_Edit, g_ReportW);
-    SendMessageW(g_Edit, EM_LINESCROLL, 0, first);
-    SendMessageW(g_Edit, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(g_Edit, NULL, TRUE);
+    LayoutReportText();
+    SizeSheet(2);
+    InvalidateRect(g_Sheet[2], NULL, FALSE);
 }
 
 static void CopyReport(void)
@@ -2797,16 +2905,14 @@ static void LayoutOverview(int W)
     }
 }
 
-static void PaintOverview(HDC Dc, int W, int H)
+static void PaintOverview(HDC Dc, const RECT *R)
 {
     int i;
 
-    Fill(Dc, 0, 0, W, H, COL_BG);
     for (i = 0; i < NCARD; i++) {
         RECT r = g_CardRc[i];
 
-        OffsetRect(&r, 0, -g_Scroll[0]);
-        if (r.bottom < 0 || r.top > H) {
+        if (r.bottom < R->top || r.top > R->bottom) {
             continue;
         }
         switch (i) {
@@ -3029,8 +3135,6 @@ static HDWP Place(HDWP Dw, HWND H, int X, int Y, int W, int Ht)
     return DeferWindowPos(Dw, H, NULL, X, Y, W, Ht, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-static void UpdateScroll(HWND W, int Kind);
-
 /* the overclock warning under the sliders (t550info settings) */
 static const wchar_t g_OcWarnText[] =
     L"Above 1190 MHz the processor runs outside Samsung's limits: Windows can freeze or crash, and more voltage "
@@ -3064,7 +3168,7 @@ static void LayoutSettings(void)
     HDWP dw;
     int  m = S(16), pad = S(18), rowH = S(46), ctlH = S(32), y, cardW, lblW, ctlX, ctlW, cx;
 
-    if (g_Page[1] == NULL || g_Mode == NULL || !GetClientRect(g_Page[1], &rc)) {
+    if (g_Sheet[1] == NULL || g_Mode == NULL || !GetClientRect(g_View[1], &rc)) {
         return;     /* called by WM_SIZE while the page is being created */
     }
     cardW = max(S(200), min((int)rc.right - 2 * m, S(820)));
@@ -3072,7 +3176,7 @@ static void LayoutSettings(void)
     lblW = min(S(170), cardW / 3);
     ctlX = cx + pad + lblW;
     ctlW = cardW - 2 * pad - lblW;
-    y = m - g_Scroll[1];
+    y = m;                                      /* places on the sheet: they do not change while it is scrolled */
     dw = BeginDeferWindowPos(48);
 
     /* processor */
@@ -3236,18 +3340,17 @@ static void LayoutSettings(void)
     if (dw != NULL) {
         EndDeferWindowPos(dw);
     }
-    g_ContentH[1] = y + g_Scroll[1];
+    g_ContentH[1] = y;
 }
 
-static void PaintSettings(HDC Dc, int W, int H)
+static void PaintSettings(HDC Dc, const RECT *R)
 {
     int i;
 
-    Fill(Dc, 0, 0, W, H, COL_BG);
     for (i = 0; i < NSEC; i++) {
         RECT r = g_Sec[i], t;
 
-        if (r.bottom < 0 || r.top > H) {
+        if (r.bottom < R->top || r.top > R->bottom) {
             continue;
         }
         RoundBox(Dc, &r, S(14), COL_CARD, COL_BORDER);
@@ -3438,12 +3541,8 @@ static void CreateReportPage(HWND P)
     g_Save = Ctl(P, L"BUTTON", L"Save on the desktop", BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE);
     g_Auto = Ctl(P, L"BUTTON", L"Update every 2 seconds", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTO);
     SendMessageW(g_Auto, BM_SETCHECK, BST_CHECKED, 0);
-    g_Edit = CreateWindowExW(0, L"EDIT", L"",
-                             WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL |
-                                 ES_AUTOHSCROLL | WS_VSCROLL | WS_HSCROLL,
-                             0, 0, 10, 10, P, (HMENU)(INT_PTR)IDC_REPORT, g_Inst, NULL);
-    SendMessageW(g_Edit, WM_SETFONT, (WPARAM)g_FMono, TRUE);
-    SendMessageW(g_Edit, EM_SETLIMITTEXT, ARRAYSIZE(g_ReportW), 0);
+    g_View[2] = CreateWindowExW(0, L"T550Page", NULL, WS_CHILD | WS_VISIBLE | WS_BORDER | WS_CLIPCHILDREN | WS_VSCROLL, 0, 0, 10, 10, P,
+                                NULL, g_Inst, (LPVOID)(INT_PTR)2);
 }
 
 static void LayoutReport(void)
@@ -3451,14 +3550,14 @@ static void LayoutReport(void)
     RECT rc;
     int  m = S(16), bh = S(34), y;
 
-    if (g_Page[2] == NULL || g_Edit == NULL || !GetClientRect(g_Page[2], &rc)) {
+    if (g_Page[2] == NULL || g_View[2] == NULL || !GetClientRect(g_Page[2], &rc)) {
         return;
     }
     MoveWindow(g_Copy, m, m, S(150), bh, TRUE);
     MoveWindow(g_Save, m + S(162), m, S(190), bh, TRUE);
     MoveWindow(g_Auto, m + S(368), m, S(240), bh, TRUE);
     y = m + bh + S(12);
-    MoveWindow(g_Edit, m, y, max(S(50), (int)rc.right - 2 * m), max(S(50), (int)rc.bottom - y - m), TRUE);
+    MoveWindow(g_View[2], m, y, max(S(50), (int)rc.right - 2 * m), max(S(50), (int)rc.bottom - y - m), TRUE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3628,6 +3727,7 @@ static void RefreshAll(BOOL Full)
     if (IsIconic(g_Wnd) && !Full) {
         return;
     }
+    g_Back.When = 0;                    /* texts change */
     PollDrivers();
     if (Full || g_Tick % 5 == 0) {
         ReadDevNodes();
@@ -3641,7 +3741,7 @@ static void RefreshAll(BOOL Full)
     SyncOtg();
     LiveTexts();
     if (g_Tab == 0) {
-        InvalidateRect(g_Page[0], NULL, FALSE);
+        InvalidateRect(g_Sheet[0], NULL, FALSE);
     }
     InvalidateHeader();
     if (g_Tab == 2 && (Full || (g_Tick % 2 == 0 && SendMessageW(g_Auto, BM_GETCHECK, 0, 0) == BST_CHECKED))) {
@@ -3657,6 +3757,7 @@ static void SelectTab(int T)
     if (T < 0 || T > 2) {
         return;
     }
+    PanStop();
     g_Tab = T;
     if (T == 1) {
         LoadSettings();
@@ -3667,7 +3768,7 @@ static void SelectTab(int T)
     if (T == 2) {
         UpdateReportView();
     }
-    InvalidateRect(g_Page[T], NULL, FALSE);
+    InvalidateRect(g_Sheet[T], NULL, FALSE);
     InvalidateHeader();
 }
 
@@ -4248,17 +4349,64 @@ static void OnCommand(int Id, int Code)
     }
 }
 
-static void UpdateScroll(HWND W, int Kind)
+/*
+ * Scrolling.  A step moves one window, the sheet with all contents, unseen, and puts the new view on the screen in one
+ * piece: it is made in memory, where only the strip that comes into view has to be painted.  (Until 1.0.57 every step
+ * moved some 60 controls one by one, each painted itself, and the page behind them a good while later: old and new places
+ * were on the screen together.)  A finger moves the sheet pixel by pixel, one step for every picture of the desktop, and
+ * the sheet glides on when the finger lets go.
+ */
+#define WM_T550_STEP    (WM_APP + 0x55)
+#define GLIDE_MS        350.0           /* after this time a glide has 37 % of its speed left */
+
+static struct {
+    int      Kind;                      /* the page that is being moved; -1: none */
+    BOOL     Finger, First;             /* a finger holds it; that finger has not moved it yet */
+    int      Y, Down;                   /* where the finger was last; where it came down */
+    double   Pos, Speed;                /* of the page: pixels, pixels per second */
+    LONGLONG Last;                      /* time of the last step, us */
+    struct { LONGLONG T; int Y; } Way[12];      /* the last places of the finger, the newest one first */
+    int      Ways, Steps;
+} g_Pan = {-1};
+static HANDLE        g_StepOn;          /* somebody needs steps */
+static volatile LONG g_StepSent;
+static BOOL          g_NoTap;           /* this finger has only stopped a glide: it presses no button */
+static int           g_Fingers;         /* on the screen now */
+static LONGLONG      g_FingerTime;      /* when the finger was where the message in work says: that can have waited a while */
+
+static void PaintPart(HDC Dc, int Kind, const RECT *R);
+static BOOL PanFilter(const MSG *M);
+
+static LONGLONG ToUs(LONGLONG Count)
+{
+    LARGE_INTEGER f;
+
+    QueryPerformanceFrequency(&f);
+    return (LONGLONG)((double)Count * 1000000.0 / (double)f.QuadPart);
+}
+
+static LONGLONG PanTime(void)
+{
+    LARGE_INTEGER t;
+
+    QueryPerformanceCounter(&t);
+    return ToUs(t.QuadPart);
+}
+
+static int MaxScroll(int Kind)
+{
+    RECT rc;
+
+    GetClientRect(g_View[Kind], &rc);
+    return max(0, g_ContentH[Kind] - (int)rc.bottom);
+}
+
+static void ShowPlace(int Kind)
 {
     RECT       rc;
     SCROLLINFO si;
-    int        maxPos;
 
-    GetClientRect(W, &rc);
-    maxPos = max(0, g_ContentH[Kind] - (int)rc.bottom);
-    if (g_Scroll[Kind] > maxPos) {
-        g_Scroll[Kind] = maxPos;
-    }
+    GetClientRect(g_View[Kind], &rc);
     memset(&si, 0, sizeof(si));
     si.cbSize = sizeof(si);
     si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
@@ -4266,35 +4414,353 @@ static void UpdateScroll(HWND W, int Kind)
     si.nMax = max(0, g_ContentH[Kind] - 1);
     si.nPage = (UINT)max(0, (int)rc.bottom);
     si.nPos = g_Scroll[Kind];
-    SetScrollInfo(W, SB_VERT, &si, TRUE);
+    SetScrollInfo(g_View[Kind], SB_VERT, &si, TRUE);
 }
 
-static void ScrollTo(HWND W, int Kind, int Pos)
+/* after a change of the contents or of the window */
+static void SizeSheet(int Kind)
 {
     RECT rc;
-    int  maxPos;
 
-    GetClientRect(W, &rc);
-    maxPos = max(0, g_ContentH[Kind] - (int)rc.bottom);
-    Pos = max(0, min(Pos, maxPos));
-    if (Pos == g_Scroll[Kind]) {
+    if (g_View[Kind] == NULL || g_Sheet[Kind] == NULL) {
         return;
     }
-    g_Scroll[Kind] = Pos;
-    SetScrollPos(W, SB_VERT, Pos, TRUE);
-    if (Kind == 1) {
-        LayoutSettings();
-    }
-    InvalidateRect(W, NULL, FALSE);
+    g_Scroll[Kind] = min(g_Scroll[Kind], MaxScroll(Kind));
+    ShowPlace(Kind);                    /* the bar can come or go: then WM_SIZE comes in between with a new width */
+    GetClientRect(g_View[Kind], &rc);
+    SetWindowPos(g_Sheet[Kind], NULL, 0, -g_Scroll[Kind], rc.right, max(g_ContentH[Kind], (int)rc.bottom),
+                 SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-static void OnVScroll(HWND W, int Kind, int Code)
+static BOOL BackReady(int W, int H)
+{
+    BITMAPINFO bi;
+    void      *bits;
+
+    if (g_Back.Dc != NULL && g_Back.W == W && g_Back.H == H) {
+        return TRUE;
+    }
+    if (g_Back.Dc != NULL) {
+        SelectObject(g_Back.Dc, g_Back.Old);
+        DeleteObject(g_Back.Bmp);
+        DeleteDC(g_Back.Dc);
+    }
+    memset(&g_Back, 0, sizeof(g_Back));
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    g_Back.Dc = W > 0 && H > 0 ? CreateCompatibleDC(NULL) : NULL;
+    if (g_Back.Dc == NULL) {
+        return FALSE;
+    }
+    g_Back.Bmp = CreateDIBSection(g_Back.Dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (g_Back.Bmp == NULL) {
+        DeleteDC(g_Back.Dc);
+        g_Back.Dc = NULL;
+        return FALSE;
+    }
+    g_Back.Old = SelectObject(g_Back.Dc, g_Back.Bmp);
+    g_Back.W = W;
+    g_Back.H = H;
+    return TRUE;
+}
+
+/* paints the lines Top..Bottom of the view into memory: the page, and the controls on it */
+static void BackPaint(int Kind, int Top, int Bottom)
+{
+    const HDC dc = g_Back.Dc;
+    HWND      c;
+    RECT      part;
+    POINT     o = {0, 0};
+    int       state = SaveDC(dc);
+
+    IntersectClipRect(dc, 0, Top, g_Back.W, Bottom);
+    SetViewportOrgEx(dc, 0, -g_Back.Pos, NULL);
+    SetRect(&part, 0, g_Back.Pos + Top, g_Back.W, g_Back.Pos + Bottom);
+    PaintPart(dc, Kind, &part);
+    RestoreDC(dc, state);
+    ClientToScreen(g_Sheet[Kind], &o);
+    for (c = GetWindow(g_Sheet[Kind], GW_CHILD); c != NULL; c = GetWindow(c, GW_HWNDNEXT)) {
+        RECT r, both;
+
+        if ((GetWindowLongW(c, GWL_STYLE) & WS_VISIBLE) == 0 || !GetWindowRect(c, &r)) {
+            continue;
+        }
+        OffsetRect(&r, -o.x, -o.y);
+        if (!IntersectRect(&both, &r, &part)) {
+            continue;
+        }
+        state = SaveDC(dc);
+        IntersectClipRect(dc, both.left, both.top - g_Back.Pos, both.right, both.bottom - g_Back.Pos);
+        SetViewportOrgEx(dc, r.left, r.top - g_Back.Pos, NULL);
+        SendMessageW(c, WM_PRINT, (WPARAM)dc, PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND | PRF_CHILDREN);
+        RestoreDC(dc, state);
+    }
+}
+
+static void ScrollTo(int Kind, int Pos)
+{
+    const LONGLONG now = PanTime();
+    RECT           rc;
+    HDC            dc;
+    int            d;
+
+    Pos = max(0, min(Pos, MaxScroll(Kind)));
+    d = Pos - g_Scroll[Kind];
+    if (d == 0) {
+        return;
+    }
+    GetClientRect(g_View[Kind], &rc);
+    g_Scroll[Kind] = Pos;
+    if (!IsWindowVisible(g_View[Kind]) || !BackReady(rc.right, rc.bottom)) {
+        SetWindowPos(g_Sheet[Kind], NULL, 0, -Pos, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        /* what is not on the screen yet belongs there first: the memory is made from the windows as they are now */
+        const BOOL good = g_Back.When != 0 && now - g_Back.When < 300000 && g_Back.Kind == Kind && g_Back.Pos == Pos - d &&
+                          d < g_Back.H && -d < g_Back.H;
+
+        SetWindowPos(g_Sheet[Kind], NULL, 0, -Pos, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        g_Back.Kind = Kind;
+        g_Back.Pos = Pos;
+        if (!good) {
+            BackPaint(Kind, 0, g_Back.H);
+        } else if (d > 0) {
+            BitBlt(g_Back.Dc, 0, 0, g_Back.W, g_Back.H - d, g_Back.Dc, 0, d, SRCCOPY);
+            BackPaint(Kind, g_Back.H - d, g_Back.H);
+        } else {
+            BitBlt(g_Back.Dc, 0, -d, g_Back.W, g_Back.H + d, g_Back.Dc, 0, 0, SRCCOPY);
+            BackPaint(Kind, 0, -d);
+        }
+        dc = GetDCEx(g_View[Kind], NULL, DCX_CACHE | DCX_CLIPSIBLINGS);     /* over the controls, too */
+        if (dc != NULL) {
+            BitBlt(dc, 0, 0, g_Back.W, g_Back.H, g_Back.Dc, 0, 0, SRCCOPY);
+            ReleaseDC(g_View[Kind], dc);
+        }
+        GdiFlush();
+        g_Back.When = PanTime();
+    }
+    if (g_Pan.Kind < 0 || g_Pan.Steps % 4 == 0) {       /* drawing the bar costs as much as the strip */
+        SetScrollPos(g_View[Kind], SB_VERT, Pos, TRUE);
+    }
+}
+
+static void PanStop(void)
+{
+    const int kind = g_Pan.Kind;
+
+    g_Pan.Kind = -1;
+    g_Pan.Finger = FALSE;
+    if (g_StepOn != NULL) {
+        ResetEvent(g_StepOn);
+    }
+    if (kind >= 0) {
+        SetScrollPos(g_View[kind], SB_VERT, g_Scroll[kind], TRUE);
+    }
+}
+
+/* one message for every picture of the desktop, as long as something moves */
+static DWORD WINAPI StepThread(LPVOID P)
+{
+    HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HRESULT (WINAPI *flush)(void) = NULL;
+
+    (void)P;
+    if (dwm != NULL) {
+        flush = (HRESULT (WINAPI *)(void))(void *)GetProcAddress(dwm, "DwmFlush");
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    for (;;) {
+        WaitForSingleObject(g_StepOn, INFINITE);
+        if (flush == NULL || FAILED(flush())) {
+            Sleep(15);
+        }
+        if (InterlockedExchange(&g_StepSent, 1) == 0 && !PostMessageW(g_Wnd, WM_T550_STEP, 0, 0)) {
+            InterlockedExchange(&g_StepSent, 0);
+            Sleep(15);
+        }
+    }
+}
+
+static void PanStart(int Kind, int Y)
+{
+    if (g_StepOn == NULL) {
+        HANDLE t;
+
+        g_StepOn = CreateEventW(NULL, TRUE, FALSE, NULL);
+        t = g_StepOn != NULL ? CreateThread(NULL, 0, StepThread, NULL, 0, NULL) : NULL;
+        if (t != NULL) {
+            CloseHandle(t);
+        }
+    }
+    if (g_Pan.Kind >= 0) {
+        PanStop();
+    }
+    g_Back.When = 0;                    /* a control may look different since the finger touched it */
+    g_Pan.Kind = Kind;
+    g_Pan.Finger = g_Pan.First = TRUE;
+    /* Windows tells it only after some way, a fast finger is far by then: the page has to go all that way */
+    g_Pan.Y = g_Pan.Down > Y - S(200) && g_Pan.Down < Y + S(200) ? g_Pan.Down : Y;
+    g_Pan.Pos = g_Scroll[Kind];
+    g_Pan.Speed = 0;
+    g_Pan.Steps = 0;
+    g_Pan.Last = PanTime();
+    if (g_StepOn != NULL) {
+        SetEvent(g_StepOn);
+    }
+}
+
+static void PanMove(int Y)
+{
+    if (g_Pan.First && Y != g_Pan.Y) {  /* the first bit of the way only says that this is no tap: the page does not jump by it */
+        g_Pan.First = FALSE;
+        g_Pan.Y += max(-S(8), min(Y - g_Pan.Y, S(8)));
+    }
+    g_Pan.Pos += g_Pan.Y - Y;
+    g_Pan.Y = Y;
+    g_Pan.Pos = max(0.0, min(g_Pan.Pos, (double)MaxScroll(g_Pan.Kind)));        /* turning back at an end counts at once */
+}
+
+static void PanRelease(void)
+{
+    const LONGLONG now = g_FingerTime;
+    int            i, k = 0;
+
+    for (i = 1; i < g_Pan.Ways && now - g_Pan.Way[i].T < 120000; i++) {
+        k = i;
+    }
+    g_Pan.Finger = FALSE;
+    g_Pan.Speed = 0;
+    if (k > 0 && g_Fingers == 0 && now - g_Pan.Way[0].T < 60000 && g_Pan.Way[0].T - g_Pan.Way[k].T > 5000) {      /* it did not rest before it let go */
+        g_Pan.Speed = (g_Pan.Way[k].Y - g_Pan.Way[0].Y) * 1000000.0 / (double)(g_Pan.Way[0].T - g_Pan.Way[k].T);
+        g_Pan.Speed = max(-(double)S(5000), min(g_Pan.Speed, (double)S(5000)));
+    }
+    g_Pan.Last = PanTime();
+}
+
+static void PanStep(void)
+{
+    LONGLONG now;
+    double   limit;
+    BOOL     end = FALSE;
+    MSG      m;
+    int      i;
+
+    /* first all that the fingers have done, up to now: Windows hands out steps before it, and a glide of slow steps would not hear a finger */
+    for (i = 0; i < 16 && PeekMessageW(&m, NULL, WM_NCPOINTERUPDATE, WM_POINTERLEAVE, PM_REMOVE); i++) {
+        if (!PanFilter(&m)) {
+            DispatchMessageW(&m);
+        }
+    }
+    InterlockedExchange(&g_StepSent, 0);
+    if (g_Pan.Kind < 0) {
+        return;
+    }
+    now = PanTime();
+    if (!g_Pan.Finger) {
+        const double k = min((double)(now - g_Pan.Last) / 1000.0, 50.0) / GLIDE_MS, keep = 1 - k + k * k / 2 - k * k * k / 6;
+
+        g_Pan.Pos += g_Pan.Speed * GLIDE_MS / 1000.0 * (1 - keep);
+        g_Pan.Speed *= keep;
+        end = g_Pan.Speed < S(15) && g_Pan.Speed > -S(15);
+    }
+    g_Pan.Last = now;
+    limit = MaxScroll(g_Pan.Kind);
+    if (g_Pan.Pos < 0 || g_Pan.Pos > limit) {
+        g_Pan.Pos = max(0.0, min(g_Pan.Pos, limit));
+        end = !g_Pan.Finger;
+    }
+    ScrollTo(g_Pan.Kind, (int)(g_Pan.Pos + 0.5));
+    g_Pan.Steps++;
+    if (end) {
+        PanStop();
+    }
+}
+
+/* a finger on a page; everything but moving it is left to Windows */
+static BOOL PanGesture(int Kind, LPARAM Lp)
+{
+    GESTUREINFO g;
+
+    memset(&g, 0, sizeof(g));
+    g.cbSize = sizeof(g);
+    if (!GetGestureInfo((HGESTUREINFO)Lp, &g) || g.dwID != GID_PAN) {
+        return FALSE;
+    }
+    if (g.dwFlags & GF_BEGIN) {
+        PanStart(Kind, g.ptsLocation.y);
+        PanMove(g.ptsLocation.y);
+    } else if (g_Pan.Kind == Kind && g_Pan.Finger) {
+        if ((g.dwFlags & GF_INERTIA) == 0) {
+            PanMove(g.ptsLocation.y);
+        }
+        if (g.dwFlags & (GF_INERTIA | GF_END)) {
+            PanRelease();
+        }
+    }
+    CloseGestureInfoHandle((HGESTUREINFO)Lp);
+    return TRUE;
+}
+
+/* where the finger was and when: Windows puts several places into one message if the program is slow */
+static void PanWay(const MSG *M)
+{
+    POINTER_INFO h[16];
+    UINT32       n = M->message == WM_POINTERUPDATE ? ARRAYSIZE(h) : 1;
+    int          i, k;
+
+    g_FingerTime = PanTime();
+    if (M->message == WM_POINTERDOWN) {
+        g_Pan.Ways = 0;
+    }
+    if (!GetPointerInfoHistory(GET_POINTERID_WPARAM(M->wParam), &n, h) || n == 0 || h[0].PerformanceCount == 0) {
+        return;
+    }
+    g_FingerTime = ToUs((LONGLONG)h[0].PerformanceCount);
+    if (M->message == WM_POINTERUP) {
+        return;                         /* the same place as before, only later */
+    }
+    for (i = (int)min(n, ARRAYSIZE(h)) - 1; i >= 0; i--) {      /* the newest one comes first */
+        for (k = ARRAYSIZE(g_Pan.Way) - 1; k > 0; k--) {
+            g_Pan.Way[k] = g_Pan.Way[k - 1];
+        }
+        g_Pan.Way[0].T = ToUs((LONGLONG)h[i].PerformanceCount);
+        g_Pan.Way[0].Y = h[i].ptPixelLocation.y;
+        g_Pan.Ways = min(g_Pan.Ways + 1, (int)ARRAYSIZE(g_Pan.Way));
+    }
+}
+
+/* messages of the program's queue; TRUE: this one is done */
+static BOOL PanFilter(const MSG *M)
+{
+    if ((M->message == WM_POINTERDOWN || M->message == WM_POINTERUPDATE || M->message == WM_POINTERUP) && IS_POINTER_PRIMARY_WPARAM(M->wParam)) {
+        PanWay(M);
+    }
+    if (M->message == WM_POINTERUP) {
+        g_Fingers = max(0, g_Fingers - 1);
+    } else if (M->message == WM_POINTERDOWN) {
+        g_Fingers = IS_POINTER_PRIMARY_WPARAM(M->wParam) ? 1 : g_Fingers + 1;
+        g_Pan.Down = (short)HIWORD(M->lParam);
+        g_NoTap = g_Pan.Kind >= 0 && !g_Pan.Finger;
+        if (g_NoTap) {
+            PanStop();
+        }
+    } else if (g_NoTap && (M->message == WM_LBUTTONDOWN || M->message == WM_LBUTTONUP || M->message == WM_LBUTTONDBLCLK) &&
+               ((ULONG)GetMessageExtraInfo() & 0xFFFFFF80) == 0xFF515780) {     /* made from a finger's tap */
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void OnVScroll(int Kind, int Code)
 {
     SCROLLINFO si;
     RECT       rc;
     int        pos = g_Scroll[Kind];
 
-    GetClientRect(W, &rc);
+    GetClientRect(g_View[Kind], &rc);
     switch (Code) {
     case SB_LINEUP: pos -= S(40); break;
     case SB_LINEDOWN: pos += S(40); break;
@@ -4307,17 +4773,85 @@ static void OnVScroll(HWND W, int Kind, int Code)
         memset(&si, 0, sizeof(si));
         si.cbSize = sizeof(si);
         si.fMask = SIF_TRACKPOS;
-        if (GetScrollInfo(W, SB_VERT, &si)) {
+        if (GetScrollInfo(g_View[Kind], SB_VERT, &si)) {
             pos = si.nTrackPos;
         }
         break;
     default:
         return;
     }
-    ScrollTo(W, Kind, pos);
+    if (g_Pan.Kind >= 0) {
+        PanStop();
+    }
+    ScrollTo(Kind, pos);
 }
 
-static LRESULT CALLBACK PageProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
+/* R: in the coordinates of the sheet */
+static void PaintPart(HDC Dc, int Kind, const RECT *R)
+{
+    Fill(Dc, R->left, R->top, R->right, R->bottom, Kind == 2 ? COL_CARD : COL_BG);
+    if (Kind == 0) {
+        PaintOverview(Dc, R);
+    } else if (Kind == 1) {
+        PaintSettings(Dc, R);
+    } else {
+        PaintReport(Dc, R);
+    }
+}
+
+/* only what Windows asks for, in one go */
+static void PaintSheet(HWND W, int Kind)
+{
+    PAINTSTRUCT ps;
+    HDC         dc = BeginPaint(W, &ps), mdc;
+    RECT        r = ps.rcPaint;
+    HBITMAP     bmp;
+    HGDIOBJ     old;
+
+    g_Back.When = 0;                    /* something has changed */
+
+    if (dc != NULL && r.right > r.left && r.bottom > r.top) {
+        mdc = CreateCompatibleDC(dc);
+        bmp = CreateCompatibleBitmap(dc, r.right - r.left, r.bottom - r.top);
+        if (mdc != NULL && bmp != NULL) {
+            old = SelectObject(mdc, bmp);
+            SetViewportOrgEx(mdc, -r.left, -r.top, NULL);
+            PaintPart(mdc, Kind, &r);
+            SetViewportOrgEx(mdc, 0, 0, NULL);
+            BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mdc, 0, 0, SRCCOPY);
+            SelectObject(mdc, old);
+        }
+        if (bmp != NULL) {
+            DeleteObject(bmp);
+        }
+        if (mdc != NULL) {
+            DeleteDC(mdc);
+        }
+    }
+    EndPaint(W, &ps);
+}
+
+/* a slider was moved */
+static void OnSlider(HWND H, WORD Code)
+{
+    BOOL done = (Code == TB_ENDTRACK || Code == TB_THUMBPOSITION);
+
+    if (g_Loading) {
+        return;
+    }
+    if (H == g_Bright && done) {
+        (void)SetValue(&GUID_T550_KEYS, T550_KEY_KEYS_BRIGHTNESS, (LONG)SendMessageW(g_Bright, TBM_GETPOS, 0, 0));
+    } else if (H == g_OcKhz || H == g_OcUv) {
+        OcLabels();                     /* live value while dragging */
+        if (done && H == g_OcUv) {
+            (void)SetCpu(T550_KEY_PLAT_OC_UV, OcUvAt(SendMessageW(g_OcUv, TBM_GETPOS, 0, 0)));
+        } else if (done && SendMessageW(g_OcOn, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            (void)SetCpu(T550_KEY_PLAT_OC_KHZ, OcKhzAt(SendMessageW(g_OcKhz, TBM_GETPOS, 0, 0)));
+        }
+    }
+}
+
+static LRESULT CALLBACK SheetProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
 {
     int kind = (int)GetWindowLongPtrW(W, GWLP_USERDATA);
 
@@ -4329,58 +4863,8 @@ static LRESULT CALLBACK PageProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
     case WM_ERASEBKGND:
         return 1;
 
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC         dc = BeginPaint(W, &ps), mdc;
-        RECT        rc;
-        HBITMAP     bmp;
-        HGDIOBJ     old;
-
-        GetClientRect(W, &rc);
-        if (rc.right > 0 && rc.bottom > 0) {
-            mdc = CreateCompatibleDC(dc);
-            bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-            old = SelectObject(mdc, bmp);
-            if (kind == 0) {
-                PaintOverview(mdc, rc.right, rc.bottom);
-            } else if (kind == 1) {
-                PaintSettings(mdc, rc.right, rc.bottom);
-            } else {
-                Fill(mdc, 0, 0, rc.right, rc.bottom, COL_BG);
-            }
-            BitBlt(dc, 0, 0, rc.right, rc.bottom, mdc, 0, 0, SRCCOPY);
-            SelectObject(mdc, old);
-            DeleteObject(bmp);
-            DeleteDC(mdc);
-        }
-        EndPaint(W, &ps);
-        return 0;
-    }
-
-    case WM_SIZE:
-        if (kind == 0) {
-            LayoutOverview(LOWORD(Lp));
-            UpdateScroll(W, 0);
-        } else if (kind == 1) {
-            LayoutSettings();
-            UpdateScroll(W, 1);
-            LayoutSettings();
-        } else {
-            LayoutReport();
-        }
-        InvalidateRect(W, NULL, FALSE);
-        return 0;
-
-    case WM_VSCROLL:
-        if (kind != 2) {
-            OnVScroll(W, kind, LOWORD(Wp));
-        }
-        return 0;
-
-    case WM_MOUSEWHEEL:
-        if (kind != 2) {
-            ScrollTo(W, kind, g_Scroll[kind] - GET_WHEEL_DELTA_WPARAM(Wp) * S(48) / WHEEL_DELTA);
-        }
+    case WM_PAINT:
+        PaintSheet(W, kind);
         return 0;
 
     case WM_COMMAND:
@@ -4388,42 +4872,108 @@ static LRESULT CALLBACK PageProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
         return 0;
 
     case WM_HSCROLL:
-        if (!g_Loading) {
-            WORD code = LOWORD(Wp);
-            BOOL done = (code == TB_ENDTRACK || code == TB_THUMBPOSITION);
+        OnSlider((HWND)Lp, LOWORD(Wp));
+        return 0;
 
-            if ((HWND)Lp == g_Bright && done) {
-                (void)SetValue(&GUID_T550_KEYS, T550_KEY_KEYS_BRIGHTNESS,
-                               (LONG)SendMessageW(g_Bright, TBM_GETPOS, 0, 0));
-            } else if ((HWND)Lp == g_OcKhz || (HWND)Lp == g_OcUv) {
-                OcLabels();         /* live value while dragging */
-                if (done && (HWND)Lp == g_OcUv) {
-                    (void)SetCpu(T550_KEY_PLAT_OC_UV, OcUvAt(SendMessageW(g_OcUv, TBM_GETPOS, 0, 0)));
-                } else if (done && SendMessageW(g_OcOn, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-                    (void)SetCpu(T550_KEY_PLAT_OC_KHZ,
-                                 OcKhzAt(SendMessageW(g_OcKhz, TBM_GETPOS, 0, 0)));
-                }
-            }
+    case WM_MOUSEWHEEL:
+        return SendMessageW(GetParent(W), Msg, Wp, Lp);
+
+    case WM_GESTURENOTIFY: {            /* up and down with one finger, for every control on the sheet; the glide is ours */
+        LRESULT       r = DefWindowProcW(W, Msg, Wp, Lp);
+        GESTURECONFIG c = {GID_PAN, GC_PAN | GC_PAN_WITH_SINGLE_FINGER_VERTICALLY | GC_PAN_WITH_GUTTER,
+                           GC_PAN_WITH_SINGLE_FINGER_HORIZONTALLY | GC_PAN_WITH_INERTIA};
+
+        SetGestureConfig(((const GESTURENOTIFYSTRUCT *)Lp)->hwndTarget, 0, 1, &c, sizeof(c));
+        return r;
+    }
+
+    case WM_GESTURE:
+        if (PanGesture(kind, Lp)) {
+            return 0;
+        }
+        break;
+
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+        SetTextColor((HDC)Wp, (HWND)Lp != g_OcWarn ? COL_TEXT :
+                              g_OcCrashOff && SendMessageW(g_OcOn, BM_GETCHECK, 0, 0) != BST_CHECKED ? COL_BAD : COL_WARN);
+        SetBkColor((HDC)Wp, COL_CARD);
+        return (LRESULT)g_BrCard;
+    }
+    return DefWindowProcW(W, Msg, Wp, Lp);
+}
+
+/* 0, 1 and 2: a window with a scroll bar and the sheet of that page; 3: the report's page with its buttons */
+static LRESULT CALLBACK PageProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
+{
+    int kind = (int)GetWindowLongPtrW(W, GWLP_USERDATA);
+
+    switch (Msg) {
+    case WM_NCCREATE:
+        SetWindowLongPtrW(W, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW *)Lp)->lpCreateParams);
+        break;
+
+    case WM_CREATE:
+        if (kind < 3) {
+            g_View[kind] = W;
+            g_Sheet[kind] = CreateWindowExW(WS_EX_CONTROLPARENT, L"T550Sheet", NULL, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 10, 10,
+                                            W, NULL, g_Inst, (LPVOID)(INT_PTR)kind);
         }
         return 0;
 
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN: {
-        HDC cdc = (HDC)Wp;
+    case WM_ERASEBKGND:
+        return 1;
 
-        if ((HWND)Lp == g_OcWarn) {
-            SetTextColor(cdc, (g_OcCrashOff && SendMessageW(g_OcOn, BM_GETCHECK, 0, 0) != BST_CHECKED) ? COL_BAD
-                                                                                                    : COL_WARN);
-        } else {
-            SetTextColor(cdc, COL_TEXT);
-        }
-        if (kind == 1 || (HWND)Lp == g_Edit) {
-            SetBkColor(cdc, COL_CARD);
-            return (LRESULT)g_BrCard;
-        }
-        SetBkColor(cdc, COL_BG);
-        return (LRESULT)g_BrBg;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC         dc = BeginPaint(W, &ps);
+
+        Fill(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom, COL_BG);
+        EndPaint(W, &ps);
+        return 0;
     }
+
+    case WM_SIZE:
+        if (kind == 3) {
+            LayoutReport();
+            InvalidateRect(W, NULL, FALSE);
+            return 0;
+        }
+        if (kind == 0) {
+            LayoutOverview(LOWORD(Lp));
+        } else if (kind == 1) {
+            LayoutSettings();
+        } else {
+            LayoutReportText();
+        }
+        SizeSheet(kind);
+        InvalidateRect(g_Sheet[kind], NULL, FALSE);
+        return 0;
+
+    case WM_VSCROLL:
+        if (kind < 3) {
+            OnVScroll(kind, LOWORD(Wp));
+        }
+        return 0;
+
+    case WM_MOUSEWHEEL:
+        if (kind < 3) {
+            if (g_Pan.Kind >= 0) {
+                PanStop();
+            }
+            ScrollTo(kind, g_Scroll[kind] - GET_WHEEL_DELTA_WPARAM(Wp) * S(48) / WHEEL_DELTA);
+        }
+        return 0;
+
+    case WM_COMMAND:
+        OnCommand(LOWORD(Wp), HIWORD(Wp));
+        return 0;
+
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+        SetTextColor((HDC)Wp, COL_TEXT);
+        SetBkColor((HDC)Wp, COL_BG);
+        return (LRESULT)g_BrBg;
     }
     return DefWindowProcW(W, Msg, Wp, Lp);
 }
@@ -4447,9 +4997,9 @@ static LRESULT CALLBACK MainProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
         for (i = 0; i < 3; i++) {
             g_Page[i] = CreateWindowExW(WS_EX_CONTROLPARENT, L"T550Page", NULL,
                                         WS_CHILD | WS_CLIPCHILDREN | (i != 2 ? WS_VSCROLL : 0), 0, 0, 10, 10, W,
-                                        (HMENU)(INT_PTR)(200 + i), g_Inst, (LPVOID)(INT_PTR)i);
+                                        (HMENU)(INT_PTR)(200 + i), g_Inst, (LPVOID)(INT_PTR)(i == 2 ? 3 : i));
         }
-        CreateSettings(g_Page[1]);
+        CreateSettings(g_Sheet[1]);
         CreateReportPage(g_Page[2]);
         LoadSettings();
         ReadSysInfo();
@@ -4505,9 +5055,14 @@ static LRESULT CALLBACK MainProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
     }
 
     case WM_TIMER:
-        if (Wp == IDT_REFRESH && !g_Testing) {      /* it would write the report anew, without the tests' results */
+        /* not while the tests run: it would write the report anew, without their results; not while a page moves: it takes time */
+        if (Wp == IDT_REFRESH && !g_Testing && g_Pan.Kind < 0) {
             RefreshAll(FALSE);
         }
+        return 0;
+
+    case WM_T550_STEP:
+        PanStep();
         return 0;
 
     case WM_GETMINMAXINFO:
@@ -5278,6 +5833,9 @@ int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, PWSTR Cmd, int Show)
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wc.lpszClassName = L"T550Page";
     RegisterClassExW(&wc);
+    wc.lpfnWndProc = SheetProc;
+    wc.lpszClassName = L"T550Sheet";
+    RegisterClassExW(&wc);
 
     wc.lpfnWndProc = MainProc;
     wc.hIcon = (HICON)LoadImageW(Inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
@@ -5301,6 +5859,9 @@ int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, PWSTR Cmd, int Show)
     }
     UpdateWindow(w);
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (PanFilter(&msg)) {
+            continue;
+        }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_F5) {
             RefreshAll(TRUE);
             continue;

@@ -438,7 +438,7 @@ int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, LPWSTR Line, int Show)
     r.left = r.top = 0;
     r.right = r.bottom = side;
     AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-    w = CreateWindowW(L"T550Cube", L"T550 3D test", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, Inst, NULL);
+    w = CreateWindowW(L"T550Cube", limit > 0 ? L"3D test for the T550 report: closes by itself" : L"T550 3D test", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, Inst, NULL);
     ShowWindow(w, Show ? Show : SW_SHOWNORMAL);
     Shape();
     if (wcsstr(Line, L"/9") ? !Old(w) : !Device(w) || !Things()) {
@@ -471,7 +471,9 @@ int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, LPWSTR Line, int Show)
         }
         if (now - last >= 1.0) {
             swprintf(t, ARRAYSIZE(t), L"%.1f pictures/s - %ls (" KIND L")", (double)n / (now - last), g_Who);
-            SetWindowTextW(w, t);
+            if (limit == 0) {
+                SetWindowTextW(w, t);
+            }
             n = 0;
             last = now;
         }

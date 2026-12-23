@@ -772,6 +772,20 @@ static UCHAR *At(const UM_RESOURCE *R, UINT Sub)
     return R->Surf[Sub].Mem ? R->Surf[Sub].Mem : R->Map + R->Surf[Sub].Offset;
 }
 
+/* only for the report */
+BOOL UmPeek(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, UM_SEE *See, PVOID Context)
+{
+    D3DDDI_LOCKFLAGS f;
+
+    f.Value = 0;
+    f.ReadOnly = 1;
+    if (!R || R->Far || Sub >= R->Count || R->Bits != 32 || FAILED(Map(D, R, f)))
+        return FALSE;
+    See(Context, At(R, Sub), &R->Surf[Sub]);
+    Unmap(D, R);
+    return TRUE;
+}
+
 static HRESULT APIENTRY Lock(HANDLE Device, D3DDDIARG_LOCK *A)
 {
     UM_DEVICE *d = Device;
