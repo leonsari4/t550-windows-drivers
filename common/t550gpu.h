@@ -80,7 +80,7 @@ typedef struct _T550_CMD_ITEM_DATA {    /* DATA and CODE; followed by Bytes byte
 } T550_CMD_ITEM_DATA;
 
 #define T550_STREAMS        16
-#define T550_LINKS          10
+#define T550_LINKS          12
 #define T550_TEXTURES       16
 #define T550_LEVELS         13
 #define T550_CONSTS         512         /* groups of 4 numbers, both programs together */
@@ -97,6 +97,8 @@ typedef struct _T550_STREAM {           /* one input of the vertex program */
 typedef struct _T550_LINK {             /* values that go from the corners to the pixels, in the pixel program's order */
     unsigned char Reg, Mask, Flat, Pad;
 } T550_LINK;
+#define T550_LINK_FLAT      1           /* Flat: the first corner's value for every pixel */
+#define T550_LINK_SPRITE    2           /* for points: 0..1 across the point, 0, 1 */
 
 typedef struct _T550_TEXTURE {
     unsigned int Unit, Index;           /* Index: in the allocation list */
@@ -116,7 +118,13 @@ typedef struct _T550_TARGET {           /* another picture that the same job dra
 } T550_TARGET;
 #define T550_TARGETS        4           /* most pictures of a job, with the first one */
 
-typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTURE, then More times T550_TARGET */
+/* Shape: how triangles are drawn, and the number of clip planes */
+#define T550_SHAPE_LINES    1
+#define T550_SHAPE_POINTS   2
+#define T550_SHAPE_PLANES(n) ((n) << 4)
+#define T550_PLANES         6
+
+typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTURE, More times T550_TARGET, then 4 numbers for every clip plane */
     T550_CMD Head;
     unsigned int   Prim;                /* D3DPRIMITIVETYPE */
     unsigned int   Count;               /* corners or indices */
@@ -130,7 +138,8 @@ typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTU
     T550_BOX       Clip;
     T550_BOX       Solid;               /* a part of Clip where every pixel gets a new colour, whatever was there; empty = none is known */
     /* words of the chip without any address; the kernel part lets only harmless bits through */
-    unsigned int   RenderControl, AlphaRef, SuMode, Blend, BlendControl, BlendColor[4], PolyOffset[2], PointSize;
+    unsigned int   RenderControl, AlphaRef, SuMode, Blend, BlendControl, BlendColor[4], PolyOffset[2];
+    unsigned int   PointSize;           /* in 1/16 pixel; with PointReg: the smallest one, and << 16 the largest */
     unsigned int   View[6];             /* x, y, z: offset and factor (floating point) */
     /*
      * The depth buffer, as large as the target or larger; ZFormat 0 = none. A job that neither tests nor writes it names
@@ -141,7 +150,7 @@ typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTU
     /* the programs */
     unsigned char  Position, PointReg, Color;
     unsigned char  More;                /* pictures after the first one */
-    unsigned char  Streams, Links, Textures, Pad;
+    unsigned char  Streams, Links, Textures, Shape;
     T550_STREAM    Stream[T550_STREAMS];
     T550_LINK      Link[T550_LINKS];
 } T550_CMD_DRAW_DATA;

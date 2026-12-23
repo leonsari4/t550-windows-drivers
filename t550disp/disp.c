@@ -154,12 +154,7 @@ VOID LiveReport(SCREEN *s, NTSTATUS Status)
     ZwClose(k);
 }
 
-/*
- * Windows refuses a full driver without UserModeDriverName (the Direct3D part, t550um.dll in System32); normal PC
- * programs (x86) get t550um32.dll in SysWOW64. For the display-only mode the entries go again, so that nothing looks for
- * these files.
- */
-/* what programs are told about the graphics chip; without this Windows calls it "Software Adapter" */
+/* what programs like dxdiag are told about the graphics chip (the name of the device comes from the .inf file) */
 static VOID NameChip(HANDLE K)
 {
     static const struct {
@@ -179,6 +174,11 @@ static VOID NameChip(HANDLE K)
     }
 }
 
+/*
+ * Windows refuses a full driver without UserModeDriverName (the Direct3D part, t550um.dll in System32); normal PC
+ * programs (x86) get t550um32.dll in SysWOW64. For the display-only mode the entries go again, so that nothing looks for
+ * these files.
+ */
 VOID NameUserDriver(SCREEN *s, BOOLEAN Full)
 {
     static const WCHAR name[] = L"t550um.dll\0", name32[] = L"t550um32.dll\0";        /* lists of strings: two zeros at the end */

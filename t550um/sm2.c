@@ -69,7 +69,8 @@ typedef struct _TR {
     USE         Use[MAX_INS];           /* of I, as long as Known says so (UseOf) */
     unsigned char Known[MAX_INS];
     /* where Direct3D's registers live: first number of the group of four, NOWHERE = not yet */
-    unsigned short Temp[32], In[16], Tex[8], Out[16], Addr, Pred;
+    unsigned short Temp[32], In[16], Tex[8], Out[16], Addr, Pred, FogIn;
+    U32         Fog;                    /* SH_FOG_* */
     U32         Next;                   /* next free group */
     U32         Scratch, ScratchTop;    /* numbers for one instruction, and the most ever used */
     U32         ScratchBase;
@@ -726,9 +727,12 @@ static void Declare(TR *t)
                     if (op == 65) {
                         m = 7;
                     } else if (op == 66) {          /* texld: two or three coordinates, and w if it is used */
-                        const U32 q = INDEX(t->T[at + len]);
+                        const U32 q = INDEX(t->T[at + len]), want = (q < 16 && p->SamplerKind[q] == 2 ? 3 : 7) | ((t->T[at] >> 16 & 0xFF) != 0 ? 8 : 0);
 
-                        m = (q < 16 && p->SamplerKind[q] == 2 ? 3 : 7) | ((t->T[at] >> 16 & 0xFF) != 0 ? 8 : 0);
+                        for (c = 0; c < 4; c++) {
+                            if (want >> c & 1)
+                                m |= 1u << (s >> (16 + 2 * c) & 3);
+                        }
                     } else {
                         for (c = 0; c < 4; c++)
                             m |= 1u << (s >> (16 + 2 * c) & 3);
@@ -782,6 +786,23 @@ static void Declare(TR *t)
             if (!(m >> c & 1))
                 continue;
             i = Put(t, I_BARY, r + c);
+            i->N = 2;
+            i->S[0].File = F_INT;
+            i->S[0].Num = (unsigned short)p->LinkSize++;
+            i->S[1] = Reg(0);
+        }
+    }
+    if (t->Fog) {                       /* fog: its strength, or depth and distance */
+        const U32 link = t->Fog == SH_FOG_CORNER ? SH_LINK_FOG : SH_LINK_PLACE, m = link == SH_LINK_FOG ? 1 : t->Fog & SH_FOG_W ? 8 : 12, r = Group(t, &t->FogIn);
+
+        p->Link[link] = (unsigned char)p->LinkSize;
+        p->LinkMask[link] = (unsigned char)m;
+        for (k = 0; k < 4; k++) {
+            INS *i;
+
+            if (!(m >> k & 1))
+                continue;
+            i = Put(t, I_BARY, r + k);
             i->N = 2;
             i->S[0].File = F_INT;
             i->S[0].Num = (unsigned short)p->LinkSize++;
@@ -2189,9 +2210,56 @@ static unsigned char Final(U32 Num)     /* after Pack */
     return (unsigned char)(Num == NOWHERE ? SH_NONE : Num);
 }
 
-int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
+/* a constant that the driver itself fills in */
+static SRC Own(TR *t, U32 N, U32 C)
+{
+    SRC s = {0, F_CONST, 0, 0};
+
+    s.Num = (unsigned short)(4 * ConstOf(t, N) + C);
+    return s;
+}
+
+/* pixel programs before model 3: the chip has no fog of its own, so it is mixed in at the end */
+static void MixFog(TR *t)
+{
+    const U32 c = t->Out[0];
+    SRC f, d;
+    U32 k;
+
+    if (c == NOWHERE)
+        return;
+    t->Scratch = 0;
+    if (t->Fog == SH_FOG_CORNER) {
+        f = Reg(Some(t, 1));
+        Two(t, I_MAX, f.Num, Reg(t->FogIn), Reg(t->FogIn))->Sat = 1;
+    } else {
+        d = Reg(t->FogIn + 3);
+        if (!(t->Fog & SH_FOG_W))
+            d = Tmp2(t, I_MUL, Reg(t->FogIn + 2), Tmp1(t, I_RCP, d));
+        f = Reg(Some(t, 1));
+        if ((t->Fog & SH_FOG_KIND) == SH_FOG_LINEAR) {
+            Mad(t, f.Num, d, Own(t, SH_FOG_NUM, 0), Own(t, SH_FOG_NUM, 1))->Sat = 1;
+        } else {                        /* 2 to the power of -(d * n), or of -(d * n)^2 */
+            d = Tmp2(t, I_MUL, d, Own(t, SH_FOG_NUM, 0));
+            if ((t->Fog & SH_FOG_KIND) == SH_FOG_EXP2)
+                d = Tmp2(t, I_MUL, d, d);
+            d = Tmp1(t, I_EXP2, Tmp1(t, I_ABSNEG, Neg(d)));
+            Two(t, I_MAX, f.Num, d, d)->Sat = 1;
+        }
+    }
+    for (k = 0; k < 3; k++) {
+        const SRC own = Own(t, SH_FOG_COLOR, k);
+        const U32 v = Some(t, 1);
+
+        Two(t, I_MAX, v, Reg(c + k), Reg(c + k))->Sat = 1;
+        Mad(t, c + k, Tmp2(t, I_ADD, Reg(v), Neg(own)), f, own);
+    }
+}
+
+int ShTranslate(const unsigned int *Tokens, unsigned int Words, const SH_STATE *State, SH_PROGRAM *Out)
 {
     static TR work;                     /* big; callers take turns */
+    static U32 newer[6000];
     TR *t = &work;
     U32 at, k, top, deep = 0;
 
@@ -2200,6 +2268,14 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
     t->T = Tokens;
     t->Words = Words;
     t->P = Out;
+    if (Words >= 2 && ((Tokens[0] & 0xFFFFFF00u) == 0xFFFE0100u || (Tokens[0] & 0xFFFFFF00u) == 0xFFFF0100u)) {
+        const int e = ShUpgrade(Tokens, Words, State, newer, sizeof(newer) / sizeof(newer[0]), &Words);
+
+        if (e != SH_OK)
+            return e;
+        t->T = Tokens = newer;
+        t->Words = Words;
+    }
     if (Words < 2 || ((Tokens[0] & 0xFFFFFF00u) != 0xFFFE0200u && (Tokens[0] & 0xFFFFFF00u) != 0xFFFF0200u))
         return SH_BAD;
     t->Pixel = Tokens[0] >> 16 == 0xFFFF;
@@ -2218,7 +2294,8 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
     for (k = 0; k < 4; k++)
         Out->Color[k] = SH_NONE;
     Out->Position = Out->PointSize = Out->Depth = SH_NONE;
-    t->Addr = t->Pred = t->Act = NOWHERE;
+    t->Addr = t->Pred = t->Act = t->FogIn = NOWHERE;
+    t->Fog = State && t->Pixel ? State->Fog : SH_FOG_NONE;
     Declare(t);
     if (t->Err)
         return t->Err;
@@ -2284,6 +2361,14 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
     }
     if (t->Deep != 0)
         Fail(t, SH_BAD);
+    if (t->Fog)
+        MixFog(t);
+    for (k = 1; k < 6 && !t->Pixel; k++) {      /* colours and fog reach the pixels only as 0..1 */
+        if ((k == 1 || k > 3) && t->Out[k] != NOWHERE) {
+            for (at = 0; at < (k == 1 ? 1u : 4u); at++)
+                Two(t, I_MAX, t->Out[k] + at, Reg(t->Out[k] + at), Reg(t->Out[k] + at))->Sat = 1;
+        }
+    }
     if (t->Err)
         return t->Err;
     Put(t, I_END, SH_NONE)->N = 0;
@@ -2302,6 +2387,7 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
         for (k = 0; k < 2; k++)
             Out->Link[SH_LINK_COL(k)] = Final(t->Out[4 + k]);
         Out->Link[SH_LINK_FOG] = Final(t->Out[1]);
+        Out->Link[SH_LINK_PLACE] = Out->Position;
     }
     Finish(t);
     /* results and inputs count as used registers too */

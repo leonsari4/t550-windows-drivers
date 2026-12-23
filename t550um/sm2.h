@@ -1,5 +1,5 @@
 /*
- * sm2.h - translates the small programs of Direct3D (shader model 2.0 and 2.x) into programs for the Adreno 306
+ * sm2.h - translates the small programs of Direct3D (shader model 1 and 2) into programs for the Adreno 306
  *
  * Plain C without Windows headers: the same file runs on the PC, where every translated program is compared with
  * the original (scratch chk/sm2test).
@@ -24,7 +24,8 @@
 #define SH_LINK_TEX(n)  (n)             /* 0..7 */
 #define SH_LINK_COL(n)  (8 + (n))       /* 0..1 */
 #define SH_LINK_FOG     10
-#define SH_LINKS        11
+#define SH_LINK_PLACE   11              /* the position itself: for fog that goes by the depth */
+#define SH_LINKS        12
 
 typedef struct _SH_PROGRAM {
     unsigned long long Code[SH_MAX_CODE];
@@ -55,8 +56,31 @@ typedef struct _SH_PROGRAM {
     unsigned char      SamplerKind[16]; /* 2 = flat, 3 = cube, 4 = volume (D3DSTT_*) */
 } SH_PROGRAM;
 
-/* Tokens: the program as Direct3D gives it, Words = its length */
-int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out);
+/* constants of pixel programs that the driver fills in by itself: Direct3D's own end at 223 */
+#define SH_OWN_CONSTS   224
+#define SH_BUMP         224             /* + 2 * stage: its bump matrix 00, 01, 10, 11; the next one: scale and offset of the brightness */
+#define SH_FOG_COLOR    240
+#define SH_FOG_NUM      241             /* linear: how much per unit, and at 0; else x = the density as the program wants it */
+
+/* what a program has to know about the state that it is drawn with; each combination is translated by itself */
+typedef struct _SH_STATE {
+    unsigned int Cube;                  /* bit per texture: pixel programs of model 1 do not say which kind it is */
+    unsigned int Fog;                   /* pixel programs before model 3: SH_FOG_* */
+} SH_STATE;
+
+#define SH_FOG_NONE     0
+#define SH_FOG_CORNER   1               /* the corner program says how much of the colour is left */
+#define SH_FOG_LINEAR   2               /* worked out from the depth */
+#define SH_FOG_EXP      3
+#define SH_FOG_EXP2     4
+#define SH_FOG_KIND     7
+#define SH_FOG_W        8               /* + : from the distance (w) instead */
+
+/* Tokens: the program as Direct3D gives it, Words = its length; State: NULL = nothing special */
+int ShTranslate(const unsigned int *Tokens, unsigned int Words, const SH_STATE *State, SH_PROGRAM *Out);
+
+/* sm1.c: programs of model 1 as model 2. Got: words of the result */
+int ShUpgrade(const unsigned int *Tokens, unsigned int Words, const SH_STATE *State, unsigned int *Out, unsigned int Max, unsigned int *Got);
 
 /*
  * Where on the screen do the corners end up? For small drawings the processor works this out itself: only with the

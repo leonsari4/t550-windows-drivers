@@ -5,7 +5,7 @@
  * There are two builds, for ARM64 and as a normal PC program (x86, t550cube32.exe): both kinds of programs reach the
  * graphics chip through their own part of the driver (t550um.dll, t550um32.dll).
  *
- * t550cube.exe /test LOG SECONDS: runs that long, writes the results into LOG and ends (for the emulator).
+ * t550cube.exe /test SECONDS LOG: runs that long, writes the results into LOG and ends (the report of the app does this).
  */
 #define COBJMACROS
 #define INITGUID
@@ -36,7 +36,6 @@ static ID3D11DepthStencilView *g_Zv;
 static ID3D11Buffer           *g_Consts;
 static UINT                    g_W, g_H;
 static wchar_t                 g_Who[160];
-static BOOL                    g_Chip;
 
 static const char g_Vs[] =
     "float4x4 m; float4x4 r;"
@@ -99,8 +98,9 @@ static BOOL Device(HWND Wnd)
     }
     wcscpy(g_Who, L"?");
     if (SUCCEEDED(ID3D11Device_QueryInterface(g_Dev, &IID_IDXGIDevice, (void **)&xd)) && SUCCEEDED(IDXGIDevice_GetAdapter(xd, &xa)) && SUCCEEDED(IDXGIAdapter_GetDesc(xa, &ad))) {
-        g_Chip = ad.VendorId != 0x1414;         /* Microsoft: the processor draws */
-        swprintf(g_Who, ARRAYSIZE(g_Who), L"%ls, Direct3D level %d.%d", g_Chip ? ad.Description : L"PROCESSOR (no 3D acceleration)", got >> 12, got >> 8 & 15);
+        const BOOL chip = ad.VendorId != 0x1414;        /* Microsoft: the processor draws */
+
+        swprintf(g_Who, ARRAYSIZE(g_Who), L"%ls, Direct3D level %d.%d", chip ? ad.Description : L"PROCESSOR (no 3D acceleration)", got >> 12, got >> 8 & 15);
     }
     return TRUE;
 }
@@ -266,6 +266,16 @@ static HRESULT Picture(double Time)
     return IDXGISwapChain_Present(g_Swap, 1, 0);
 }
 
+static void Tell(const wchar_t *File, const wchar_t *Text)
+{
+    FILE *f = _wfopen(File, L"a");
+
+    if (f) {
+        fprintf(f, "%ls", Text);
+        fclose(f);
+    }
+}
+
 static LRESULT CALLBACK Proc(HWND Wnd, UINT Msg, WPARAM W, LPARAM L)
 {
     if (Msg == WM_DESTROY || (Msg == WM_KEYDOWN && W == VK_ESCAPE)) {
@@ -277,20 +287,23 @@ static LRESULT CALLBACK Proc(HWND Wnd, UINT Msg, WPARAM W, LPARAM L)
 
 int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, LPWSTR Line, int Show)
 {
-    const wchar_t *test = wcsstr(Line, L"/test ");
-    wchar_t        file[MAX_PATH] = L"", t[320];
+    const wchar_t *file = wcsstr(Line, L"/test ");
+    wchar_t        t[320];
     double         limit = 0, freq, now, last = 0, start;
     LARGE_INTEGER  q;
     WNDCLASSW      wc;
     RECT           r;
     HWND           w;
     MSG            m;
-    int            n = 0, total = 0, seconds = 0, side;
+    int            n = 0, total = 0, side;
     HRESULT        hr = S_OK;
 
     (void)Prev;
-    if (test && swscanf(test + 6, L"%259ls %d", file, &seconds) == 2) {
-        limit = seconds;
+    if (file) {
+        wchar_t *end;
+
+        limit = (double)wcstol(file + 6, &end, 10);
+        file = *end == L' ' ? end + 1 : L"";
     }
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = Proc;
@@ -306,7 +319,9 @@ int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, LPWSTR Line, int Show)
     w = CreateWindowW(L"T550Cube", L"T550 3D test", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, Inst, NULL);
     ShowWindow(w, Show ? Show : SW_SHOWNORMAL);
     if (!Device(w) || !Things()) {
-        if (!limit) {
+        if (limit > 0) {
+            Tell(file, L"Direct3D does not start\n");
+        } else {
             MessageBoxW(w, L"Direct3D does not start.", L"T550 3D test", MB_ICONERROR);
         }
         return 1;
@@ -342,12 +357,8 @@ int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, LPWSTR Line, int Show)
         }
     }
     if (limit > 0) {
-        FILE *f = _wfopen(file, L"a");
-
-        if (f) {
-            fprintf(f, "=== 3D test: %ls, chip %d, %d pictures in %.1f s, last result %08lx\n", g_Who, g_Chip, total, now - start, (unsigned long)hr);
-            fclose(f);
-        }
+        swprintf(t, ARRAYSIZE(t), L"%.1f pictures/s, %ls, last result %08lx\n", (double)total / max(now - start, 0.001), g_Who, (unsigned long)hr);
+        Tell(file, t);
     } else if (FAILED(hr)) {
         swprintf(t, ARRAYSIZE(t), L"The graphics driver has stopped (0x%08lx).", (unsigned long)hr);
         MessageBoxW(w, t, L"T550 3D test", MB_ICONERROR);

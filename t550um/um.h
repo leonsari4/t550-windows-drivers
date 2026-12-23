@@ -7,6 +7,7 @@
 typedef struct _UM_ADAPTER {
     HANDLE Runtime;
     UINT   Level;                       /* highest feature level that may be offered: 0x9100 or 0x9300 */
+    BOOL   Old;                         /* Direct3D 9 itself asks (or an older one), not the level 9 layer of Direct3D 11 */
 } UM_ADAPTER;
 
 typedef struct _UM_SURFACE {            /* one picture: a mip level or a side of a cube */
@@ -45,7 +46,11 @@ typedef struct _UM_SHADER {             /* a translated program (sm2.h without t
     struct { USHORT From; UINT Num[4]; } *Const;
     unsigned long long *Code;
     SH_PLACE           Place;           /* vertex program: how the processor works out the position */
-    UINT              *Tokens;          /* the program as it came, for that */
+    UINT              *Tokens;          /* the program as it came, for that and for its variants */
+    UINT               Bytes, Model;    /* of Tokens; shader model 1, 2 */
+    BOOL               Own;             /* reads constants that this driver fills in (SH_OWN_CONSTS) */
+    SH_STATE           State;           /* what it was translated for */
+    struct _UM_SHADER *Next;            /* pixel program: the same for another state */
     /* where it is in the buffer that is being filled, if Buffer says so */
     UINT               Buffer, Item, ConstBuffer, ConstItem, ConstSerial;
 } UM_SHADER;
@@ -80,6 +85,8 @@ typedef struct _UM_DEVICE {
     UINT                      OtherSub[T550_TARGETS - 1];
     D3DDDIARG_VIEWPORTINFO    View;
     FLOAT                     MinZ, MaxZ;
+    BOOL                      Wide;             /* a perspective projection: fog goes by the distance (w) */
+    FLOAT                     Plane[T550_PLANES][4];
     RECT                      Scissor;
     UINT                      Rs[256];          /* D3DDDIRS_* */
     UINT                      Tss[16][36];      /* D3DDDITSS_* */

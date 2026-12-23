@@ -2073,6 +2073,67 @@ static void CopyReport(void)
     MessageBoxW(g_Wnd, L"The report is in the clipboard.", L"T550 Drivers", MB_ICONINFORMATION);
 }
 
+/* the 3D test for three seconds: what does Direct3D give this kind of program, and how fast is it? */
+static void Ap3DTest(const wchar_t *Exe, const char *What)
+{
+    wchar_t             dir[MAX_PATH], log[MAX_PATH + 32], cmd[3 * MAX_PATH], *slash;
+    char                b[400];
+    STARTUPINFOW        si;
+    PROCESS_INFORMATION pi;
+    HANDLE              f;
+    DWORD               n = GetModuleFileNameW(NULL, dir, MAX_PATH), got = 0, code = 0;
+    ULONGLONG           end;
+
+    if (n == 0 || n >= MAX_PATH || (slash = wcsrchr(dir, L'\\')) == NULL || GetTempPathW(MAX_PATH, log) == 0) {
+        return;
+    }
+    *slash = 0;
+    wcscat_s(log, ARRAYSIZE(log), L"t550cube.txt");
+    (void)DeleteFileW(log);
+    swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\\%s\" /test 3 %s", dir, Exe, log);
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        Ap("3D test %s: did not start (error %lu)\r\n", What, GetLastError());
+        return;
+    }
+    end = GetTickCount64() + 20000;
+    while (GetTickCount64() < end && MsgWaitForMultipleObjects(1, &pi.hProcess, FALSE, 1000, QS_ALLINPUT) != WAIT_OBJECT_0) {
+        MSG m;
+
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {      /* the window is switched off, but it goes on drawing itself */
+            if (m.message == WM_QUIT) {
+                PostQuitMessage((int)m.wParam);
+                end = 0;
+                break;
+            }
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    if (WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0) {
+        (void)TerminateProcess(pi.hProcess, 0x7550DEAD);
+        (void)WaitForSingleObject(pi.hProcess, 2000);
+    }
+    (void)GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    f = CreateFileW(log, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        (void)ReadFile(f, b, sizeof(b) - 1, &got, NULL);
+        CloseHandle(f);
+        (void)DeleteFileW(log);
+    }
+    while (got > 0 && (b[got - 1] == '\n' || b[got - 1] == '\r')) {
+        got--;
+    }
+    b[got] = 0;
+    Ap("3D test %s: %s%s", What, got ? b : code == 0x7550DEAD ? "did not end" : "no result", code != 0 ? "" : "\r\n");
+    if (code != 0) {
+        Ap(", exit code %08lx\r\n", code);
+    }
+}
+
 static void SaveReport(void)
 {
     wchar_t    dir[MAX_PATH], path[MAX_PATH + 64], msg[MAX_PATH + 128];
@@ -2082,6 +2143,16 @@ static void SaveReport(void)
     BOOL       ok;
 
     BuildReport();
+    if (DispGet(L"FullOn", TRUE)) {     /* after everything else, so that the numbers above are the desktop's */
+        HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
+
+        EnableWindow(g_Wnd, FALSE);
+        Ap3DTest(L"t550cube.exe", "(ARM64)    ");
+        Ap3DTest(L"t550cube32.exe", "(PC program)");
+        EnableWindow(g_Wnd, TRUE);
+        SetForegroundWindow(g_Wnd);
+        SetCursor(old);
+    }
     if (FAILED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, dir))) {
         MessageBoxW(g_Wnd, L"The desktop folder was not found.", L"T550 Drivers", MB_ICONWARNING);
         return;

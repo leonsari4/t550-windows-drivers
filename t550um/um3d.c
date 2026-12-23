@@ -30,6 +30,7 @@ typedef struct _PLAN {                  /* a drawing job before it goes into the
     UM_SHADER         *Vs, *Ps;
     const FLOAT      (*Vc)[4], (*Pc)[4];
     const BOOL        *Vb, *Pb;         /* NULL = no on/off constants */
+    FLOAT              Plane[T550_PLANES][4];           /* clip planes, D.Shape >> 4 of them */
 } PLAN;
 
 typedef struct _SOURCE {                /* corners of one stream */
@@ -68,7 +69,7 @@ static UINT AsHalf(float V)
 
 static SRWLOCK g_Lock = SRWLOCK_INIT;           /* the translator works in one place */
 
-static UM_SHADER *Translate(CONST UINT *Tokens, UINT Bytes, BOOL Pixel)
+static UM_SHADER *Translate(CONST UINT *Tokens, UINT Bytes, BOOL Pixel, const SH_STATE *State)
 {
     static SH_PROGRAM p;
     UM_SHADER *s;
@@ -76,10 +77,10 @@ static UM_SHADER *Translate(CONST UINT *Tokens, UINT Bytes, BOOL Pixel)
     int e;
 
     AcquireSRWLockExclusive(&g_Lock);
-    e = ShTranslate(Tokens, Bytes / 4, &p);
+    e = ShTranslate(Tokens, Bytes / 4, State, &p);
     if (e != SH_OK)
         p.Count = p.Consts = 0;
-    s = UmZero(sizeof(*s) + 16 + p.Count * sizeof(p.Code[0]) + p.Consts * sizeof(s->Const[0]) + (Pixel || e != SH_OK ? 0 : Bytes));
+    s = UmZero(sizeof(*s) + 16 + p.Count * sizeof(p.Code[0]) + p.Consts * sizeof(s->Const[0]) + Bytes);
     if (s) {
         s->Pixel = Pixel;
         s->Error = e;
@@ -105,22 +106,108 @@ static UM_SHADER *Translate(CONST UINT *Tokens, UINT Bytes, BOOL Pixel)
         s->Const = (PVOID)(s->Code + p.Count);
         for (i = 0; i < p.Consts; i++) {
             s->Const[i].From = p.Const[i].From;
+            s->Own |= Pixel && p.Const[i].From >= SH_OWN_CONSTS && p.Const[i].From < 256;
             for (k = 0; k < 4; k++)
                 s->Const[i].Num[k] = p.Const[i].Num[k];
         }
-        if (!Pixel && e == SH_OK) {
-            s->Tokens = (UINT *)(s->Const + p.Consts);
-            CopyMemory(s->Tokens, Tokens, Bytes);
+        s->Tokens = (UINT *)(s->Const + p.Consts);
+        s->Bytes = Bytes;
+        s->Model = Bytes >= 4 ? Tokens[0] >> 8 & 255 : 0;
+        CopyMemory(s->Tokens, Tokens, Bytes);
+        if (State)
+            s->State = *State;
+        if (!Pixel && e == SH_OK)
             ShPlaceFind(s->Tokens, Bytes / 4, &s->Place);
-        }
     }
     ReleaseSRWLockExclusive(&g_Lock);
     return s;
 }
 
+/* which fog has to be mixed into the colours after a pixel program of model 1 or 2: SH_FOG_* */
+static UINT FogKind(const UM_DEVICE *D, const UM_SHADER *Vs)
+{
+    static const UCHAR kind[4] = {SH_FOG_CORNER, SH_FOG_EXP, SH_FOG_EXP2, SH_FOG_LINEAR};       /* D3DFOGMODE */
+    const UINT mode = D->Rs[D3DDDIRS_FOGTABLEMODE];
+
+    if (!D->Rs[D3DDDIRS_FOGENABLE] || mode > 3 || (mode == 0 && Vs->Link[SH_LINK_FOG] == SH_NONE))
+        return SH_FOG_NONE;
+    return kind[mode] | (mode != 0 && D->Wide ? SH_FOG_W : 0);
+}
+
+/* the pixel program for the state that is set: with fog, and (model 1) for the kinds of textures; translated when first needed */
+static UM_SHADER *Fitting(const UM_DEVICE *D, const UM_SHADER *Vs, UM_SHADER *S)
+{
+    UM_SHADER *v;
+    SH_STATE st = {0};
+    UINT i;
+
+    if (S->Error || S->Model > 2)
+        return S;
+    st.Fog = FogKind(D, Vs);
+    for (i = 0; i < 6 && S->Model == 1; i++) {
+        const UM_RESOURCE *t = D->Tex[i];
+
+        if (t && t->Count == 6 * t->Levels)
+            st.Cube |= 1u << i;
+    }
+    for (v = S; v && (v->State.Cube != st.Cube || v->State.Fog != st.Fog); v = v->Next) {
+    }
+    if (!v) {
+        v = Translate(S->Tokens, S->Bytes, TRUE, &st);
+        if (!v)
+            return S;
+        v->Next = S->Next;
+        S->Next = v;
+    }
+    return v->Error ? S : v;            /* too long with it: better without fog than not at all */
+}
+
+/* the constants that stand for states: bump matrices and fog */
+static VOID OwnConsts(UM_DEVICE *D)
+{
+    const float range = D->MaxZ - D->MinZ, density = AsFloat(D->Rs[D3DDDIRS_FOGDENSITY]), from = AsFloat(D->Rs[D3DDDIRS_FOGSTART]), to = AsFloat(D->Rs[D3DDDIRS_FOGEND]);
+    const UINT mode = D->Rs[D3DDDIRS_FOGTABLEMODE], color = D->Rs[D3DDDIRS_FOGCOLOR];
+    const UINT *now = (const UINT *)D->Pc[SH_OWN_CONSTS];
+    float c[SH_FOG_NUM + 1 - SH_OWN_CONSTS][4], scale, offset = 0;
+    UINT i;
+
+    ZeroMemory(c, sizeof(c));
+    for (i = 0; i < 6; i++) {
+        const UINT *t = D->Tss[i];
+        float *m = c[SH_BUMP - SH_OWN_CONSTS + 2 * i];
+
+        m[0] = AsFloat(t[D3DDDITSS_BUMPENVMAT00]);
+        m[1] = AsFloat(t[D3DDDITSS_BUMPENVMAT01]);
+        m[2] = AsFloat(t[D3DDDITSS_BUMPENVMAT10]);
+        m[3] = AsFloat(t[D3DDDITSS_BUMPENVMAT11]);
+        m[4] = AsFloat(t[D3DDDITSS_BUMPENVLSCALE]);
+        m[5] = AsFloat(t[D3DDDITSS_BUMPENVLOFFSET]);
+    }
+    for (i = 0; i < 3; i++)
+        c[SH_FOG_COLOR - SH_OWN_CONSTS][i] = (float)(color >> (16 - 8 * i) & 255) / 255.0f;
+    if (mode == D3DFOG_LINEAR) {        /* (end - d) / (end - start) */
+        scale = to != from ? -1.0f / (to - from) : 0;
+        offset = to != from ? to / (to - from) : 1.0f;
+    } else {                            /* the program works out 2^-x or 2^-(x * x) */
+        scale = density * (mode == D3DFOG_EXP ? 1.442695041f : 1.201122409f);
+    }
+    if (!D->Wide) {                     /* the program knows the depth before the view: 0..1 */
+        offset += scale * D->MinZ;
+        scale *= range;
+    }
+    c[SH_FOG_NUM - SH_OWN_CONSTS][0] = scale;
+    c[SH_FOG_NUM - SH_OWN_CONSTS][1] = offset;
+    for (i = 0; i < sizeof(c) / 4 && now[i] == ((const UINT *)c)[i]; i++) {
+    }
+    if (i < sizeof(c) / 4) {
+        CopyMemory(D->Pc[SH_OWN_CONSTS], c, sizeof(c));
+        D->PcSerial++;
+    }
+}
+
 static HRESULT Make(UM_DEVICE *D, CONST UINT *Code, UINT Bytes, BOOL Pixel, HANDLE *Out)
 {
-    UM_SHADER *s = Translate(Code, Bytes, Pixel);
+    UM_SHADER *s = Translate(Code, Bytes, Pixel, NULL);
 
     if (!s)
         return E_OUTOFMEMORY;
@@ -172,8 +259,20 @@ static HRESULT APIENTRY CreateVertexShaderDecl(HANDLE Device, D3DDDIARG_CREATEVE
 
 static HRESULT APIENTRY DropShader(HANDLE Device, HANDLE Shader)
 {
+    UM_SHADER *s = Shader, *next;
+
     UmForget(Device, Shader);
-    UmDrop(Shader);
+    for (; s; s = next) {
+        next = s->Next;
+        UmDrop(s);
+    }
+    return S_OK;
+}
+
+static HRESULT APIENTRY DropDecl(HANDLE Device, HANDLE Decl)
+{
+    UmForget(Device, Decl);
+    UmDrop(Decl);
     return S_OK;
 }
 
@@ -359,6 +458,20 @@ static HRESULT APIENTRY SetZRange(HANDLE Device, CONST D3DDDIARG_ZRANGE *A)
 {
     ((UM_DEVICE *)Device)->MinZ = A->MinZ;
     ((UM_DEVICE *)Device)->MaxZ = A->MaxZ;
+    return S_OK;
+}
+
+/* the projection's nearest and farthest distance; 1 and 1 = a parallel one */
+static HRESULT APIENTRY UpdateWInfo(HANDLE Device, CONST D3DDDIARG_WINFO *A)
+{
+    ((UM_DEVICE *)Device)->Wide = A->WNear != 1.0f || A->WFar != 1.0f;
+    return S_OK;
+}
+
+static HRESULT APIENTRY SetClipPlane(HANDLE Device, CONST D3DDDIARG_SETCLIPPLANE *A)
+{
+    if (A->Index < T550_PLANES)
+        CopyMemory(((UM_DEVICE *)Device)->Plane[A->Index], A->Plane, sizeof(A->Plane));
     return S_OK;
 }
 
@@ -587,7 +700,7 @@ static VOID SetColorOff(T550_CMD_DRAW_DATA *D)
 }
 
 /* which values go from the corners to the pixels: in the order in which the pixel program numbers them */
-static VOID SetLinks(PLAN *P, BOOL Flat)
+static VOID SetLinks(PLAN *P, BOOL Flat, BOOL Sprite)
 {
     UINT at = 0, i, k;
 
@@ -598,7 +711,7 @@ static VOID SetLinks(PLAN *P, BOOL Flat)
             break;
         P->D.Link[P->D.Links].Reg = P->Vs->Link[i];
         P->D.Link[P->D.Links].Mask = P->Ps->LinkMask[i];
-        P->D.Link[P->D.Links].Flat = Flat && i >= SH_LINK_COL(0);
+        P->D.Link[P->D.Links].Flat = Sprite && i < SH_LINK_COL(0) ? T550_LINK_SPRITE : Flat && (i == SH_LINK_COL(0) || i == SH_LINK_COL(1)) ? T550_LINK_FLAT : 0;
         P->D.Links++;
         for (k = 0; k < 4; k++)
             at += P->Ps->LinkMask[i] >> k & 1;
@@ -641,15 +754,24 @@ static BOOL SetOthers(UM_DEVICE *D, PLAN *P)
     return TRUE;
 }
 
+/* the size of a point in 1/16 pixel; not larger than the capabilities say */
+static UINT Sixteenth(UINT V)
+{
+    const float f = AsFloat(V);
+
+    return f >= 1.0f ? (UINT)(min(f, 64.0f) * 16.0f) : 16;
+}
+
 /* everything but the corners; FALSE = nothing to draw */
-static BOOL PlanState(UM_DEVICE *D, PLAN *P)
+static BOOL PlanState(UM_DEVICE *D, PLAN *P, UINT Prim)
 {
     const UINT *rs = D->Rs;
     T550_CMD_DRAW_DATA *d = &P->D;
-    UINT i;
+    UINT i, k;
 
+    d->Prim = Prim;
     P->Vs = D->Vs;
-    P->Ps = D->Ps;
+    P->Ps = D->Vs && D->Ps && !D->Vs->Error ? Fitting(D, D->Vs, D->Ps) : D->Ps;
     P->Vc = (const FLOAT (*)[4])D->Vc;
     P->Pc = (const FLOAT (*)[4])D->Pc;
     P->Vb = D->Vb;
@@ -676,13 +798,23 @@ static BOOL PlanState(UM_DEVICE *D, PLAN *P)
         d->AlphaRef = A3_RB_ALPHA_REF_UINT(v) | A3_RB_ALPHA_REF_FLOAT(AsHalf((float)v / 255.0f));
     }
     d->SuMode = A3_GRAS_SU_MODE_CONTROL_FRONT_CW | (rs[D3DDDIRS_CULLMODE] == D3DCULL_CW ? A3_GRAS_SU_MODE_CONTROL_CULL_FRONT : rs[D3DDDIRS_CULLMODE] == D3DCULL_CCW ? A3_GRAS_SU_MODE_CONTROL_CULL_BACK : 0);
-    d->PointSize = 16;                  /* one pixel, four bits after the point */
+    d->PointReg = Prim == D3DPT_POINTLIST ? P->Vs->PointSize : T550_NO_REG;
+    d->PointSize = d->PointReg == T550_NO_REG ? Sixteenth(rs[D3DDDIRS_POINTSIZE]) : Sixteenth(rs[D3DDDIRS_POINTSIZE_MIN]) | Sixteenth(rs[D3DDDIRS_POINTSIZE_MAX]) << 16;
+    if (Prim >= D3DPT_TRIANGLELIST)
+        d->Shape = (UCHAR)(rs[D3DDDIRS_FILLMODE] == D3DFILL_WIREFRAME ? T550_SHAPE_LINES : rs[D3DDDIRS_FILLMODE] == D3DFILL_POINT ? T550_SHAPE_POINTS : 0);
+    for (i = 0, k = 0; i < T550_PLANES; i++) {
+        if (rs[D3DDDIRS_CLIPPLANEENABLE] >> i & 1)
+            CopyMemory(P->Plane[k++], D->Plane[i], sizeof(P->Plane[0]));
+    }
+    d->Shape |= (UCHAR)T550_SHAPE_PLANES(k);
+    if (P->Ps->Own)
+        OwnConsts(D);
     SetBlend(d, rs);
     if (P->NoColor)
         SetColorOff(d);
     if (!SetOthers(D, P))
         return FALSE;
-    SetLinks(P, rs[D3DDDIRS_SHADEMODE] == D3DSHADE_FLAT);
+    SetLinks(P, rs[D3DDDIRS_SHADEMODE] == D3DSHADE_FLAT, Prim == D3DPT_POINTLIST && rs[D3DDDIRS_POINTSPRITEENABLE] != 0);
     for (i = 0; i < 16; i++) {
         UM_RESOURCE *t = D->Tex[i];
         const BOOL cube = P->Ps->SamplerKind[i] == 3;
@@ -744,7 +876,7 @@ static VOID PutConsts(UM_DEVICE *D, UM_SHADER *S, const FLOAT (*C)[4], const BOO
 /* bytes that a job may bring along without corners and indices */
 static UINT Fixed(const PLAN *P)
 {
-    return (UINT)(sizeof(P->D) + P->D.Textures * sizeof(T550_TEXTURE) + P->D.More * sizeof(T550_TARGET)) + (P->Vs->Words + P->Ps->Words) * 8 + (P->Vs->Consts + P->Ps->Consts) * 16 + 8 * (UINT)sizeof(T550_CMD_ITEM_DATA);
+    return (UINT)(sizeof(P->D) + P->D.Textures * sizeof(T550_TEXTURE) + P->D.More * sizeof(T550_TARGET) + (P->D.Shape >> 4) * sizeof(P->Plane[0])) + (P->Vs->Words + P->Ps->Words) * 8 + (P->Vs->Consts + P->Ps->Consts) * 16 + 8 * (UINT)sizeof(T550_CMD_ITEM_DATA);
 }
 
 /*
@@ -830,7 +962,7 @@ static HRESULT Emit(UM_DEVICE *D, PLAN *P, const SOURCE *Streams, UINT First, co
         P->T[i].Index = UmListed(D, P->Tex[i], FALSE);
     for (i = 0; i < P->D.More; i++)
         P->Other[i].Index = UmListed(D, P->OtherRes[i], TRUE);
-    c = UmJob(D, T550_CMD_DRAW, (UINT)(sizeof(*c) + P->D.Textures * sizeof(T550_TEXTURE) + P->D.More * sizeof(T550_TARGET)));
+    c = UmJob(D, T550_CMD_DRAW, (UINT)(sizeof(*c) + P->D.Textures * sizeof(T550_TEXTURE) + P->D.More * sizeof(T550_TARGET) + (P->D.Shape >> 4) * sizeof(P->Plane[0])));
     P->D.Head = c->Head;
     *c = P->D;
     for (i = 0; i < inputs; i++) {
@@ -841,6 +973,7 @@ static HRESULT Emit(UM_DEVICE *D, PLAN *P, const SOURCE *Streams, UINT First, co
     }
     CopyMemory(c + 1, P->T, P->D.Textures * sizeof(T550_TEXTURE));
     CopyMemory((T550_TEXTURE *)(c + 1) + P->D.Textures, P->Other, P->D.More * sizeof(T550_TARGET));
+    CopyMemory((T550_TARGET *)((T550_TEXTURE *)(c + 1) + P->D.Textures) + P->D.More, P->Plane, (P->D.Shape >> 4) * sizeof(P->Plane[0]));
     return S_OK;
 }
 
@@ -1044,7 +1177,7 @@ static DECLSPEC_NOINLINE BOOL Tighten(PLAN *P, const SOURCE *S, const CALL *C, U
         b = HalfRect(P, v[3], v[4], v[5], r);
         if (a < 4 && b < 4 && (a ^ b) == 3) {           /* two halves with the missing corners opposite each other */
             d->Solid = d->Clip;
-            if (!Cut(&d->Solid, Floor(r[0] + 0.02f) + 1, Floor(r[1] + 0.02f) + 1, -Floor(0.02f - r[2]), -Floor(0.02f - r[3])))
+            if (d->Shape != 0 || !Cut(&d->Solid, Floor(r[0] + 0.02f) + 1, Floor(r[1] + 0.02f) + 1, -Floor(0.02f - r[2]), -Floor(0.02f - r[3])))
                 ZeroMemory(&d->Solid, sizeof(d->Solid));
         }
     }
@@ -1067,14 +1200,12 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
     D->Stat.Draws++;
     if (D->Rs[D3DDDIRS_ZENABLE] && D->Depth)
         D->Stat.Depth++;
-    if (!PlanState(D, &p)) {
+    if (!PlanState(D, &p, C->Prim)) {
         D->Stat.Skipped++;
         Trace("draw: nothing (vs %p error %d, ps %p error %d, target %p)\r\n", D->Vs, D->Vs ? D->Vs->Error : 0, D->Ps, D->Ps ? D->Ps->Error : 0, D->Target);
         return S_OK;
     }
-    p.D.Prim = C->Prim;
     SetDepth(&p, D->Depth, D->Rs);
-    p.D.PointReg = C->Prim == D3DPT_POINTLIST ? p.Vs->PointSize : T550_NO_REG;
     /* where every input of the vertex program comes from */
     for (i = 0; i < p.Vs->Inputs && i < T550_STREAMS; i++) {
         const D3DDDIVERTEXELEMENT *e = NULL;
@@ -1271,11 +1402,11 @@ static HRESULT Quad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RE
     PLAN p;
 
     if (!D->QuadVs)
-        D->QuadVs = Translate(g_QuadVs, sizeof(g_QuadVs), FALSE);
+        D->QuadVs = Translate(g_QuadVs, sizeof(g_QuadVs), FALSE, NULL);
     if (!D->QuadCopy)
-        D->QuadCopy = Translate(g_QuadCopy, sizeof(g_QuadCopy), TRUE);
+        D->QuadCopy = Translate(g_QuadCopy, sizeof(g_QuadCopy), TRUE, NULL);
     if (!D->QuadFill)
-        D->QuadFill = Translate(g_QuadFill, sizeof(g_QuadFill), TRUE);
+        D->QuadFill = Translate(g_QuadFill, sizeof(g_QuadFill), TRUE, NULL);
     ZeroMemory(&p, sizeof(p));
     p.Vs = D->QuadVs;
     p.Ps = Color ? D->QuadFill : D->QuadCopy;
@@ -1333,7 +1464,7 @@ static HRESULT Quad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RE
         SetColorOff(&p.D);
     if (p.D.Blend == A3_RB_MRT0_CONTROL_COMPONENT_ENABLE(15) && p.D.DepthControl == 0 && p.D.StencilControl == 0)
         p.D.Solid = p.D.Clip;           /* the rectangle has whole numbers as its edges */
-    SetLinks(&p, FALSE);
+    SetLinks(&p, FALSE, FALSE);
     p.D.Streams = 2;
     for (i = 0; i < 2; i++) {
         s[i].Mem = (const UCHAR *)v;
@@ -1406,6 +1537,9 @@ VOID UmDrawInit(UM_DEVICE *D)
     D->Rs[D3DDDIRS_CCW_STENCILFAIL] = D->Rs[D3DDDIRS_CCW_STENCILZFAIL] = D->Rs[D3DDDIRS_CCW_STENCILPASS] = D3DSTENCILOP_KEEP;
     D->Rs[D3DDDIRS_STENCILMASK] = D->Rs[D3DDDIRS_STENCILWRITEMASK] = 0xFFFFFFFF;
     D->Rs[D3DDDIRS_BLENDFACTOR] = 0xFFFFFFFF;
+    D->Rs[D3DDDIRS_FILLMODE] = D3DFILL_SOLID;
+    D->Rs[D3DDDIRS_POINTSIZE] = D->Rs[D3DDDIRS_POINTSIZE_MIN] = D->Rs[D3DDDIRS_FOGEND] = D->Rs[D3DDDIRS_FOGDENSITY] = AsWord(1.0f);
+    D->Rs[D3DDDIRS_POINTSIZE_MAX] = AsWord(64.0f);
     for (i = 0; i < 16; i++) {
         D->Tss[i][D3DDDITSS_ADDRESSU] = D->Tss[i][D3DDDITSS_ADDRESSV] = D->Tss[i][D3DDDITSS_ADDRESSW] = D3DTADDRESS_WRAP;
         D->Tss[i][D3DDDITSS_MAGFILTER] = D->Tss[i][D3DDDITSS_MINFILTER] = D3DTEXF_POINT;
@@ -1418,7 +1552,7 @@ VOID UmDrawFuncs(D3DDDI_DEVICEFUNCS *F)
     F->pfnCreateVertexShaderFunc = CreateVertexShaderFunc;
     F->pfnDeleteVertexShaderFunc = DropShader;
     F->pfnCreateVertexShaderDecl = CreateVertexShaderDecl;
-    F->pfnDeleteVertexShaderDecl = DropShader;
+    F->pfnDeleteVertexShaderDecl = DropDecl;
     F->pfnCreatePixelShader = CreatePixelShader;
     F->pfnDeletePixelShader = DropShader;
     F->pfnSetRenderState = SetRenderState;
@@ -1439,6 +1573,8 @@ VOID UmDrawFuncs(D3DDDI_DEVICEFUNCS *F)
     F->pfnSetZRange = SetZRange;
     F->pfnSetDepthStencil = SetDepthStencil;
     F->pfnSetScissorRect = SetScissorRect;
+    F->pfnUpdateWInfo = UpdateWInfo;
+    F->pfnSetClipPlane = SetClipPlane;
     F->pfnDrawPrimitive = DrawPrimitive;
     F->pfnDrawPrimitive2 = DrawPrimitive2;
     F->pfnDrawIndexedPrimitive = DrawIndexedPrimitive;

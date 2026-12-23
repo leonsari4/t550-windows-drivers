@@ -11,7 +11,7 @@
  * Two builds: t550um.dll for ARM64 programs (System32) and t550um32.dll for normal PC programs (x86, SysWOW64); the jobs
  * for the driver look the same in both.
  *
- * This file: resources, copies, clearing, showing. um3d.c: drawing. sm2.c: the translator.
+ * This file: resources, copies, clearing, showing. um3d.c: drawing. sm2.c, sm1.c: the translator.
  */
 #define D3D_UMD_INTERFACE_VERSION D3D_UMD_INTERFACE_VERSION_WIN8
 #include <windows.h>
@@ -123,7 +123,8 @@ static BOOL FormatSize(UINT Format, UINT *Bits, UINT *Block)
 
 /* ---- what the chip can do ---- */
 
-static VOID Caps9(D3DCAPS9 *c, BOOL Low)
+/* Low: feature level 9.1 and no more. Old: for Direct3D 9 itself, whose rules (IsD3DHALSupported in d3d9.dll) are others than those of the level 9 layer */
+static VOID Caps9(D3DCAPS9 *c, BOOL Low, BOOL Old)
 {
     ZeroMemory(c, sizeof(*c));
     c->DeviceType = D3DDEVTYPE_HAL;
@@ -188,7 +189,23 @@ static VOID Caps9(D3DCAPS9 *c, BOOL Low)
     c->MaxVertexShader30InstructionSlots = 512;
     c->VertexTextureFilterCaps = 0;
     c->MaxVShaderInstructionsExecuted = c->MaxPShaderInstructionsExecuted = 65535;
-    if (Low) {                          /* feature level 9.1 and no more */
+    if (Old) {                          /* shader model 2.x; Windows turns light, fog and texture stages of old programs into programs of that kind */
+        c->PrimitiveMiscCaps |= 0x2000 /* D3DPMISCCAPS_FOGINFVF */ | D3DPMISCCAPS_CLIPPLANESCALEDPOINTS | D3DPMISCCAPS_PERSTAGECONSTANT;
+        c->RasterCaps |= D3DPRASTERCAPS_FOGVERTEX | D3DPRASTERCAPS_FOGTABLE | D3DPRASTERCAPS_ZFOG | D3DPRASTERCAPS_WFOG | D3DPRASTERCAPS_FOGRANGE | D3DPRASTERCAPS_COLORPERSPECTIVE;
+        c->TextureCaps &= ~(DWORD)(D3DPTEXTURECAPS_VOLUMEMAP | D3DPTEXTURECAPS_MIPVOLUMEMAP);
+        c->VolumeTextureFilterCaps = c->VolumeTextureAddressCaps = c->MaxVolumeExtent = 0;
+        c->TextureOpCaps = 0x03FEFFFF;                  /* everything but D3DTOP_PREMODULATE */
+        c->VertexProcessingCaps = D3DVTXPCAPS_TEXGEN | D3DVTXPCAPS_MATERIALSOURCE7 | D3DVTXPCAPS_DIRECTIONALLIGHTS | D3DVTXPCAPS_POSITIONALLIGHTS | D3DVTXPCAPS_LOCALVIEWER |
+            D3DVTXPCAPS_TEXGEN_SPHEREMAP;
+        c->MaxActiveLights = 8;
+        c->MaxUserClipPlanes = T550_PLANES;
+        c->MaxVertexBlendMatrices = 4;
+        c->MaxVertexBlendMatrixIndex = 8;
+        c->VertexShaderVersion = D3DVS_VERSION(2, 0);
+        c->VS20Caps.StaticFlowControlDepth = 4;
+        c->MaxVertexShader30InstructionSlots = 0;
+    }
+    if (Low) {
         c->PrimitiveMiscCaps &= ~(DWORD)(D3DPMISCCAPS_INDEPENDENTWRITEMASKS | D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING);
         c->TextureAddressCaps &= ~(DWORD)D3DPTADDRESSCAPS_MIRRORONCE;
         c->VolumeTextureAddressCaps &= ~(DWORD)D3DPTADDRESSCAPS_MIRRORONCE;
@@ -209,8 +226,8 @@ static const UINT g_Query[] = {D3DDDIQUERYTYPE_EVENT, D3DDDIQUERYTYPE_OCCLUSION,
 
 static HRESULT APIENTRY GetCaps(HANDLE Adapter, CONST D3DDDIARG_GETCAPS *A)
 {
-    const BOOL low = ((UM_ADAPTER *)Adapter)->Level < 0x9300;
-    const UINT formats = ARRAYSIZE(g_Format) - (low ? LATE_FORMATS : 0);
+    const BOOL low = ((UM_ADAPTER *)Adapter)->Level < 0x9300, old = ((UM_ADAPTER *)Adapter)->Old;
+    const UINT formats = ARRAYSIZE(g_Format) - (low && !old ? LATE_FORMATS : 0);
     HRESULT hr = S_OK;
     UINT i;
 
@@ -219,7 +236,7 @@ static HRESULT APIENTRY GetCaps(HANDLE Adapter, CONST D3DDDIARG_GETCAPS *A)
         if (A->DataSize < sizeof(D3DCAPS9))
             hr = E_INVALIDARG;
         else
-            Caps9(A->pData, low);
+            Caps9(A->pData, low && !old, old);
         break;
     case D3DDDICAPS_GETFORMATCOUNT:
         *(UINT *)A->pData = formats;
@@ -231,6 +248,8 @@ static HRESULT APIENTRY GetCaps(HANDLE Adapter, CONST D3DDDIARG_GETCAPS *A)
             ZeroMemory(f, sizeof(*f));
             f->Format = (D3DDDIFORMAT)g_Format[i].Format;
             f->Operations = g_Format[i].Ops;
+            if (old)                    /* no volume textures yet; a depth buffer that is read would have to compare by itself */
+                f->Operations &= ~(DWORD)(FORMATOP_VOLUMETEXTURE | (f->Operations & FORMATOP_ZSTENCIL ? FORMATOP_TEXTURE : 0));
         }
         break;
     case D3DDDICAPS_GETD3DQUERYCOUNT:
@@ -1270,6 +1289,7 @@ HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *A)
     q.PrivateDriverDataSize = sizeof(o);
     /* no answer: a kernel part from before level 9.3 */
     a->Level = SUCCEEDED(A->pAdapterCallbacks->pfnQueryAdapterInfoCb(A->hAdapter, &q)) && o.Magic == T550_OFFER_MAGIC ? o.Level : 0x9100;
+    a->Old = A->Version != D3D_UMD_INTERFACE_VERSION_WDDM2_0;     /* the level 9 layer has stayed with this one, Direct3D 9 names Windows' own */
     Trace("  level %x\r\n", a->Level);
     A->hAdapter = a;
     A->pAdapterFuncs->pfnGetCaps = GetCaps;

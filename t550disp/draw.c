@@ -307,6 +307,12 @@ ULONGLONG DrawOtherEnd(const T550_CMD_DRAW_DATA *D, ULONG N)
     return PictureEnd(t->Format, D->Width, D->Height, t->Pitch, t->Offset);
 }
 
+/* the clip planes: a * x + b * y + c * z + d * w >= 0 for every place that is drawn */
+static const ULONG *Planes(const T550_CMD_DRAW_DATA *D)
+{
+    return (const ULONG *)(DrawOthers(D) + D->More);
+}
+
 ULONGLONG DrawDepthEnd(const T550_CMD_DRAW_DATA *D)
 {
     const ULONG unit = T550_DEPTH_BYTES(D->ZFormat);
@@ -378,8 +384,8 @@ BOOLEAN DrawCheck(const T550_CMD_DRAW_DATA *D, ULONG Bytes, const DRAW_ITEM *Ite
     const DRAW_ITEM    *vs, *ps, *ix;
     ULONG               i, k, seen = 0;
 
-    if (Bytes < sizeof(*D) || D->Textures > T550_TEXTURES || D->More >= T550_TARGETS ||
-        Bytes != sizeof(*D) + D->Textures * sizeof(T550_TEXTURE) + D->More * sizeof(T550_TARGET) ||
+    if (Bytes < sizeof(*D) || D->Textures > T550_TEXTURES || D->More >= T550_TARGETS || D->Shape >> 4 > T550_PLANES || (D->Shape & 15) > T550_SHAPE_POINTS ||
+        Bytes != sizeof(*D) + D->Textures * sizeof(T550_TEXTURE) + D->More * sizeof(T550_TARGET) + (D->Shape >> 4) * 16u ||
         D->Streams == 0 || D->Streams > T550_STREAMS || D->Links > T550_LINKS)
         return FALSE;
     vs = Item(Items, Count, D->VsCode, TRUE);
@@ -569,7 +575,7 @@ static ULONG *Programs(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *V
     const DRAW_CODE *v = &Vs->Code, *f = &Fs->Code;
     const ULONG      values = LinkValues(D), mode = D->VsConsts + D->PsConsts > 256;
     ULONG            vbuf = A3_BUFFER, fbuf = A3_BUFFER, vsize = v->Units, fsize = f->Units, foff, vregs = v->Regs, fregs = max(f->Regs, D->Color / 4u + 1), i, k, at;
-    ULONG            interp[4] = {0}, flat[2] = {0};
+    ULONG            interp[4] = {0}, flat[2] = {0}, sprite[4] = {0};
 
     /* the memory for programs holds 256 units; long ones are read as they run */
     if (fsize + vsize > 128) {
@@ -640,9 +646,14 @@ static ULONG *Programs(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *V
             for (c = 0; c < 4; c++) {
                 if (!(mask >> c & 1))
                     continue;
-                if (D->Link[i + k].Flat) {
+                if (D->Link[i + k].Flat == T550_LINK_FLAT) {
                     interp[at / 16] |= (ULONG)A3_FLAT << (at % 16 * 2);
                     flat[at / 32] |= 1u << (at % 32);
+                } else if (D->Link[i + k].Flat == T550_LINK_SPRITE) {   /* fd3_program.c: 1 = across, 2 = down; the others are fixed */
+                    if (c < 2)
+                        sprite[at / 16] |= (c + 1) << (at % 16 * 2);
+                    else
+                        interp[at / 16] |= (ULONG)(c == 2 ? A3_ZERO : A3_ONE) << (at % 16 * 2);
                 }
                 at++;
             }
@@ -671,7 +682,9 @@ static ULONG *Programs(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *V
     *o++ = P0(REG_VPC_VARYING_INTERP0_MODE, 4);
     for (i = 0; i < 4; i++)
         *o++ = interp[i];
-    o = Zeros(o, REG_VPC_VARYING_PS_REPL0_MODE, 4);
+    *o++ = P0(REG_VPC_VARYING_PS_REPL0_MODE, 4);
+    for (i = 0; i < 4; i++)
+        *o++ = sprite[i];
     o = Two(o, REG_SP_FS_FLAT_SHAD_MODE_REG_0, flat[0], flat[1]);
     if (vbuf == A3_BUFFER)
         o = Load(o, A3_SB_VERT_SHADER, A3_ST_SHADER, v->Units, Vs->Pa);
@@ -871,6 +884,7 @@ static ULONG *State(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Item
     const ULONG        fmt = Format(D->Format), values = LinkValues(D);
     const DRAW_ITEM   *vs = &Items[D->VsCode], *ps = &Items[D->PsCode];
     const BOOLEAN      sized = D->PointReg != T550_NO_REG;
+    const ULONG        planes = D->Shape >> 4, form = (D->Shape & 15) == T550_SHAPE_LINES ? A3_PC_DRAW_LINES : (D->Shape & 15) == T550_SHAPE_POINTS ? A3_PC_DRAW_POINTS : A3_PC_DRAW_TRIANGLES;
     const BOOLEAN      depth = BinW != 0 && DrawDepth(D), stencil = depth && D->ZFormat == 75 && (D->StencilControl & A3_RB_STENCIL_CONTROL_STENCIL_ENABLE) != 0;
     ULONG              i;
 
@@ -885,11 +899,17 @@ static ULONG *State(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Item
             (ps->Code.Kills || (D->RenderControl & A3_RB_RENDER_CONTROL_ALPHA_TEST) ? A3_RB_DEPTH_CONTROL_EARLY_Z_DISABLE : 0));
     o = One(o, REG_GRAS_SU_MODE_CONTROL, A3_GRAS_SU_MODE_CONTROL_LINEHALFWIDTH(2) |      /* half a pixel, two bits after the point */
             (D->SuMode & (A3_GRAS_SU_MODE_CONTROL_CULL_FRONT | A3_GRAS_SU_MODE_CONTROL_CULL_BACK | A3_GRAS_SU_MODE_CONTROL_FRONT_CW | A3_GRAS_SU_MODE_CONTROL_POLY_OFFSET)));
-    o = Two(o, REG_GRAS_SU_POINT_MINMAX, sized ? 0xFFC00010 : (D->PointSize & 0xFFFF) * 0x10001u, D->PointSize & 0xFFFF);
+    o = Two(o, REG_GRAS_SU_POINT_MINMAX, sized ? D->PointSize : (D->PointSize & 0xFFFF) * 0x10001u, D->PointSize & 0xFFFF);
     o = Two(o, REG_GRAS_SU_POLY_OFFSET_SCALE, D->PolyOffset[0] & A3_GRAS_SU_POLY_OFFSET_SCALE_VAL_MASK, D->PolyOffset[1]);
-    o = One(o, REG_GRAS_CL_CLIP_CNTL, A3_GRAS_CL_CLIP_CNTL_ZERO_GB_SCALE_Z | (values ? A3_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTER : 0));
+    o = One(o, REG_GRAS_CL_CLIP_CNTL, A3_GRAS_CL_CLIP_CNTL_ZERO_GB_SCALE_Z | (values ? A3_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTER : 0) |
+            A3_GRAS_CL_CLIP_CNTL_NUM_USER_CLIP_PLANES(planes));
+    if (planes) {
+        *o++ = P0(REG_GRAS_CL_USER_PLANE0_X, planes * 4);
+        for (i = 0; i < planes * 4; i++)
+            *o++ = Planes(D)[i];
+    }
     o = One(o, REG_PC_PRIM_VTX_CNTL, A3_PC_PRIM_VTX_CNTL_STRIDE_IN_VPC(values ? max(2u, (values + 3) / 4) : 0) |
-            A3_PC_PRIM_VTX_CNTL_POLYMODE_FRONT_PTYPE(A3_PC_DRAW_TRIANGLES) | A3_PC_PRIM_VTX_CNTL_POLYMODE_BACK_PTYPE(A3_PC_DRAW_TRIANGLES) |
+            A3_PC_PRIM_VTX_CNTL_POLYMODE_FRONT_PTYPE(form) | A3_PC_PRIM_VTX_CNTL_POLYMODE_BACK_PTYPE(form) | (form != A3_PC_DRAW_TRIANGLES ? A3_PC_PRIM_VTX_CNTL_POLYMODE_ENABLE : 0) |
             (sized ? A3_PC_PRIM_VTX_CNTL_PSIZE : 0));
     o = Two(o, REG_GRAS_SC_WINDOW_SCISSOR_TL, A3_GRAS_SC_WINDOW_SCISSOR_TL_X(D->Clip.Left) | A3_GRAS_SC_WINDOW_SCISSOR_TL_Y(D->Clip.Top),
             A3_GRAS_SC_WINDOW_SCISSOR_BR_X(D->Clip.Right - 1) | A3_GRAS_SC_WINDOW_SCISSOR_BR_Y(D->Clip.Bottom - 1));
@@ -995,7 +1015,7 @@ BOOLEAN DrawBlends(const T550_CMD_DRAW_DATA *D)
 /* only the shape comes from the program (Solid): whether the job really writes every pixel of it is checked here */
 BOOLEAN DrawSolid(const T550_CMD_DRAW_DATA *D, const DRAW_CODE *Ps)
 {
-    return D->Solid.Left >= D->Clip.Left && D->Solid.Top >= D->Clip.Top && D->Solid.Left < D->Solid.Right && D->Solid.Top < D->Solid.Bottom &&
+    return D->Shape == 0 && D->Solid.Left >= D->Clip.Left && D->Solid.Top >= D->Clip.Top && D->Solid.Left < D->Solid.Right && D->Solid.Top < D->Solid.Bottom &&
            D->Solid.Right <= D->Clip.Right && D->Solid.Bottom <= D->Clip.Bottom && D->More == 0 && !Ps->Kills && !DrawDepth(D) && !(D->RenderControl & A3_RB_RENDER_CONTROL_ALPHA_TEST) &&
            (D->Blend & (A3_RB_MRT0_CONTROL_READ_DEST_ENABLE | A3_RB_MRT0_CONTROL_BLEND | A3_RB_MRT0_CONTROL_BLEND2 | A3_RB_MRT0_CONTROL_COMPONENT_ENABLE_MASK)) ==
            A3_RB_MRT0_CONTROL_COMPONENT_ENABLE(15);
