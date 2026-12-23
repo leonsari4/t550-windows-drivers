@@ -772,6 +772,20 @@ static UCHAR *At(const UM_RESOURCE *R, UINT Sub)
     return R->Surf[Sub].Mem ? R->Surf[Sub].Mem : R->Map + R->Surf[Sub].Offset;
 }
 
+/* only for the report */
+BOOL UmPeek(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, UM_SEE *See, PVOID Context)
+{
+    D3DDDI_LOCKFLAGS f;
+
+    f.Value = 0;
+    f.ReadOnly = 1;
+    if (!R || R->Far || Sub >= R->Count || R->Bits != 32 || FAILED(Map(D, R, f)))
+        return FALSE;
+    See(Context, At(R, Sub), &R->Surf[Sub]);
+    Unmap(D, R);
+    return TRUE;
+}
+
 static HRESULT APIENTRY Lock(HANDLE Device, D3DDDIARG_LOCK *A)
 {
     UM_DEVICE *d = Device;
@@ -830,9 +844,25 @@ static VOID Pic(UM_DEVICE *D, const UM_RESOURCE *R, UINT Sub, BOOL Write, T550_P
     P->Height = s->Rows;
 }
 
+/* the first call notes the time, the second one adds what has passed since to the waits for the chip */
+static VOID Clock(UM_DEVICE *D, LARGE_INTEGER *T)
+{
+    LARGE_INTEGER now, f;
+
+    QueryPerformanceCounter(&now);
+    if (T->QuadPart != 0) {
+        QueryPerformanceFrequency(&f);
+        D->Stat.Waited++;
+        D->Stat.WaitedUs += (UINT)((now.QuadPart - T->QuadPart) * 1000000 / f.QuadPart);
+        Trace("upload: WAITED %ld us\r\n", (LONG)((now.QuadPart - T->QuadPart) * 1000000 / f.QuadPart));
+    }
+    *T = now;
+}
+
 /*
  * A place where the processor can write Bytes at once although the chip is at work: in the surface that collects the new
- * pictures of the buffer being filled, or in one that the chip is done with. NULL = none is free (or no memory).
+ * pictures of the buffer being filled, or in one that the chip is done with; if all of them are on their way, it waits for
+ * the oldest. NULL = no memory.
  * One surface serves one buffer: Windows neither takes a job that uses a locked surface (C0262111), nor does it lock one
  * without waiting while the chip uses it (IgnoreSync), unless it may lie in an aperture segment
  */
@@ -868,8 +898,24 @@ static UM_RESOURCE *UploadRoom(UM_DEVICE *D, UINT Bytes, UINT *At)
                 break;
             }
         }
-        if (n > UM_UPLOADS)
-            return NULL;
+        if (n > UM_UPLOADS) {
+            LARGE_INTEGER t = {0};
+
+            for (n = 0, u = NULL; n < UM_UPLOADS; n++) {
+                UM_UPLOAD *v = &D->Up[n];
+
+                if (v->R && v->R->Bytes >= Bytes && !Waiting(D, v->R) && (!u || D->Buffer - v->Last > D->Buffer - u->Last))
+                    u = v;
+            }
+            if (!u)
+                return NULL;
+            f.DoNotWait = 0;
+            Clock(D, &t);
+            if (FAILED(Map(D, u->R, f)))
+                return NULL;
+            Clock(D, &t);
+            D->UpNow = (UINT)(u - D->Up);
+        }
         u->Used = 0;
     }
     *At = u->Used;
@@ -894,12 +940,15 @@ static BOOL Upload(UM_DEVICE *Dev, UM_RESOURCE *D, UINT Ds, LONG To, LONG Row, c
     LONG y, wide;
 
     /* the chip copies 4 bytes at a time: for pieces that begin or end between them it needs the bytes beside them */
-    if (D->TwinState == TWIN_NONE) {
-        D->TwinState = TWIN_OFF;
-        if (D->Bits < 32 && D->Block == 1 && !D->Far && !D->Auto && D->Bytes <= TWIN_MOST && (Bytes < (LONG)LineBytes(D, d->Width) || Rows < (LONG)d->Rows))
-            D->Twin = UmZero(D->Bytes);         /* as Windows hands out the surface */
-        if (D->Twin)
-            D->TwinState = TWIN_GOOD;
+    if (D->Bits < 32 && D->Block == 1 && D->TwinState != TWIN_GOOD && !D->Far && !D->Auto) {
+        const BOOL whole = Bytes >= (LONG)LineBytes(D, d->Width) && Rows >= (LONG)d->Rows;
+
+        /* known are the bytes of a surface that nobody has written to (Windows clears it), and those of one that is written as a whole */
+        if (D->TwinState == TWIN_NONE || (whole && D->Count == 1)) {
+            if (!D->Twin && D->Bytes <= (whole ? TWIN_WHOLE : TWIN_MOST))
+                D->Twin = UmZero(D->Bytes);
+            D->TwinState = D->Twin ? TWIN_GOOD : TWIN_OFF;
+        }
     }
     twin = D->TwinState;
     if (twin == TWIN_GOOD) {
@@ -1001,7 +1050,7 @@ static HRESULT CopyArea(UM_DEVICE *Dev, UM_RESOURCE *D, UINT Ds, LONG X, LONG Y,
     if (!S->Alloc && D->Alloc && s->Depth == 1 && d->Depth == 1) {
         if (Upload(Dev, D, Ds, to, Y / b, At(S, Ss) + (SIZE_T)(R->top / b) * s->Pitch + from, s->Pitch, bytes, rows))
             return S_OK;
-        QueryPerformanceCounter(&t0);
+        Clock(Dev, &t0);
         twin = D->TwinState;            /* has got the picture already */
     }
     f.Value = 0;
@@ -1011,15 +1060,8 @@ static HRESULT CopyArea(UM_DEVICE *Dev, UM_RESOURCE *D, UINT Ds, LONG X, LONG Y,
         return hr;
     f.Value = 0;
     hr = Map(Dev, D, f);
-    if (t0.QuadPart != 0) {
-        LARGE_INTEGER t1, fq;
-
-        QueryPerformanceCounter(&t1);
-        QueryPerformanceFrequency(&fq);
-        Dev->Stat.Waited++;
-        Trace("upload %ld bytes x %ld: WAITED\r\n", bytes, rows);
-        Dev->Stat.WaitedUs += (UINT)((t1.QuadPart - t0.QuadPart) * 1000000 / fq.QuadPart);
-    }
+    if (t0.QuadPart != 0)
+        Clock(Dev, &t0);
     if (FAILED(hr)) {
         Unmap(Dev, S);
         return hr;

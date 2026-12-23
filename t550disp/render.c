@@ -2610,7 +2610,7 @@ static NTSTATUS APIENTRY REscape(const HANDLE Adapter, const DXGKARG_ESCAPE *A)
         KeAcquireInStackQueuedSpinLock(&R->Spin, &q);
         for (to = 0; to < T550_LONGS && R->Long[to].Magic != 0 && R->Long[to].Key != key; to++) {
         }
-        if (to < T550_LONGS && R->Long[to].Magic == 0) {
+        if (to < T550_LONGS && R->Long[to].Magic != 1) {        /* a later drawing with the same program replaces an earlier one */
             R->Long[to].Magic = 1;                      /* taken, not filled yet: the app leaves it out */
             R->Long[to].Key = key;
             mine = TRUE;

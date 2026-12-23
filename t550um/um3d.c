@@ -1362,27 +1362,75 @@ static DECLSPEC_NOINLINE BOOL Tighten(PLAN *P, const SOURCE *S, const CALL *C, U
     return TRUE;
 }
 
-/* a long pixel program of Windows' desktop: with everything it is drawn with into the report, once each */
-static DECLSPEC_NOINLINE VOID TellLong(UM_DEVICE *D, const PLAN *P)
+/* ---- the long pixel programs of Windows' desktop (blur, acrylic): some of their drawings with everything that belongs to them into the report ---- */
+
+typedef struct _FOUR {
+    const T550_BOX *Box;
+    UINT           *Out;
+} FOUR;
+
+static VOID SeeFour(PVOID Context, const UCHAR *Bits, const UM_SURFACE *S)      /* one pixel in every quarter of the drawing */
+{
+    const FOUR *f = Context;
+    UINT i;
+
+    for (i = 0; i < 4; i++) {
+        const LONG x = f->Box->Left + (f->Box->Right - f->Box->Left) * ((i & 1) != 0 ? 3 : 1) / 4;
+        const LONG y = f->Box->Top + (f->Box->Bottom - f->Box->Top) * ((i & 2) != 0 ? 3 : 1) / 4;
+
+        if (x >= 0 && y >= 0 && x < (LONG)S->Width && y < (LONG)S->Height)
+            f->Out[i] = *(const UINT *)(Bits + (SIZE_T)y * S->Pitch + (SIZE_T)x * 4);
+    }
+}
+
+static VOID SeeAll(PVOID Context, const UCHAR *Bits, const UM_SURFACE *S)       /* 64 x 64 pixels all over the picture */
+{
+    UINT *o = Context, x, y, k, sum[4] = {0, 0, 0, 0}, low = 255, high = 0;
+
+    for (y = 0; y < 64; y++) {
+        const UINT *line = (const UINT *)(Bits + (SIZE_T)(y * S->Height / 64) * S->Pitch);
+
+        for (x = 0; x < 64; x++) {
+            const UINT p = line[x * S->Width / 64], a = p >> 24;
+
+            for (k = 0; k < 4; k++)
+                sum[k] += p >> 8 * k & 255;
+            low = min(low, a);
+            high = max(high, a);
+        }
+    }
+    o[0] = low;
+    o[1] = sum[3] / 4096;
+    o[2] = high;
+    o[3] = sum[2] / 4096 << 16 | sum[1] / 4096 << 8 | sum[0] / 4096;
+}
+
+/* everything before the drawing. NULL = this one is not told */
+static DECLSPEC_NOINLINE T550_LONG *LongBefore(UM_DEVICE *D, const PLAN *P, const SOURCE *S, const CALL *C, UINT Corners)
 {
     static volatile LONG many;
     static const char desk[] = "dwm.exe";
     const T550_CMD_DRAW_DATA *d = &P->D;
     T550_LONG *l;
-    UINT i, k;
+    FOUR four;
+    UINT i, k, n;
 
-    P->Ps->Told = TRUE;
-    Trace("long program: %s, %u instructions, %u bytes\r\n", D->Stat.Name, P->Ps->Words, P->Ps->Bytes);
+    Trace("long program: %s, %u instructions, %u bytes, drawing %u\r\n", D->Stat.Name, P->Ps->Words, P->Ps->Bytes, P->Ps->Drawn);
     for (i = 0; i < sizeof(desk) && (D->Stat.Name[i] | 32) == (desk[i] | 32); i++) {
     }
-    if (i < sizeof(desk) - 1 || !P->Ps->Tokens || InterlockedIncrement(&many) > 2 * T550_LONGS)
-        return;
+#ifndef UM_TRACE
+    if (i < sizeof(desk) - 1)
+        return NULL;
+#endif
+    if (!P->Ps->Tokens || InterlockedIncrement(&many) > 6 * T550_LONGS)
+        return NULL;
     l = UmZero(sizeof(*l));
     if (!l)
-        return;
+        return NULL;
     l->Magic = T550_LONG_MAGIC;
     l->Words = P->Ps->Bytes / 4;
     l->Chip = P->Ps->Words;
+    l->Draw = P->Ps->Drawn;
     CopyMemory(l->Name, D->Stat.Name, sizeof(l->Name));
     l->Target[0] = d->Width;
     l->Target[1] = d->Height;
@@ -1407,8 +1455,51 @@ static DECLSPEC_NOINLINE VOID TellLong(UM_DEVICE *D, const PLAN *P)
     CopyMemory(l->Token, P->Ps->Tokens, k * sizeof(UINT));
     for (i = 0; i < k; i++)
         l->Key = l->Key * 31 + l->Token[i];
-    UmEscape(D, l, sizeof(*l));
-    UmDrop(l);
+    CopyMemory(l->VsConst, D->Vc, sizeof(l->VsConst));
+    if (P->Vs->Tokens) {
+        l->VsWords = P->Vs->Bytes / 4;
+        CopyMemory(l->VsToken, P->Vs->Tokens, min(l->VsWords, T550_LONG_VS) * sizeof(UINT));
+    }
+    l->Inputs = d->Streams;
+    for (i = 0; i < d->Streams && i < ARRAYSIZE(l->In); i++) {
+        l->In[i].Kind = P->Vs->Input[i].Usage | (UINT)P->Vs->Input[i].Index << 8 | (UINT)d->Stream[i].Type << 16;
+        for (n = 0; n < 2; n++) {
+            const UINT64 at = (UINT64)Number(C, n ? Corners - 1 : 0) * S[i].Stride + d->Stream[i].Offset;
+            float v[4] = {0, 0, 0, 0};
+
+            if (S[i].Mem && S[i].Bytes > at)
+                (VOID)Fetch(S[i].Mem + at, S[i].Bytes - at, d->Stream[i].Type, v);
+            CopyMemory(n ? l->In[i].Last : l->In[i].First, v, sizeof(v));
+        }
+    }
+    for (i = 0; i < d->Textures && i < ARRAYSIZE(l->Seen); i++)
+        (VOID)UmPeek(D, P->Tex[i], 0, SeeAll, &l->Seen[i]);
+    four.Box = &d->Clip;
+    four.Out = l->Before;
+    (VOID)UmPeek(D, P->Target, D->TargetSub, SeeFour, &four);
+    return l;
+}
+
+/* and what it has done */
+static DECLSPEC_NOINLINE VOID LongAfter(UM_DEVICE *D, const PLAN *P, T550_LONG *L)
+{
+    FOUR four;
+
+    four.Box = &P->D.Clip;
+    four.Out = L->After;
+    (VOID)UmPeek(D, P->Target, D->TargetSub, SeeFour, &four);
+    Trace("long program: before %08x %08x %08x %08x, after %08x %08x %08x %08x, texture %u..%u\r\n", L->Before[0], L->Before[1], L->Before[2], L->Before[3], L->After[0], L->After[1], L->After[2], L->After[3],
+          L->Seen[0].Low, L->Seen[0].High);
+    UmEscape(D, L, sizeof(*L));
+    UmDrop(L);
+}
+
+/* the first ones are still see-through on purpose (a menu fades in): later ones replace them */
+static BOOL LongTurn(UM_SHADER *S)
+{
+    const UINT n = S->Words > T550_LONG_FROM && S->Drawn < 1000 ? ++S->Drawn : 0;
+
+    return n == 2 || n == 12 || n == 40 || n == 120 || n == 400;
 }
 
 #define BYTES_MOST  40000               /* corners and indices of one job; a buffer has 64 KB */
@@ -1420,6 +1511,7 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
     SOURCE s[T550_STREAMS];
     UINT corners = CornersOf(C->Prim, C->Count), i, k, low = ~0u, high = 0, stride = 0, each, n;
     HRESULT hr = S_OK;
+    BOOL told;
 
     if (C->Count == 0 || corners == 0 || C->Count > 0x100000)
         return S_OK;
@@ -1436,8 +1528,7 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
         Trace("draw: nothing (vs %p error %d, ps %p error %d, target %p)\r\n", D->Vs, D->Vs ? D->Vs->Error : 0, D->Ps, D->Ps ? D->Ps->Error : 0, D->Target);
         return S_OK;
     }
-    if (p.Ps->Words > T550_LONG_FROM && !p.Ps->Told)
-        TellLong(D, &p);
+    told = LongTurn(p.Ps);
     SetDepth(&p, D->Depth, D->Rs);
     /* where every input of the vertex program comes from */
     for (i = 0; i < p.Vs->Inputs && i < T550_STREAMS; i++) {
@@ -1510,7 +1601,13 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
 #else
         if (Tighten(&p, s, C, low, high - low + 1, corners))
 #endif
+        {
+            T550_LONG *l = told ? LongBefore(D, &p, s, C, corners) : NULL;
+
             hr = Emit(D, &p, s, low, NULL, high - low + 1, ix, corners, p.Direct ? D->DcSerial : D->VcSerial, D->PcSerial);
+            if (l)
+                LongAfter(D, &p, l);
+        }
         UmDrop(ix);
         Trace("draw: type %u, %u corners of %u..%u -> %08lx\r\n", C->Prim, corners, low, high, hr);
         return hr;

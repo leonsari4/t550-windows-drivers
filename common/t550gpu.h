@@ -187,12 +187,19 @@ typedef struct _T550_BAD {
 #define T550_LONG_WORDS     1500
 #define T550_LONGS          3
 #define T550_LONG_FROM      200                         /* so many instructions of the chip make a program a long one */
+#define T550_LONG_VS        300
 typedef struct _T550_LONG {
     unsigned int Magic, Words, Chip, Key;               /* Words: of the text; Chip: instructions; Key: sum of the text */
     char         Name[20];
     unsigned int Target[6];                             /* width, height, format, blending; width and height of the part that is drawn */
     struct { unsigned int Width, Height, Format, Levels, Address, Filter, Linear; } Tex[4];
     unsigned int Const[32][4];                          /* floats */
+    /* the drawing that all this belongs to: the how many-th one with this program, and four pixels of the target before and after it */
+    unsigned int Draw, Before[4], After[4];
+    struct { unsigned int Low, Mean, High, Color; } Seen[2];                    /* its first two textures: opacity 0..255, mean colour */
+    unsigned int Inputs, VsWords;
+    struct { unsigned int Kind, First[4], Last[4]; } In[8];     /* use | its number << 8 | type << 16; floats of the first and of the last corner */
+    unsigned int VsConst[16][4], VsToken[T550_LONG_VS];
     unsigned int Token[T550_LONG_WORDS];
 } T550_LONG;
 

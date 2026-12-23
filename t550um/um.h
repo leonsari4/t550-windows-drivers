@@ -40,6 +40,7 @@ typedef struct _UM_RESOURCE {
 #define TWIN_GOOD   1
 #define TWIN_OFF    2                   /* something else has written to the surface, or it is not worth it */
 #define TWIN_MOST   0x400000u           /* 4 MB */
+#define TWIN_WHOLE  0x100000u           /* 1 MB, if the surface is written as a whole: perhaps it always is, like the pictures of a video */
 
 typedef struct _UM_SHADER {             /* a translated program (sm2.h without the empty places) */
     BOOL               Pixel;
@@ -63,7 +64,7 @@ typedef struct _UM_SHADER {             /* a translated program (sm2.h without t
     SH_STATE           State;           /* what it was translated for */
     struct _UM_SHADER *Next;            /* the same for another state */
     UINT               Route;           /* made by Direct: which coordinates go to which texture */
-    BOOL               Told;            /* a long one, already in the report (T550_LONG) */
+    UINT               Drawn;           /* a long one: how often (T550_LONG) */
     /* where it is in the buffer that is being filled, if Buffer says so */
     UINT               Buffer, Item, ConstBuffer, ConstItem, ConstSerial;
 } UM_SHADER;
@@ -81,7 +82,7 @@ typedef struct _UM_STREAM {
 } UM_STREAM;
 
 /* memory where new pictures wait while the chip still uses the surface that they are for (um.c, Upload) */
-#define UM_UPLOADS      6               /* one for each buffer on its way: Windows draws two or three pictures ahead */
+#define UM_UPLOADS      8               /* one for each buffer on its way: Windows draws two or three pictures ahead */
 #define UM_UPLOAD_LEAST 0x40000u        /* 256 KB */
 #define UM_UPLOAD_MOST  0x1000000u      /* 16 MB: nothing larger goes this way */
 #define UM_UPLOAD_KEEP  600             /* given back after so many buffers without use, some seconds */
@@ -157,6 +158,8 @@ VOID    UmTell(UM_DEVICE *D);           /* numbers for the report */
 VOID    UmTellBad(UM_DEVICE *D, const UINT *Code, UINT Words, UINT Error);     /* a program that could not be translated */
 HRESULT UmLevels(UM_DEVICE *D, UM_RESOURCE *R);        /* makes the smaller levels of a texture */
 VOID    UmEscape(UM_DEVICE *D, PVOID Data, UINT Bytes);  /* something for the report, to the kernel part */
+typedef VOID UM_SEE(PVOID Context, const UCHAR *Bits, const UM_SURFACE *S);
+BOOL    UmPeek(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, UM_SEE *See, PVOID Context);    /* a look at a picture as the chip leaves it: waits for all the work before */
 UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube);
 HRESULT UmSlow(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From);     /* like UmQuad, by the processor */
 #ifdef UM_TRACE
