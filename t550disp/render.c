@@ -141,14 +141,26 @@ typedef struct _DRAW_OP {
     T550_CMD_DRAW_DATA D;               /* and its textures */
 } DRAW_OP;
 
-C_ASSERT(TRIAL_BYTES <= UPLOAD_BYTES && DEPTH_BYTES <= UPLOAD_BYTES && DRAW_BEGIN_MAX + DRAW_WORDS_MAX <= AD_WORDS && LIST_WORDS > TILE_HEAD_MAX + 8 * DRAW_WORDS_MAX);
+C_ASSERT(TRIAL_BYTES <= UPLOAD_BYTES && DEPTH_BYTES <= UPLOAD_BYTES && BENCH_BYTES <= UPLOAD_BYTES && DRAW_BEGIN_MAX + DRAW_WORDS_MAX <= AD_WORDS && LIST_WORDS > TILE_HEAD_MAX + 40 * DRAW_WORDS_MAX);
+C_ASSERT(DRAW_BEGIN_MAX + TILE_BEGIN_MAX + TILE_ONE_MAX + (TILE_JOBS + 1) * TILE_PIECE + 3 <= AD_WORDS);     /* every tile fits into a list for the ring */
 C_ASSERT(FIELD_OFFSET(ITEM_OP, Dst) == FIELD_OFFSET(OP, Dst) && FIELD_OFFSET(DRAW_OP, Dst) == FIELD_OFFSET(OP, Dst) && sizeof(DRAW_OP) >= sizeof(OP));
 C_ASSERT(FIELD_OFFSET(ITEM_OP, Data) - sizeof(T550_CMD_ITEM_DATA) + 16 <= 160 && FIELD_OFFSET(DRAW_OP, D) <= 160 && sizeof(OP) <= 160);
 
 typedef struct _JOB {
-    ULONG  Fence, Bytes;
-    UCHAR *Ops;
+    ULONG     Fence, Bytes;
+    UCHAR    *Ops;
+    ULONGLONG AskedUs;                  /* when Windows gave it */
 } JOB;
+
+typedef struct _KIND {                  /* a kind of picture: see WantTiles */
+    ULONG Key, Used;                    /* Used: when it was last seen, 0 = free */
+    ULONG Part, Known, Rests;           /* the part of its areas that is really drawn, in 1/256; how often that was found out; pictures not timed */
+} KIND;
+
+typedef struct _PLAN {                  /* the picture that is being timed */
+    KIND     *Kind;                     /* NULL = none */
+    ULONGLONG Fixed, Areas, FromUs;     /* what it should take, in ns: whatever is drawn, for the whole areas; when it began */
+} PLAN;
 
 typedef struct _RENDER {
     /* the segment */
@@ -194,18 +206,34 @@ typedef struct _RENDER {
     /* drawing; only for the worker thread */
     ULONG            Draws, NoDraws, Restarts, HangValue;
     TRIAL_RESULT     Trial;
-    /* drawing with the depth test, tile by tile; only for the worker thread */
-    BOOLEAN          HasDepth, NoDepth; /* its trial was right; registry: never */
+    /* drawing tile by tile through the chip's own memory: with the depth test, and where it is faster; only for the worker thread */
+    BOOLEAN          HasTiles, NoTiles; /* its trial was right; registry: only for the depth test */
+    BOOLEAN          HasDepth, NoDepth; /* the same for the depth test; registry: never */
+    volatile LONG    BenchWanted;       /* measure Cost before the next job: the speed of the chip has changed */
+    DRAW_COST        Cost;
+    ULONG            Straight;          /* the picture that goes straight into memory in this job, 0 = not decided yet */
+    KIND             Kind[64];
+    ULONG            Kinds, KindClock;
+    PLAN             Plan;
+    ULONGLONG        TileSavedUs;       /* what the tiles should have saved */
+    ULONG            TileBlend;         /* pictures that went through the tiles only because of their transparent layers */
     BOOLEAN          TileOpen;          /* jobs are being collected for Tile */
+    BOOLEAN          InTiles;           /* they are being drawn */
+    ULONG            TileHangs;
     DEPTH_RESULT     DepthTrial;
     DRAW_ITEM        Own[TILE_OWN];
     DRAW_TILES       Tile;
-    ULONG            TileWords, TileRuns, TileJobs, Tiles, LongestTileUs;
+    TILE_JOB         TileList[TILE_JOBS];
+    ULONG            TileRuns, TileJobs, Tiles, LongestTileUs;
     ULONGLONG        TileUs;
     /* where the time goes, in microseconds */
     ULONGLONG        CpuUs, JobUs, ShowUs, LastShow;
     ULONG            CpuFills, CpuCopies, CpuKB, LongestJobUs, Gap[5];      /* Gap: time between two pictures: up to 20, 37, 54, 100, 500 ms */
     T550_SLOW        Slow, Now;         /* the slowest job so far, and the one at work */
+    /* pictures that came too late, 25 to 150 ms after the one before: what was it that took so long? */
+    volatile LONGLONG DrawAsked, DrawDone;      /* the last job that drew something: given by Windows, done */
+    ULONGLONG        CameUs, LateUs, LateAskUs, LateDrawUs;     /* LateUs = until Windows gave the job + drawing + the rest */
+    ULONG            LateTimes;
     ULONGLONG        KPixels, PsWork;   /* all jobs: 1024 pixels, and the same times the pixel program's length */
     BOOLEAN          MayFast;           /* t550plat has not taken its voltage back since the last question; ChipLock */
     BOOLEAN          NoFast, FastBad;   /* registry: always 266 MHz; it did not work at 400 */
@@ -522,8 +550,13 @@ static VOID DrawRun(RENDER *R)
     LockChip(R);
     R->WasFast = R->Chip.Fast;
     ok = AdrenoRun(&R->Chip, R->Words, R->WordCount);
-    if (!ok && R->Chip.Why == AD_HANG)
+    if (!ok && R->Chip.Why == AD_HANG) {
+        if (R->InTiles) {               /* not a second time: from now on straight into memory */
+            R->HasTiles = R->HasDepth = FALSE;
+            R->TileHangs++;
+        }
         Restart(R);
+    }
     UnlockChip(R);
 #ifdef T550_SIM
     if (!R->HasChip)
@@ -535,6 +568,8 @@ static VOID DrawRun(RENDER *R)
 }
 
 /* draws the collected jobs with the depth test: for every tile the same lists */
+static VOID Learn(RENDER *R);
+
 static VOID TileRun(RENDER *R)
 {
     const ULONGLONG t0 = TimeUs();
@@ -543,35 +578,169 @@ static VOID TileRun(RENDER *R)
     if (!R->TileOpen)
         return;
     R->TileOpen = FALSE;
-    DrawTilesLists(R->Lists + LISTS_AT, R->ListsPa + LISTS_AT, &R->Tile, R->TileWords, pa, words);
+    DrawTilesLists(R->Lists + LISTS_AT, R->ListsPa + LISTS_AT, &R->Tile, pa, words);
+    R->InTiles = TRUE;
     while ((n = DrawTilesRing(R->Words, AD_WORDS, &R->Tile, &tile, pa, words)) != 0) {
         R->WordCount = n;
         DrawRun(R);
     }
+    R->InTiles = FALSE;
+    Learn(R);
     R->TileRuns++;
-    R->Tiles += tile;
+    R->Tiles += R->Tile.Drawn;
     n = (ULONG)(TimeUs() - t0);
     R->TileUs += n;
     R->LongestTileUs = max(R->LongestTileUs, n);
 }
 
+/*
+ * Which way is faster for the picture that o begins? The clip rectangles of its jobs are only an upper limit of what they
+ * draw: Windows often gives the whole screen for a narrow strip. But pictures of the same kind come again and again, so the
+ * time that one takes tells which part of these areas is really drawn (KIND.Part), and that decides for the next one.
+ */
+#define CORNER_NS   25                  /* per corner: about ten steps of the chip */
+#define WHOLE       256
+
+static KIND *KindOf(RENDER *R, ULONG Key)
+{
+    KIND *k = &R->Kind[0];
+    ULONG i;
+
+    for (i = 0; i < ARRAYSIZE(R->Kind); i++) {
+        if (R->Kind[i].Key == Key && R->Kind[i].Used != 0) {
+            k = &R->Kind[i];
+            break;
+        }
+        if (R->Kind[i].Used < k->Used)
+            k = &R->Kind[i];            /* else the one that was not needed for the longest time */
+    }
+    if (i == ARRAYSIZE(R->Kind)) {
+        k->Key = Key;
+        k->Part = WHOLE;
+        k->Known = 0;
+        R->Kinds++;
+    }
+    k->Used = ++R->KindClock;
+    return k;
+}
+
+/* the picture that is being timed is complete, or something else follows: what does its time say? */
+static VOID Learn(RENDER *R)
+{
+    PLAN     *p = &R->Plan;
+    KIND     *k = p->Kind;
+    ULONGLONG ns, part;
+
+    if (!k)
+        return;
+    p->Kind = NULL;
+    DrawRun(R);
+    ns = (TimeUs() - p->FromUs) * 1000;
+    part = ns <= p->Fixed ? 0 : (ns - p->Fixed) * WHOLE / max(p->Areas, 1);
+    part = min(part, WHOLE);
+    k->Part = k->Known ? (3 * k->Part + (ULONG)part) / 4 : (ULONG)part;
+    k->Known++;
+}
+
+/* looks at all orders for the same picture in this buffer (up to End). *Deep: one of them needs the depth buffer, then there is no choice */
+static BOOLEAN WantTiles(RENDER *R, const DRAW_OP *o, const UCHAR *End, BOOLEAN *Deep)
+{
+    const UCHAR  *p = (const UCHAR *)o;
+    ULONGLONG     fixed[2] = {0}, areas[2] = {0}, ns[2];        /* straight, tiles */
+    ULONG         key = 0, i;
+    T550_BOX      box = o->D.Clip;
+    DRAW_TILES    t;
+    KIND         *kind;
+    BOOLEAN       want;
+    const BOOLEAN can = !R->NoTiles && DrawTilesFor(&t, &o->D, (ULONG)o->Dst, 0, FALSE, R->Own, NULL);
+
+    *Deep = FALSE;
+    R->Plan.Kind = NULL;
+    while (p < End && (SIZE_T)(End - p) >= sizeof(OP)) {
+        const DRAW_OP *q = (const DRAW_OP *)p;
+        const T550_CMD_DRAW_DATA *d = &q->D;
+        ULONGLONG job;
+        ULONG     w, h;
+
+        if (q->Size < sizeof(OP) || q->Size > (SIZE_T)(End - p))
+            break;
+        p += q->Size;
+        if (q->Kind == OP_ITEM)
+            continue;
+        if (q->Kind != OP_DRAW || q->Dst + d->Offset != o->Dst + o->D.Offset || d->Width != o->D.Width || d->Height != o->D.Height || d->Format != o->D.Format)
+            break;
+        if (R->HasDepth && DrawDepth(d)) {
+            *Deep = TRUE;
+            return TRUE;
+        }
+        if (!can)
+            continue;
+        w = (ULONG)(d->Clip.Right - d->Clip.Left);
+        h = (ULONG)(d->Clip.Bottom - d->Clip.Top);
+        job = R->Cost.Job + (ULONGLONG)d->Count * CORNER_NS;    /* once more in every tile */
+        fixed[0] += job;
+        fixed[1] += job * DrawTilesCount(&t, &d->Clip);
+        areas[0] += (ULONGLONG)w * h * (DrawBlends(d) ? R->Cost.Blend : R->Cost.Opaque) / 1024;
+        areas[1] += (ULONGLONG)w * h * R->Cost.Layer / 1024;
+        box.Left = min(box.Left, d->Clip.Left);
+        box.Top = min(box.Top, d->Clip.Top);
+        box.Right = max(box.Right, d->Clip.Right);
+        box.Bottom = max(box.Bottom, d->Clip.Bottom);
+        key = (key ^ (w / 64 | h / 64 << 8 | (ULONG)DrawBlends(d) << 16 | (ULONG)d->Textures << 17 | min(d->Count / 32, 255u) << 24)) * 0x01000193;
+    }
+    if (!can || fixed[0] + areas[0] < 1000000)  /* below 1 ms it does not matter */
+        return FALSE;
+    fixed[1] += (ULONGLONG)DrawTilesCount(&t, &box) * R->Cost.Tile;
+    kind = KindOf(R, key);
+    for (i = 0; i < 2; i++)
+        ns[i] = fixed[i] + areas[i] * kind->Part / WHOLE;
+    want = ns[1] + ns[1] / 8 < ns[0];
+    if (want)
+        R->TileSavedUs += (ns[0] - ns[1]) / 1000;
+    else if (kind->Known != 0 && ++kind->Rests % 32 != 0)
+        return FALSE;                   /* timing it costs a little, too: only now and then */
+    DrawRun(R);                         /* what came before it */
+    R->Plan.Kind = kind;
+    R->Plan.Fixed = fixed[want];
+    R->Plan.Areas = areas[want];
+    R->Plan.FromUs = TimeUs();
+    return want;
+}
+
 /* a job for the tiles; the first one opens them. FALSE = draw it straight into memory, without a depth test */
-static BOOLEAN TileJob(RENDER *R, const DRAW_OP *o)
+static BOOLEAN TileJob(RENDER *R, const DRAW_OP *o, const UCHAR *End)
 {
     ULONG *list = (ULONG *)(R->Lists + LISTS_AT + TILE_LIST_DRAW);
+    const ULONG target = (ULONG)o->Dst + o->D.Offset;
+    const BOOLEAN depth = DrawDepth(&o->D);
+    BOOLEAN deep;
 
-    if (R->TileOpen && (!DrawTilesSame(&R->Tile, &o->D, (ULONG)o->Dst, o->Z) || R->TileWords > LIST_WORDS - DRAW_WORDS_MAX))
+    if (R->TileOpen && (R->Tile.Words > LIST_WORDS - DRAW_WORDS_MAX || R->Tile.Jobs == TILE_JOBS)) {
+        R->Plan.Kind = NULL;            /* only a part of the picture: its time says nothing */
+        TileRun(R);
+    }
+    if (R->TileOpen && !DrawTilesSame(&R->Tile, &o->D, (ULONG)o->Dst, o->Z))
         TileRun(R);
     if (!R->TileOpen) {
-        if (!R->HasDepth || !DrawDepth(&o->D))
+        if (R->LastTarget != target) {
+            Learn(R);
+            R->Straight = 0;
+        }
+        if (!R->HasTiles || (depth && !R->HasDepth) || (R->Straight == target && !depth))
             return FALSE;
+        if (!WantTiles(R, o, End, &deep)) {
+            R->Straight = target;       /* the rest of this picture, too */
+            return FALSE;
+        }
         DrawRun(R);                     /* what came before it */
-        if (!DrawTilesFor(&R->Tile, &o->D, (ULONG)o->Dst, o->Z, R->Own))
+        if (!DrawTilesFor(&R->Tile, &o->D, (ULONG)o->Dst, o->Z, deep, R->Own, R->TileList))
             return FALSE;
-        R->TileWords = DrawTilesHead(list, &R->Tile);
+        R->Straight = 0;
+        R->TileBlend += !deep;
+        DrawTilesHead(list, &R->Tile);
         R->TileOpen = TRUE;
     }
-    R->TileWords += DrawTilesJob(list + R->TileWords, &R->Tile, &o->D, R->Item, o->Tex);
+    DrawTilesJob(list, &R->Tile, &o->D, R->Item, o->Tex);
     R->TileJobs++;
     return TRUE;
 }
@@ -625,7 +794,7 @@ static VOID NoteDraw(RENDER *R, const DRAW_OP *o)
     R->Now.Draw[i].Blend = d->BlendControl;
 }
 
-static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o)
+static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o, const UCHAR *End)
 {
     const T550_TEXTURE *t = (const T550_TEXTURE *)(&o->D + 1);
     ULONG               i;
@@ -637,7 +806,7 @@ static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o)
         if (!Seg(R, o->Tex[i], DrawTextureEnd(&t[i])))
             return FALSE;
     }
-    if (TileJob(R, o)) {
+    if (TileJob(R, o, End)) {
         NoteDraw(R, o);
         R->LastTarget = (ULONG)o->Dst + o->D.Offset;
         R->Draws++;
@@ -669,6 +838,8 @@ static VOID DoJob(const SCREEN *s, const JOB *j)
     C_ASSERT(AD_WORDS > DRAW_BEGIN_MAX + DRAW_SYNC_MAX + DRAW_WORDS_MAX);
     R->Items = R->Uploaded = R->WordCount = 0;
     R->TileOpen = FALSE;
+    R->Straight = R->LastTarget = 0;
+    R->Plan.Kind = NULL;
     RtlZeroMemory(&R->Now, sizeof(R->Now));
     while (j->Bytes - at >= sizeof(OP)) {
         const OP *o = (const OP *)(j->Ops + at);
@@ -687,13 +858,14 @@ static VOID DoJob(const SCREEN *s, const JOB *j)
         if (o->Kind == OP_ITEM || o->Kind == OP_DRAW) {
             ChipRun(R, batch, from, n); /* in the order given */
             n = 0;
-            if (!(o->Kind == OP_ITEM ? DoItem(R, (const ITEM_OP *)o) : DoDraw(R, (const DRAW_OP *)o)) && R->Bad++ == 0)
+            if (!(o->Kind == OP_ITEM ? DoItem(R, (const ITEM_OP *)o) : DoDraw(R, (const DRAW_OP *)o, j->Ops + j->Bytes)) && R->Bad++ == 0)
                 R->FirstBad = *o;
             R->Ops++;
             at += o->Size;
             continue;
         }
         TileRun(R);
+        Learn(R);
         DrawRun(R);
         if (ForChip(R, o, &batch[n])) {
             from[n++] = o;
@@ -712,9 +884,32 @@ static VOID DoJob(const SCREEN *s, const JOB *j)
     }
     ChipRun(R, batch, from, n);
     TileRun(R);
+    Learn(R);
     DrawRun(R);
     if (dirty)
         (VOID)InterlockedExchange(&R->Dirty, 1);
+}
+
+/* the chip has got its full speed: is drawing through its own memory still right, and what does it cost now? About 20 ms, in the memory of the jobs' data */
+static VOID Bench(RENDER *R)
+{
+    DEPTH_RESULT d;
+    BOOLEAN      ok;
+
+    if (!InterlockedExchange(&R->BenchWanted, 0) || !R->HasTiles || (R->HasChip && !R->Chip.On))
+        return;
+    LockChip(R);
+    ok = DepthTrial(R->Upload, R->UploadPa, R->Lists + LISTS_AT, R->ListsPa + LISTS_AT, R->Own, R->Words, AD_WORDS, TrialRun, R, &d);
+    if (d.Good < R->DepthTrial.Good) {  /* worse than at the start */
+        R->DepthTrial = d;
+        R->HasTiles = d.Good >= DEPTH_LAYERS;
+        R->HasDepth = FALSE;
+    }
+    if (R->HasTiles && (ok || d.Hang == 0))
+        (VOID)DrawBench(R->UploadPa, R->Lists + LISTS_AT, R->ListsPa + LISTS_AT, R->Own, R->Words, AD_WORDS, TrialRun, R, TimeUs, &R->Cost);
+    if (R->HasChip && !R->Chip.On && R->Chip.Why == AD_HANG)
+        Restart(R);
+    UnlockChip(R);
 }
 
 /* ---- the queue ---- */
@@ -760,6 +955,7 @@ static VOID Worker(PVOID Context)
             KeClearEvent(&R->Idle);
             KeReleaseInStackQueuedSpinLock(&q);
 
+            Bench(R);
             {
                 const ULONGLONG t0 = TimeUs();
                 ULONGLONG       us;
@@ -773,6 +969,10 @@ static VOID Worker(PVOID Context)
                     R->Slow.Us = (ULONG)us;
                 }
                 R->JobTime[us < 4000 ? 0 : us < 8000 ? 1 : us < 12000 ? 2 : us < 17000 ? 3 : 4]++;
+                if (R->Now.Draws != 0) {
+                    (VOID)InterlockedExchange64(&R->DrawAsked, (LONGLONG)j.AskedUs);
+                    (VOID)InterlockedExchange64(&R->DrawDone, (LONGLONG)TimeUs());
+                }
             }
             KeMemoryBarrier();
             R->Jobs++;
@@ -805,6 +1005,7 @@ static NTSTATUS APIENTRY RSubmit(const HANDLE Adapter, const DXGKARG_SUBMITCOMMA
         JOB *j = &R->Job[R->Head % QUEUE];
 
         j->Fence = A->SubmissionFenceId;
+        j->AskedUs = TimeUs();
         j->Bytes = 0;
         j->Ops = NULL;
         if (A->pDmaBufferPrivateData &&
@@ -875,6 +1076,20 @@ static NTSTATUS APIENTRY RDebugInfo(const HANDLE Adapter, const DXGKARG_COLLECTD
 }
 
 /* ---- the screen ---- */
+
+/* a new picture has come from Windows, whose drawing is done: if it is late, whose time was it? */
+static VOID CountLate(RENDER *R)
+{
+    const ULONGLONG now = TimeUs(), from = R->CameUs, asked = (ULONGLONG)R->DrawAsked, done = (ULONGLONG)R->DrawDone;
+
+    R->CameUs = now;
+    if (now - from < 25000 || now - from > 150000 || done < from || done > now || asked > done)
+        return;
+    R->LateTimes++;
+    R->LateUs += now - from;
+    R->LateAskUs += asked > from ? asked - from : 0;
+    R->LateDrawUs += done - max(asked, from);
+}
 
 /* a new picture is on its way to the panel */
 static VOID CountShow(RENDER *R)
@@ -1002,8 +1217,23 @@ static VOID FullReport(RENDER *R, HANDLE k)
     RegPut(k, L"Gap54", R->Gap[2]);
     RegPut(k, L"Gap100", R->Gap[3]);
     RegPut(k, L"Gap500", R->Gap[4]);
+    RegPut(k, L"LateTimes", R->LateTimes);
+    RegPut(k, L"LateMs", (ULONG)(R->LateUs / 1000));
+    RegPut(k, L"LateAskMs", (ULONG)(R->LateAskUs / 1000));
+    RegPut(k, L"LateDrawMs", (ULONG)(R->LateDrawUs / 1000));
+    RegPut(k, L"HasTiles", R->HasTiles);
     RegPut(k, L"HasDepth", R->HasDepth);
     RegPut(k, L"TileRuns", R->TileRuns);
+    RegPut(k, L"TileBlend", R->TileBlend);
+    RegPut(k, L"TileHangs", R->TileHangs);
+    RegPut(k, L"TileSavedMs", (ULONG)(R->TileSavedUs / 1000));
+    RegPut(k, L"TileKinds", R->Kinds);
+    RegPut(k, L"CostOpaque", R->Cost.Opaque);
+    RegPut(k, L"CostBlend", R->Cost.Blend);
+    RegPut(k, L"CostLayer", R->Cost.Layer);
+    RegPut(k, L"CostTile", R->Cost.Tile);
+    RegPut(k, L"CostJob", R->Cost.Job);
+    RegPut(k, L"CostTimes", R->Cost.Measured);
     RegPut(k, L"TileJobs", R->TileJobs);
     RegPut(k, L"Tiles", R->Tiles);
     RegPut(k, L"TileMs", (ULONG)(R->TileUs / 1000));
@@ -1119,10 +1349,13 @@ static VOID SpeedTick(RENDER *R)
         if (!ok) {
             ok = AdrenoFast(&R->Chip, TRUE);
             R->FastWhy = R->Chip.FastWhy;
-            if (ok)
+            if (ok) {
                 R->FastTimes++;
-            else if (R->FastWhy != AD_FAST_BUSY)
+                (VOID)InterlockedExchange(&R->BenchWanted, 1);
+            }
+            else if (R->FastWhy != AD_FAST_BUSY) {
                 R->FastBad = TRUE;
+            }
             if (!R->Chip.On && R->Chip.Why == AD_HANG)
                 Restart(R);
         }
@@ -1334,6 +1567,7 @@ static NTSTATUS APIENTRY RSetAddress(const HANDLE Adapter, const DXGKARG_SETVIDP
     }
     (VOID)InterlockedExchange(&R->Dirty, 1);
     R->Flips++;
+    CountLate(R);
     return STATUS_SUCCESS;
 }
 
@@ -2418,16 +2652,25 @@ static VOID SimSpeed(RENDER *R)
 #endif
 
 /*
- * The depth test is tried on its own: if it is wrong or the chip hangs, programs draw without it, as before, and the
- * desktop, which does not need it, is not touched by that. FALSE = the chip does not come back after a hang.
+ * Drawing through the chip's own memory and the depth test are tried on their own: if something is wrong or the chip
+ * hangs, everything is drawn without it, as before. FALSE = the chip does not come back after a hang.
  */
 static BOOLEAN StartDepth(RENDER *R)
 {
-    C_ASSERT(LISTS_BYTES - LISTS_AT >= TILE_LIST_DRAW + 8 * DRAW_WORDS_MAX * 4);
-    if (R->NoDepth || !DrawOwn(R->Lists, R->ListsPa, R->Own))
+    BOOLEAN ok;
+
+    if ((R->NoDepth && R->NoTiles) || !DrawOwn(R->Lists, R->ListsPa, R->Own))
         return TRUE;
-    R->HasDepth = DepthTrial(R->Upload, R->UploadPa, R->Lists + LISTS_AT, R->ListsPa + LISTS_AT, R->Own, R->Words, AD_WORDS, TrialRun, R, &R->DepthTrial);
-    if (R->HasDepth || !R->HasChip || R->Chip.On)
+    ok = DepthTrial(R->Upload, R->UploadPa, R->Lists + LISTS_AT, R->ListsPa + LISTS_AT, R->Own, R->Words, AD_WORDS, TrialRun, R, &R->DepthTrial);
+    R->HasTiles = R->DepthTrial.Good >= DEPTH_LAYERS;
+    R->HasDepth = ok && !R->NoDepth;
+    /* a first guess, from reports of the tablet; measured once the chip runs at its full speed */
+    R->Cost.Opaque = 3500;
+    R->Cost.Blend = 7500;
+    R->Cost.Layer = 2700;
+    R->Cost.Tile = 150000;
+    R->Cost.Job = 10000;
+    if (ok || !R->HasChip || R->Chip.On)
         return TRUE;
     return StartChip(R);
 }
@@ -2460,6 +2703,7 @@ static NTSTATUS RenderStart(SCREEN *s)
         R->NoDirect = RegGet(k, L"NoDirect") != 0;
         R->NoFast = RegGet(k, L"NoFast") != 0;
         R->NoDepth = RegGet(k, L"NoDepth") != 0;
+        R->NoTiles = RegGet(k, L"NoTiles") != 0;
         if (k)
             ZwClose(k);
     }
@@ -2517,8 +2761,10 @@ static NTSTATUS RenderStart(SCREEN *s)
     SimSpeed(R);
     if (!R->HasChip)
         (VOID)DrawTrial(R->Upload, R->UploadPa, R->Words, TrialRun, R, &R->Trial);
-    if (!R->HasChip)
+    if (!R->HasChip) {
         (VOID)StartDepth(R);
+        R->Cost.Opaque = R->Cost.Blend = 100000000;     /* everything through the tiles: that way is new */
+    }
 #endif
     InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
     for (i = 0; i < THREADS; i++) {

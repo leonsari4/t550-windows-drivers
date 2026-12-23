@@ -828,6 +828,7 @@ static ULONG *State(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Item
 /* ---- depth: through the chip's own small memory (fd3_gmem.c) ---- */
 
 #define SMALL_MEMORY    0x20000         /* 128 KB: a306 */
+#define TILE_LIST_OF_JOBS 2             /* of the four lists of a tile */
 #define SMALL_ALIGN     0x4000
 
 /* N / 2 as a floating point number; 0 < N < 2^24. The kernel part does without floating point */
@@ -872,24 +873,32 @@ BOOLEAN DrawOwn(volatile UCHAR *Mem, ULONG Pa, DRAW_ITEM *Own)
     return TRUE;
 }
 
-BOOLEAN DrawTilesFor(DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, ULONG Target, ULONG Depth, const DRAW_ITEM *Own)
+BOOLEAN DrawBlends(const T550_CMD_DRAW_DATA *D)
 {
-    const ULONG c = g_Fmt[Format(D->Format)].Unit, z = T550_DEPTH_BYTES(D->ZFormat);
+    return (D->Blend & A3_RB_MRT0_CONTROL_READ_DEST_ENABLE) != 0;
+}
+
+BOOLEAN DrawTilesFor(DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, ULONG Target, ULONG Depth, BOOLEAN Deep, const DRAW_ITEM *Own, TILE_JOB *Job)
+{
+    const ULONG c = g_Fmt[Format(D->Format)].Unit, z = Deep ? T550_DEPTH_BYTES(D->ZFormat) : 0;
     ULONG       w, h, best = ~0u;
 
-    if (z == 0)
+    if (Deep && z == 0)
         return FALSE;
     RtlZeroMemory(T, sizeof(*T));
     T->Own = Own;
+    T->Job = Job;
     T->Format = D->Format;
     T->Srgb = D->Srgb != 0;
     T->Width = D->Width;
     T->Height = D->Height;
     T->Pitch = D->Pitch;
     T->Pa = Target + D->Offset;
-    T->ZFormat = D->ZFormat;
-    T->ZPitch = D->ZPitch;
-    T->ZPa = Depth + D->ZOffset;
+    if (Deep) {
+        T->ZFormat = D->ZFormat;
+        T->ZPitch = D->ZPitch;
+        T->ZPa = Depth + D->ZOffset;
+    }
     T->Box.Left = T->Box.Top = SIZE_LIMIT;
     /* the size of tile that needs the fewest; both sides are multiples of 32 */
     for (w = 32; w <= 512; w += 32) {
@@ -905,6 +914,13 @@ BOOLEAN DrawTilesFor(DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, ULONG Target, U
         }
     }
     return TRUE;
+}
+
+ULONG DrawTilesCount(const DRAW_TILES *T, const T550_BOX *Box)
+{
+    if (Box->Left < 0 || Box->Top < 0 || Box->Left >= Box->Right || Box->Top >= Box->Bottom)
+        return 0;
+    return (((ULONG)Box->Right - 1) / T->BinW + 1 - (ULONG)Box->Left / T->BinW) * (((ULONG)Box->Bottom - 1) / T->BinH + 1 - (ULONG)Box->Top / T->BinH);
 }
 
 BOOLEAN DrawTilesSame(const DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, ULONG Target, ULONG Depth)
@@ -958,27 +974,61 @@ static ULONG Plain(ULONG F)
     return F == 22 ? 21 : F == 33 || F == 75 || F == 77 ? 32 : F == 51 || F == 80 ? RAW_88 : F;
 }
 
-ULONG DrawTilesHead(ULONG *Out, const DRAW_TILES *T)
+VOID DrawTilesHead(ULONG *List, DRAW_TILES *T)
 {
-    ULONG      *o = Out;
+    ULONG      *o = List;
     const ULONG f = Format(T->Format);
 
-    o = Two(o, REG_RB_DEPTH_INFO, A3_RB_DEPTH_INFO_DEPTH_BASE(T->ZBase) | A3_RB_DEPTH_INFO_DEPTH_FORMAT(T->ZFormat == 80 ? A3_DEPTHX_16 : A3_DEPTHX_24_8),
+    o = Two(o, REG_RB_DEPTH_INFO, T->ZFormat == 0 ? 0 : A3_RB_DEPTH_INFO_DEPTH_BASE(T->ZBase) | A3_RB_DEPTH_INFO_DEPTH_FORMAT(T->ZFormat == 80 ? A3_DEPTHX_16 : A3_DEPTHX_24_8),
             T->BinW * T550_DEPTH_BYTES(T->ZFormat) >> 3);
     o = Two(o, REG_RB_STENCIL_INFO, 0, 0);
     o = Surface(o, f, T->Srgb, TRUE, T->BinW * g_Fmt[f].Unit, 0);
-    return (ULONG)(o - Out);
+    T->Words = (ULONG)(o - List);
 }
 
-ULONG DrawTilesJob(ULONG *Out, DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex)
+VOID DrawTilesJob(ULONG *List, DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex)
 {
+    TILE_JOB *j = &T->Job[T->Jobs++];
+
+    j->L = (USHORT)D->Clip.Left;
+    j->T = (USHORT)D->Clip.Top;
+    j->R = (USHORT)D->Clip.Right;
+    j->B = (USHORT)D->Clip.Bottom;
+    j->At = T->Words;
     T->Box.Left = min(T->Box.Left, D->Clip.Left);
     T->Box.Top = min(T->Box.Top, D->Clip.Top);
     T->Box.Right = max(T->Box.Right, D->Clip.Right);
     T->Box.Bottom = max(T->Box.Bottom, D->Clip.Bottom);
     if ((D->Blend & A3_RB_MRT0_CONTROL_COMPONENT_ENABLE_MASK) != 0)
         T->Color = TRUE;
-    return (ULONG)(State(Out, D, Items, Tex, T->BinW) - Out);
+    if (DrawDepth(D) && ((D->DepthControl & A3_RB_DEPTH_CONTROL_Z_WRITE_ENABLE) != 0 || (D->StencilControl & A3_RB_STENCIL_CONTROL_STENCIL_ENABLE) != 0))
+        T->Deep = TRUE;
+    T->Words = (ULONG)(State(List + T->Words, D, Items, Tex, T->BinW) - List);
+}
+
+/* a picture as a texture over a whole picture of the same size, without changing a bit */
+static VOID Layer(T550_CMD_DRAW_DATA *D, T550_TEXTURE *T, ULONG Width, ULONG Height, ULONG Fmt, ULONG Pitch, const DRAW_ITEM *Own)
+{
+    DrawOwnJob(D, Width, Height, Fmt, 1, 4, 4, Own);
+    D->Pitch = Pitch;
+    D->Color = TILE_COPY_COLOR;
+    D->Links = 1;
+    D->Link[0].Reg = TILE_UV_OUT;
+    D->Link[0].Mask = 3;
+    D->Textures = 1;
+    RtlZeroMemory(T, sizeof(*T));
+    T->Format = Fmt;
+    T->Width = Width;
+    T->Height = Height;
+    T->Pitch = Pitch;
+    T->Levels = 1;
+    T->Samp0 = A3_TEX_SAMP0_WRAP_S(A3XX_TEX_CLAMP_TO_EDGE) | A3_TEX_SAMP0_WRAP_T(A3XX_TEX_CLAMP_TO_EDGE) | A3_TEX_SAMP0_WRAP_R(A3XX_TEX_CLAMP_TO_EDGE);
+    T->Samp1 = A3_TEX_SAMP1_MAX_LOD(8);
+}
+
+VOID DrawLayer(T550_CMD_DRAW_DATA *D, T550_TEXTURE *T, ULONG Width, ULONG Height, ULONG Pitch, const DRAW_ITEM *Own)
+{
+    Layer(D, T, Width, Height, 21, Pitch, Own);
 }
 
 /* the whole picture as a texture onto itself; of it only the tile gets through. The depth buffer goes in as if it were a picture (fd3_emit_tile_mem2gmem) */
@@ -988,20 +1038,7 @@ ULONG DrawTilesLoad(ULONG *Out, const DRAW_TILES *T, BOOLEAN Depth)
     const ULONG plain = Plain(Depth ? T->ZFormat : T->Format), f = Format(plain), pa = Depth ? T->ZPa : T->Pa;
     ULONG      *o = Out;
 
-    DrawOwnJob(&q.D, T->Width, T->Height, plain, 1, 4, 4, T->Own);
-    q.D.Color = TILE_COPY_COLOR;
-    q.D.Links = 1;
-    q.D.Link[0].Reg = TILE_UV_OUT;
-    q.D.Link[0].Mask = 3;
-    q.D.Textures = 1;
-    RtlZeroMemory(&q.T, sizeof(q.T));
-    q.T.Format = plain;
-    q.T.Width = T->Width;
-    q.T.Height = T->Height;
-    q.T.Pitch = Depth ? T->ZPitch : T->Pitch;
-    q.T.Levels = 1;
-    q.T.Samp0 = A3_TEX_SAMP0_WRAP_S(A3XX_TEX_CLAMP_TO_EDGE) | A3_TEX_SAMP0_WRAP_T(A3XX_TEX_CLAMP_TO_EDGE) | A3_TEX_SAMP0_WRAP_R(A3XX_TEX_CLAMP_TO_EDGE);
-    q.T.Samp1 = A3_TEX_SAMP1_MAX_LOD(8);
+    Layer(&q.D, &q.T, T->Width, T->Height, plain, Depth ? T->ZPitch : T->Pitch, T->Own);
     o = Two(o, REG_RB_DEPTH_INFO, 0, 0);
     o = Surface(o, f, 0, TRUE, T->BinW * g_Fmt[f].Unit, Depth ? T->ZBase : 0);
     return (ULONG)(State(o, &q.D, T->Own, &pa, T->BinW) - Out);
@@ -1056,7 +1093,8 @@ ULONG DrawTilesSave(ULONG *Out, const DRAW_TILES *T)
     o = Cmd(o, CP_WAIT_FOR_IDLE, 0);
     o = Load(o, A3_SB_FRAG_SHADER, A3_ST_CONSTANTS, d.PsConsts * 2, T->Own[3].Pa);
     o = Corners(o, &d, T->Own);
-    o = Save(o, &d, T, RB_COPY_DEPTH_STENCIL, T->ZBase, T->ZPa, T->ZPitch, Format(Plain(T->ZFormat)));
+    if (T->Deep)
+        o = Save(o, &d, T, RB_COPY_DEPTH_STENCIL, T->ZBase, T->ZPa, T->ZPitch, Format(Plain(T->ZFormat)));
     if (T->Color)
         o = Save(o, &d, T, RB_COPY_RESOLVE, 0, T->Pa, T->Pitch, Format(T->Format));
     o = One(o, REG_RB_MODE_CONTROL, A3_RB_MODE_CONTROL_RENDER_MODE(RB_RENDERING_PASS) | A3_RB_MODE_CONTROL_MARB_CACHE_SPLIT_MODE | A3_RB_MODE_CONTROL_MRT(0));
@@ -1075,22 +1113,64 @@ ULONG DrawTilesBegin(ULONG *Out, const DRAW_TILES *T)
     return (ULONG)(o - Out);
 }
 
-/* fd3_emit_tile_prep, fd3_emit_tile_renderprep; tiles that no job can change are left out */
-ULONG DrawTilesOne(ULONG *Out, const DRAW_TILES *T, ULONG N, const ULONG *Pa, const ULONG *Words)
+/* tiles outside of what the jobs can change are not counted */
+BOOLEAN DrawTilesPlace(const DRAW_TILES *T, ULONG N, T550_BOX *Box)
 {
-    ULONG *o = Out, i, left, top, across, x1, y1, x2, y2;
+    ULONG left, top, across;
 
     if (T->Box.Left < 0 || T->Box.Top < 0 || T->Box.Left >= T->Box.Right || T->Box.Top >= T->Box.Bottom || (ULONG)T->Box.Right > T->Width || (ULONG)T->Box.Bottom > T->Height)
-        return 0;
+        return FALSE;
     left = (ULONG)T->Box.Left / T->BinW;
     top = (ULONG)T->Box.Top / T->BinH;
     across = ((ULONG)T->Box.Right - 1) / T->BinW + 1 - left;
     if (N >= across * (((ULONG)T->Box.Bottom - 1) / T->BinH + 1 - top))
-        return 0;
-    x1 = (left + N % across) * T->BinW;
-    y1 = (top + N / across) * T->BinH;
-    x2 = min(x1 + T->BinW, T->Width) - 1;
-    y2 = min(y1 + T->BinH, T->Height) - 1;
+        return FALSE;
+    Box->Left = (int)((left + N % across) * T->BinW);
+    Box->Top = (int)((top + N / across) * T->BinH);
+    Box->Right = (int)min((ULONG)Box->Left + T->BinW, T->Width);
+    Box->Bottom = (int)min((ULONG)Box->Top + T->BinH, T->Height);
+    return TRUE;
+}
+
+static ULONG *Call(ULONG *o, ULONG Pa, ULONG Words)
+{
+    *o++ = P3(CP_INDIRECT_BUFFER_PFE, 2);
+    *o++ = Pa;
+    *o++ = Words;
+    *o++ = 0x80000000;                  /* OUT_PKT2 */
+    return o;
+}
+
+/* every job sets everything that it needs: one that is left out does not matter to those after it */
+ULONG DrawTilesPieces(ULONG *Out, const DRAW_TILES *T, const T550_BOX *Box, ULONG Pa)
+{
+    ULONG from = 0, n = 0, some = 0, i;
+
+    C_ASSERT(TILE_PIECE == 4);
+    for (i = 0; i <= T->Jobs; i++) {
+        const TILE_JOB *j = i < T->Jobs ? &T->Job[i] : NULL;
+        const ULONG     to = j ? j->At : T->Words;
+
+        if (j && j->L < Box->Right && j->R > Box->Left && j->T < Box->Bottom && j->B > Box->Top) {
+            some++;
+            continue;
+        }
+        if (to > from) {
+            if (Out)
+                (VOID)Call(Out + n * TILE_PIECE, Pa + from * 4, to - from);
+            n++;
+        }
+        from = i + 1 < T->Jobs ? T->Job[i + 1].At : T->Words;
+    }
+    return some ? n : 0;
+}
+
+/* fd3_emit_tile_prep, fd3_emit_tile_renderprep */
+ULONG DrawTilesOne(ULONG *Out, const DRAW_TILES *T, const T550_BOX *Box, const ULONG *Pa, const ULONG *Words)
+{
+    const ULONG x1 = (ULONG)Box->Left, y1 = (ULONG)Box->Top, x2 = (ULONG)Box->Right - 1, y2 = (ULONG)Box->Bottom - 1;
+    ULONG      *o = Out, i;
+
     o = One(o, REG_RB_MODE_CONTROL, A3_RB_MODE_CONTROL_RENDER_MODE(RB_RENDERING_PASS) | A3_RB_MODE_CONTROL_MARB_CACHE_SPLIT_MODE | A3_RB_MODE_CONTROL_MRT(0));
     o = One(o, REG_PC_VSTREAM_CONTROL, 0);
     *o++ = P3(CP_SET_BIN, 3);
@@ -1101,18 +1181,16 @@ ULONG DrawTilesOne(ULONG *Out, const DRAW_TILES *T, ULONG N, const ULONG *Pa, co
     o = Two(o, REG_GRAS_SC_SCREEN_SCISSOR_TL, A3_GRAS_SC_SCREEN_SCISSOR_TL_X(x1) | A3_GRAS_SC_SCREEN_SCISSOR_TL_Y(y1),
             A3_GRAS_SC_SCREEN_SCISSOR_BR_X(x2) | A3_GRAS_SC_SCREEN_SCISSOR_BR_Y(y2));
     for (i = 0; i < TILE_LISTS; i++) {
-        if (Words[i] == 0)
-            continue;
-        *o++ = P3(CP_INDIRECT_BUFFER_PFE, 2);
-        *o++ = Pa[i];
-        *o++ = Words[i];
-        *o++ = 0x80000000;              /* OUT_PKT2 */
+        if (i == TILE_LIST_OF_JOBS)
+            o += DrawTilesPieces(o, T, Box, Pa[i]) * TILE_PIECE;
+        else if (Words[i] != 0)
+            o = Call(o, Pa[i], Words[i]);
     }
     o = Cmd(o, CP_WAIT_FOR_IDLE, 0);
     return (ULONG)(o - Out);
 }
 
-VOID DrawTilesLists(UCHAR *Mem, ULONG Pa, const DRAW_TILES *T, ULONG Drawing, ULONG *ListPa, ULONG *ListWords)
+VOID DrawTilesLists(UCHAR *Mem, ULONG Pa, const DRAW_TILES *T, ULONG *ListPa, ULONG *ListWords)
 {
     C_ASSERT(TILE_LOAD_MAX * 4 <= TILE_LIST_DEPTH - TILE_LIST_COLOR && TILE_LOAD_MAX * 4 <= TILE_LIST_SAVE - TILE_LIST_DEPTH && TILE_SAVE_MAX * 4 <= TILE_LIST_DRAW - TILE_LIST_SAVE);
     ListPa[0] = Pa + TILE_LIST_COLOR;
@@ -1120,21 +1198,27 @@ VOID DrawTilesLists(UCHAR *Mem, ULONG Pa, const DRAW_TILES *T, ULONG Drawing, UL
     ListPa[2] = Pa + TILE_LIST_DRAW;
     ListPa[3] = Pa + TILE_LIST_SAVE;
     ListWords[0] = T->Color ? DrawTilesLoad((ULONG *)(Mem + TILE_LIST_COLOR), T, FALSE) : 0;
-    ListWords[1] = DrawTilesLoad((ULONG *)(Mem + TILE_LIST_DEPTH), T, TRUE);
-    ListWords[2] = Drawing;
-    ListWords[3] = DrawTilesSave((ULONG *)(Mem + TILE_LIST_SAVE), T);
+    ListWords[1] = T->ZFormat != 0 ? DrawTilesLoad((ULONG *)(Mem + TILE_LIST_DEPTH), T, TRUE) : 0;
+    ListWords[TILE_LIST_OF_JOBS] = T->Words;
+    ListWords[3] = T->Color || T->Deep ? DrawTilesSave((ULONG *)(Mem + TILE_LIST_SAVE), T) : 0;
 }
 
-ULONG DrawTilesRing(ULONG *Out, ULONG Room, const DRAW_TILES *T, ULONG *Tile, const ULONG *ListPa, const ULONG *ListWords)
+ULONG DrawTilesRing(ULONG *Out, ULONG Room, DRAW_TILES *T, ULONG *Tile, const ULONG *ListPa, const ULONG *ListWords)
 {
-    ULONG n = DrawBegin(Out), one, some = 0;
+    ULONG    n = DrawBegin(Out), some = 0, pieces;
+    T550_BOX box;
 
     n += DrawTilesBegin(Out + n, T);
-    while (n + TILE_ONE_MAX + 3 <= Room && (one = DrawTilesOne(Out + n, T, *Tile, ListPa, ListWords)) != 0) {
-        n += one;
+    for (; DrawTilesPlace(T, *Tile, &box); (*Tile)++) {
+        pieces = DrawTilesPieces(NULL, T, &box, 0);
+        if (pieces == 0)
+            continue;                   /* no job touches it */
+        if (n + TILE_ONE_MAX + pieces * TILE_PIECE + 3 > Room)
+            break;
+        n += DrawTilesOne(Out + n, T, &box, ListPa, ListWords);
         some++;
-        (*Tile)++;
     }
+    T->Drawn += some;
     if (some)                           /* later drawing goes straight into memory and has no depth buffer */
         n = (ULONG)(Two(Out + n, REG_RB_DEPTH_INFO, 0, 0) - Out);
     return some ? n : 0;

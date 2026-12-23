@@ -113,6 +113,7 @@ BOOLEAN DrawTrial(volatile UCHAR *Mem, ULONG Pa, ULONG *Words, TRIAL_RUN Run, PV
 #define COLOR_AT    0x01000
 #define DEPTH_AT    0x08000             /* 24 bits and stencil */
 #define DEPTH16_AT  0x10000
+#define STRAIGHT_AT 0x14000             /* the layers once more, not through the small memory */
 #define D_LESS      (A3_RB_DEPTH_CONTROL_Z_TEST_ENABLE | A3_RB_DEPTH_CONTROL_Z_READ_ENABLE | A3_RB_DEPTH_CONTROL_ZFUNC(FUNC_LESS))
 #define D_FUNC(f)   (A3_RB_DEPTH_CONTROL_Z_TEST_ENABLE | A3_RB_DEPTH_CONTROL_Z_READ_ENABLE | A3_RB_DEPTH_CONTROL_ZFUNC(f))
 #define D_WRITE     A3_RB_DEPTH_CONTROL_Z_WRITE_ENABLE
@@ -121,19 +122,20 @@ BOOLEAN DrawTrial(volatile UCHAR *Mem, ULONG Pa, ULONG *Words, TRIAL_RUN Run, PV
 
 /* rectangles in one colour at one depth. Depth in quarters, so that the wanted picture needs no floating point */
 static const struct { UCHAR Step, Color, Quarter, L, T, R, B; ULONG Depth, Stencil, Ref; } s_Rect[] = {
-    {1, 7, 1, 0, 0, DW, DH,  D_FUNC(FUNC_NEVER) | D_WRITE, 0, 0},                                               /* nothing may change */
-    {2, 1, 4, 0, 0, DW, DH,  D_FUNC(FUNC_ALWAYS) | D_WRITE, S_ON(FUNC_ALWAYS, A3_STENCIL_REPLACE), S_REF(0)},   /* everything clear */
-    {2, 4, 1, 5, 4, 60, 30,  D_LESS | D_WRITE, 0, 0},
-    {2, 2, 2, 30, 10, 95, 36, D_LESS | D_WRITE, S_ON(FUNC_ALWAYS, A3_STENCIL_INCR_CLAMP), S_REF(0)},            /* behind the one before */
-    {3, 6, 2, 0, 0, DW, 20,  D_FUNC(FUNC_LEQUAL), 0, 0},
-    {3, 7, 3, 20, 0, 80, DH, D_FUNC(FUNC_ALWAYS), S_ON(FUNC_EQUAL, A3_STENCIL_KEEP), S_REF(1)},
-    {3, 0, 1, 0, 0, DW, DH,  D_FUNC(FUNC_ALWAYS), S_ON(FUNC_LESS, A3_STENCIL_KEEP), S_REF(9)},                  /* nowhere: 9 is not below it */
-    {4, 3, 3, 0, 0, DW, DH,  D_FUNC(FUNC_ALWAYS) | D_WRITE, 0, 0},
-    {4, 5, 2, 0, 0, 40, DH,  D_FUNC(FUNC_GREATER) | D_WRITE, 0, 0},                                             /* nowhere */
-    {4, 5, 2, 10, 5, 90, 35, D_LESS | D_WRITE, 0, 0},
-    {4, 4, 3, 50, 0, DW, DH, D_LESS, 0, 0},                                                                     /* nowhere: as far as the first */
+    {2, 7, 1, 0, 0, DW, DH,  D_FUNC(FUNC_NEVER) | D_WRITE, 0, 0},                                               /* nothing may change */
+    {3, 1, 4, 0, 0, DW, DH,  D_FUNC(FUNC_ALWAYS) | D_WRITE, S_ON(FUNC_ALWAYS, A3_STENCIL_REPLACE), S_REF(0)},   /* everything clear */
+    {3, 4, 1, 5, 4, 60, 30,  D_LESS | D_WRITE, 0, 0},
+    {3, 2, 2, 30, 10, 95, 36, D_LESS | D_WRITE, S_ON(FUNC_ALWAYS, A3_STENCIL_INCR_CLAMP), S_REF(0)},            /* behind the one before */
+    {4, 6, 2, 0, 0, DW, 20,  D_FUNC(FUNC_LEQUAL), 0, 0},
+    {4, 7, 3, 20, 0, 80, DH, D_FUNC(FUNC_ALWAYS), S_ON(FUNC_EQUAL, A3_STENCIL_KEEP), S_REF(1)},
+    {4, 0, 1, 0, 0, DW, DH,  D_FUNC(FUNC_ALWAYS), S_ON(FUNC_LESS, A3_STENCIL_KEEP), S_REF(9)},                  /* nowhere: 9 is not below it */
+    {5, 3, 3, 0, 0, DW, DH,  D_FUNC(FUNC_ALWAYS) | D_WRITE, 0, 0},
+    {5, 5, 2, 0, 0, 40, DH,  D_FUNC(FUNC_GREATER) | D_WRITE, 0, 0},                                             /* nowhere */
+    {5, 5, 2, 10, 5, 90, 35, D_LESS | D_WRITE, 0, 0},
+    {5, 4, 3, 50, 0, DW, DH, D_LESS, 0, 0},                                                                     /* nowhere: as far as the first */
 };
 static UCHAR s_Color[DW * DH], s_Z[DW * DH], s_S[DW * DH];      /* the wanted picture */
+static TILE_JOB s_Job[TILE_JOBS];       /* only one trial or measurement runs at a time */
 
 static BOOLEAN Passes(ULONG F, ULONG A, ULONG B)
 {
@@ -175,6 +177,95 @@ static ULONG Pattern(ULONG I)
     return I * 0x9E3779B1u ^ 0x5A17C3E5u;
 }
 
+/* transparent as in Windows' desktop: the colours are multiplied with alpha already */
+static VOID Glass(T550_CMD_DRAW_DATA *D)
+{
+    D->Blend |= A3_RB_MRT0_CONTROL_READ_DEST_ENABLE | A3_RB_MRT0_CONTROL_BLEND | A3_RB_MRT0_CONTROL_BLEND2;
+    D->BlendControl |= A3_RB_MRT0_BLEND_CONTROL_RGB_DEST_FACTOR(FACTOR_ONE_MINUS_SRC_ALPHA) | A3_RB_MRT0_BLEND_CONTROL_ALPHA_DEST_FACTOR(FACTOR_ONE_MINUS_SRC_ALPHA);
+}
+
+/* sends all tiles; FALSE = the chip hangs */
+static BOOLEAN AllTiles(UCHAR *Lists, ULONG ListsPa, DRAW_TILES *T, ULONG *Words, ULONG Room, TRIAL_RUN Run, PVOID Context)
+{
+    ULONG tile = 0, n, pa[TILE_LISTS], len[TILE_LISTS];
+
+    DrawTilesLists(Lists, ListsPa, T, pa, len);
+    while ((n = DrawTilesRing(Words, Room, T, &tile, pa, len)) != 0) {
+        if (!Run(Context, Words, n))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* transparent layers through the small memory have to give the same picture as straight into memory; that way was tried before (DrawTrial) */
+static BOOLEAN LayerTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, ULONG *Words, ULONG Room, TRIAL_RUN Run, PVOID Context, DEPTH_RESULT *Out)
+{
+    static const struct { UCHAR Picture, Glass, L, T, R, B; } layer[] = {
+        {1, 1, 0, 0, DW, DH}, {0, 1, 10, 3, 90, 33}, {1, 0, 70, 20, 97, 39}, {1, 1, 40, 0, 77, DH}, {0, 1, 0, 20, DW, 21}, {0, 0, 33, 33, 34, 34},
+    };
+    static const ULONG tint[4] = {0x3E800000, 0x3F000000, 0, 0x3F000000};       /* 0.25, 0.5, 0, 0.5: half transparent */
+    struct { T550_CMD_DRAW_DATA D; T550_TEXTURE T; } q;
+    volatile ULONG *small = (volatile ULONG *)(Mem + COLOR_AT), *straight = (volatile ULONG *)(Mem + STRAIGHT_AT), *from = (volatile ULONG *)(Mem + DEPTH_AT), *c = (volatile ULONG *)Mem;
+    const ULONG     texture = Pa + DEPTH_AT;
+    DRAW_TILES      tiles;
+    DRAW_ITEM       item[TILE_OWN + 1];
+    ULONG           i, n = DrawBegin(Words);
+
+    C_ASSERT(STRAIGHT_AT + DPITCH * DH <= DEPTH_BYTES && DEPTH16_AT + DZPITCH16 * DH <= STRAIGHT_AT);
+    if (Room < DRAW_BEGIN_MAX + ARRAYSIZE(layer) * DRAW_WORDS_MAX)
+        return FALSE;
+    for (i = 0; i < DPITCH / 4 * DH; i++) {
+        small[i] = straight[i] = Pattern(i);
+        from[i] = Pattern(i + 0x20000);
+    }
+    for (i = 0; i < 4; i++)
+        c[i] = tint[i];
+    for (i = 0; i < TILE_OWN; i++)
+        item[i] = Own[i];
+    RtlZeroMemory(&item[TILE_OWN], sizeof(item[0]));
+    item[TILE_OWN].Bytes = 16;
+    item[TILE_OWN].Pa = Pa;
+    for (i = 0; i < ARRAYSIZE(layer); i++) {
+        if (layer[i].Picture) {
+            DrawLayer(&q.D, &q.T, DW, DH, DPITCH, Own);
+        } else {
+            DrawOwnJob(&q.D, DW, DH, 21, 2, 4, 4, Own);
+            q.D.PsConst = TILE_OWN;
+            q.D.Color = 0;
+            q.D.Pitch = DPITCH;
+        }
+        if (layer[i].Glass)
+            Glass(&q.D);
+        q.D.Clip.Left = layer[i].L;
+        q.D.Clip.Top = layer[i].T;
+        q.D.Clip.Right = layer[i].R;
+        q.D.Clip.Bottom = layer[i].B;
+        if (i == 0) {
+            if (!DrawTilesFor(&tiles, &q.D, Pa + COLOR_AT, 0, FALSE, Own, s_Job))
+                return FALSE;
+            tiles.BinW = tiles.BinH = 32;       /* small ones, so that there are many */
+            DrawTilesHead((ULONG *)(Lists + TILE_LIST_DRAW), &tiles);
+        }
+        DrawTilesJob((ULONG *)(Lists + TILE_LIST_DRAW), &tiles, &q.D, item, &texture);
+        n += DrawWords(Words + n, &q.D, item, Pa + STRAIGHT_AT, &texture);
+    }
+    if (!Run(Context, Words, n) || !AllTiles(Lists, ListsPa, &tiles, Words, Room, Run, Context)) {
+        Out->Hang = DEPTH_LAYERS;
+        return FALSE;
+    }
+    for (i = 0; i < DPITCH / 4 * DH; i++) {
+        const ULONG got = small[i], want = straight[i];
+
+        Out->Changed += want != Pattern(i);
+        if (Off(got, want) > TOLERANCE && Out->Wrong++ == 0) {
+            Out->Place = i / (DPITCH / 4) << 16 | i % (DPITCH / 4);
+            Out->Got = got;
+            Out->Want = want;
+        }
+    }
+    return Out->Wrong == 0 && Out->Changed > DW * DH / 2;
+}
+
 BOOLEAN DepthTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, ULONG *Words, ULONG Room, TRIAL_RUN Run, PVOID Context, DEPTH_RESULT *Out)
 {
     static const ULONG quarter[5] = {0, 0x3E800000, 0x3F000000, 0x3F400000, 0x3F800000};
@@ -183,18 +274,20 @@ BOOLEAN DepthTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG ListsPa, c
     T550_CMD_DRAW_DATA d;
     DRAW_TILES         tiles;
     DRAW_ITEM          item[TILE_OWN + 1];
-    ULONG              step, i, k, x, y, words, tile, n, pa[TILE_LISTS], len[TILE_LISTS];
+    ULONG              step, i, k, x, y;
 
     RtlZeroMemory(Out, sizeof(*Out));
+    if (!LayerTrial(Mem, Pa, Lists, ListsPa, Own, Words, Room, Run, Context, Out))
+        return FALSE;
+    Out->Good = DEPTH_LAYERS;
     for (i = 0; i < DPITCH / 4 * DH; i++) {
         color[i] = Pattern(i);
         depth[i] = Pattern(i + 0x10000);
     }
-    for (step = 1; step <= DEPTH_STEPS; step++) {
-        const BOOLEAN deep = step < 4;
+    for (step = 2; step <= DEPTH_STEPS; step++) {
+        const BOOLEAN deep = step < 5;
         BOOLEAN       first = TRUE;
 
-        words = 0;
         for (i = 0; i < ARRAYSIZE(s_Rect); i++) {
             volatile ULONG *c = (volatile ULONG *)(Mem + 256 * i);
 
@@ -223,38 +316,34 @@ BOOLEAN DepthTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG ListsPa, c
             d.StencilControl = s_Rect[i].Stencil;
             d.StencilMask[0] = d.StencilMask[1] = s_Rect[i].Ref;
             if (first) {
-                if (!DrawTilesFor(&tiles, &d, Pa + COLOR_AT, Pa + (deep ? DEPTH_AT : DEPTH16_AT), Own))
+                if (!DrawTilesFor(&tiles, &d, Pa + COLOR_AT, Pa + (deep ? DEPTH_AT : DEPTH16_AT), TRUE, Own, s_Job))
                     return FALSE;
-                if (step != 3) {        /* small tiles, so that there are many; step 3 takes the usual size */
-                    tiles.BinW = step == 4 ? 64 : 32;
+                if (step != 4) {        /* small tiles, so that there are many; step 4 takes the usual size */
+                    tiles.BinW = step == 5 ? 64 : 32;
                     tiles.BinH = 32;
                     tiles.ZBase = 0x4000;
                 }
-                words = DrawTilesHead((ULONG *)(Lists + TILE_LIST_DRAW), &tiles);
+                DrawTilesHead((ULONG *)(Lists + TILE_LIST_DRAW), &tiles);
                 first = FALSE;
             }
-            words += DrawTilesJob((ULONG *)(Lists + TILE_LIST_DRAW) + words, &tiles, &d, item, NULL);
-            if (step != 1)
+            DrawTilesJob((ULONG *)(Lists + TILE_LIST_DRAW), &tiles, &d, item, NULL);
+            if (step != 2)
                 Wanted(i);
         }
-        DrawTilesLists(Lists, ListsPa, &tiles, words, pa, len);
-        tile = 0;
-        while ((n = DrawTilesRing(Words, Room, &tiles, &tile, pa, len)) != 0) {
-            if (!Run(Context, Words, n)) {
-                Out->Hang = step;
-                return FALSE;
-            }
+        if (!AllTiles(Lists, ListsPa, &tiles, Words, Room, Run, Context)) {
+            Out->Hang = step;
+            return FALSE;
         }
         for (y = 0; y < DH; y++) {      /* also what lies between the lines */
             for (x = 0; x < DPITCH / 4; x++) {
-                const ULONG at = y * DPITCH / 4 + x, got = color[at], want = step == 1 || x >= DW ? Pattern(at) : Word(s_Color[y * DW + x]), z = depth[at];
+                const ULONG at = y * DPITCH / 4 + x, got = color[at], want = step == 2 || x >= DW ? Pattern(at) : Word(s_Color[y * DW + x]), z = depth[at];
 
                 if (got != want && Out->Wrong++ == 0) {
                     Out->Place = y << 16 | x;
                     Out->Got = got;
                     Out->Want = want;
                 }
-                if ((step == 1 || x >= DW) && z != Pattern(at + 0x10000) && Out->Wrong++ == 0) {
+                if ((step == 2 || x >= DW) && z != Pattern(at + 0x10000) && Out->Wrong++ == 0) {
                     Out->Place = 0x80000000 | y << 16 | x;
                     Out->Got = z;
                     Out->Want = Pattern(at + 0x10000);
@@ -265,5 +354,79 @@ BOOLEAN DepthTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG ListsPa, c
             return FALSE;
         Out->Good = step;
     }
+    return TRUE;
+}
+
+/* ---- what drawing costs ---- */
+
+#define LAYERS  8
+#define SMALLS  32                      /* jobs of one pixel */
+#define KINDS   5
+
+static ULONG Us(BENCH_CLOCK Clock, ULONGLONG T0)
+{
+    const ULONGLONG us = Clock() - T0;
+
+    return us > 1000000 ? 1000000 : (ULONG)us;
+}
+
+BOOLEAN DrawBench(ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, ULONG *Words, ULONG Room, TRIAL_RUN Run, PVOID Context, BENCH_CLOCK Clock, DRAW_COST *Cost)
+{
+    struct { T550_CMD_DRAW_DATA D; T550_TEXTURE T; } q;
+    const ULONG texture = Pa + BENCH_BYTES / 2;
+    DRAW_TILES  tiles;
+    ULONG       best[KINDS] = {~0u, ~0u, ~0u, ~0u, ~0u}, round, kind, i, n, layer;
+
+    C_ASSERT(BENCH_W * BENCH_H * 4 <= BENCH_BYTES / 2);
+    if (Room < DRAW_BEGIN_MAX + LAYERS * DRAW_WORDS_MAX)
+        return FALSE;
+    for (round = 0; round < 3; round++) {
+        /* straight: without, with transparency; tiles: 1 layer, 1 + LAYERS layers, 1 layer + SMALLS tiny jobs */
+        for (kind = 0; kind < KINDS; kind++) {
+            const ULONG layers = kind < 2 ? LAYERS : kind == 2 ? 1 : 1 + (kind == 3 ? LAYERS : SMALLS);
+            ULONGLONG   t0;
+
+            DrawLayer(&q.D, &q.T, BENCH_W, BENCH_H, BENCH_W * 4, Own);
+            if (kind != 0)
+                Glass(&q.D);
+            if (kind < 2) {
+                n = DrawBegin(Words);
+                for (i = 0; i < layers; i++)
+                    n += DrawWords(Words + n, &q.D, Own, Pa, &texture);
+                t0 = Clock();
+                if (!Run(Context, Words, n))
+                    return FALSE;
+                best[kind] = min(best[kind], Us(Clock, t0));
+                continue;
+            }
+            if (!DrawTilesFor(&tiles, &q.D, Pa, 0, FALSE, Own, s_Job))
+                return FALSE;
+            DrawTilesHead((ULONG *)(Lists + TILE_LIST_DRAW), &tiles);
+            for (i = 0; i < layers; i++) {
+                if (kind == 4 && i == 1)
+                    q.D.Clip.Right = q.D.Clip.Bottom = 1;
+                DrawTilesJob((ULONG *)(Lists + TILE_LIST_DRAW), &tiles, &q.D, Own, &texture);
+            }
+            t0 = Clock();
+            if (!AllTiles(Lists, ListsPa, &tiles, Words, Room, Run, Context))
+                return FALSE;
+            best[kind] = min(best[kind], Us(Clock, t0));
+            if (tiles.Drawn != 1)
+                return FALSE;
+        }
+    }
+    for (i = 0; i < KINDS; i++) {
+        if (best[i] == 0 || best[i] >= 100000)
+            return FALSE;
+    }
+    if (best[3] <= best[2] || best[4] < best[2])
+        return FALSE;
+    Cost->Opaque = best[0] * 1000 / (LAYERS * BENCH_K);
+    Cost->Blend = best[1] * 1000 / (LAYERS * BENCH_K);
+    Cost->Layer = (best[3] - best[2]) * 1000 / (LAYERS * BENCH_K);
+    Cost->Job = (best[4] - best[2]) * 1000 / SMALLS;
+    layer = Cost->Layer * BENCH_K;
+    Cost->Tile = best[2] * 1000 > layer + 1000 ? best[2] * 1000 - layer : 1000;
+    Cost->Measured++;
     return TRUE;
 }

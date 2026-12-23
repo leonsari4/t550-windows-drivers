@@ -1515,6 +1515,7 @@ static void ApDrawing(const char *What, HKEY Root, const wchar_t *Key)
     TRIAL_RESULT r;
     T550_STAT    s[T550_STATS];
     T550_SLOW    slow;
+    DEPTH_RESULT d;
     DWORD        size = sizeof(r), i;
 
     if (RegGetValueW(Root, Key, L"GpuTrial", RRF_RT_REG_BINARY, NULL, &r, &size) == ERROR_SUCCESS && size == sizeof(r) && r.Count != 0) {
@@ -1530,6 +1531,25 @@ static void ApDrawing(const char *What, HKEY Root, const wchar_t *Key)
             }
         }
         Ap("\r\n");
+    }
+    size = sizeof(d);
+    if (RegGetValueW(Root, Key, L"GpuDepth", RRF_RT_REG_BINARY, NULL, &d, &size) == ERROR_SUCCESS && size == sizeof(d)) {
+        static const char *step[DEPTH_STEPS] = {"layers", "load and save", "depth", "stencil", "16 bits"};
+
+        Ap("GPU own memory %s: ", What);
+        for (i = 0; i < DEPTH_STEPS; i++) {
+            if (i < d.Good) {
+                Ap("%s ok; ", step[i]);
+            } else if (d.Hang == i + 1) {
+                Ap("%s HANGS; ", step[i]);
+            } else if (i == d.Good && d.Hang == 0) {
+                Ap("%s WRONG, %lu pixels, first %lu,%lu%s got %08lx wanted %08lx; ", step[i], d.Wrong, d.Place & 0xFFFF, d.Place >> 16 & 0x7FFF,
+                   d.Place >> 31 ? " (depth)" : "", d.Got, d.Want);
+            } else {
+                Ap("%s not tried; ", step[i]);
+            }
+        }
+        Ap("%lu pixels changed by layers\r\n", d.Changed);
     }
     size = sizeof(slow);
     if (RegGetValueW(Root, Key, L"GpuSlow", RRF_RT_REG_BINARY, NULL, &slow, &size) == ERROR_SUCCESS && size == sizeof(slow) && slow.Us != 0) {
@@ -1552,6 +1572,112 @@ static void ApDrawing(const char *What, HKEY Root, const wchar_t *Key)
     }
 }
 
+/* which programs have kept the processor busy since the start: an animation that stutters may only be waiting for them */
+static void ApBusy(void)
+{
+    typedef LONG(WINAPI * NTQSI)(ULONG, PVOID, ULONG, PULONG);
+    static struct {
+        wchar_t   Name[40];
+        ULONGLONG Time;                 /* 100 ns */
+    } a[160];
+    NTQSI     q = (NTQSI)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    ULONG     size = 0x40000, need = 0, n = 0, i, k;
+    BYTE     *b = NULL, *p;
+    ULONGLONG idle = 0;
+    LONG      r = -1;
+
+    while (q != NULL && size <= 0x1000000) {
+        b = malloc(size);
+        if (b == NULL) {
+            return;
+        }
+        r = q(5, b, size, &need);       /* SystemProcessInformation */
+        if (r != (LONG)0xC0000004) {
+            break;                      /* anything but "too short" */
+        }
+        free(b);
+        b = NULL;
+        size *= 2;
+    }
+    if (b == NULL) {
+        return;
+    }
+    memset(a, 0, sizeof(a));
+    for (p = b; r >= 0;) {
+        ULONGLONG user, kernel;
+        ULONG_PTR pid;
+        USHORT    len;
+        wchar_t  *name, t[ARRAYSIZE(a[0].Name)] = L"System";
+        ULONG     next;
+
+        memcpy(&next, p, sizeof(next));
+        memcpy(&user, p + 40, sizeof(user));
+        memcpy(&kernel, p + 48, sizeof(kernel));
+        memcpy(&len, p + 56, sizeof(len));
+        memcpy(&name, p + 64, sizeof(name));
+        memcpy(&pid, p + 80, sizeof(pid));
+        if (pid == 0) {
+            idle = kernel;
+        } else {
+            if (name != NULL && len != 0) {
+                wcsncpy_s(t, ARRAYSIZE(t), name, min((size_t)len / 2, ARRAYSIZE(t) - 1));
+            }
+            for (i = 0; i < n && _wcsicmp(a[i].Name, t) != 0; i++) {
+            }
+            if (i < ARRAYSIZE(a)) {
+                wcscpy_s(a[i].Name, ARRAYSIZE(a[i].Name), t);
+                a[i].Time += user + kernel;
+                n = max(n, i + 1);
+            }
+        }
+        if (next == 0) {
+            break;
+        }
+        p += next;
+    }
+    free(b);
+    Ap("CPU time       : idle %lu %%;", (ULONG)(idle / 100 / max(GetTickCount64() * max(g_Sys.Cores, 1), 1)));
+    for (k = 0; k < 12; k++) {
+        ULONG best = 0;
+
+        for (i = 1; i < n; i++) {
+            if (a[i].Time > a[best].Time) {
+                best = i;
+            }
+        }
+        if (n == 0 || a[best].Time < 1000000) {
+            break;
+        }
+        Ap(" %s %lu.%lu s;", Narrow(a[best].Name), (ULONG)(a[best].Time / 10000000), (ULONG)(a[best].Time / 1000000 % 10));
+        a[best].Time = 0;
+    }
+    Ap("\r\n");
+}
+
+/* animations and transparency can also be off in Windows' own settings */
+static void ApEffects(void)
+{
+    ANIMATIONINFO an;
+    BOOL          content = -1, drag = -1, all = -1;
+    DWORD         clear = 9, mode = 0, choice = 9, size = sizeof(DWORD);
+
+    memset(&an, 0, sizeof(an));
+    an.cbSize = sizeof(an);
+    (void)SystemParametersInfoW(SPI_GETANIMATION, sizeof(an), &an, 0);
+    (void)SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &content, 0);
+    (void)SystemParametersInfoW(SPI_GETDRAGFULLWINDOWS, 0, &drag, 0);
+    (void)SystemParametersInfoW(SPI_GETUIEFFECTS, 0, &all, 0);
+    (void)RegGetValueW(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"EnableTransparency", RRF_RT_REG_DWORD, NULL,
+                       &clear, &size);
+    size = sizeof(DWORD);
+    (void)RegGetValueW(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VisualEffects", L"VisualFXSetting", RRF_RT_REG_DWORD, NULL,
+                       &choice, &size);
+    size = sizeof(DWORD);
+    (void)RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\Dwm", L"ForceEffectMode", RRF_RT_REG_DWORD, NULL, &mode, &size);
+    Ap("Windows effects: window animations %d, content %d, drag whole windows %d, all effects %d, transparency %lu, choice %lu, effect mode %lu (9 = not set)\r\n",
+       an.iMinAnimate, content, drag, all, clear, choice, mode);
+}
+
 /* the GPU mode: this start, and the last start with it (also after a start with a black picture) */
 static void ApGpuMode(void)
 {
@@ -1559,7 +1685,9 @@ static void ApGpuMode(void)
                                    L"FullPreempts", L"FullResets", L"FullPagedKB", L"GpuOn", L"GpuWhy", L"GpuWhyValue",
                                    L"GpuVersion", L"GpuOps", L"CpuOps", L"GpuBatches", L"GpuMs", L"GpuLongestUs", L"GpuIrqs",
                                    L"GpuIrqErrors", L"GpuShows", L"GpuLongestShowUs", L"GpuShowMs", L"JobMs", L"JobLongestUs", L"CpuMs", L"CpuFills",
-                                   L"CpuCopies", L"CpuKB", L"Gap20", L"Gap37", L"Gap54", L"Gap100", L"Gap500", L"Directs", L"BeatsLate", L"FlipTimes", L"FlipMs", L"Job4", L"Job8", L"Job12", L"Job17", L"JobMore", L"GpuMHz", L"FastTimes", L"FastBad", L"FastWhy", L"GpuDegC", L"MPixels", L"PsWork"};
+                                   L"CpuCopies", L"CpuKB", L"Gap20", L"Gap37", L"Gap54", L"Gap100", L"Gap500", L"Directs", L"BeatsLate", L"FlipTimes", L"FlipMs", L"Job4", L"Job8", L"Job12", L"Job17", L"JobMore", L"GpuMHz", L"FastTimes", L"FastBad", L"FastWhy", L"GpuDegC", L"MPixels", L"PsWork",
+                                   L"LateTimes", L"LateMs", L"LateAskMs", L"LateDrawMs", L"HasTiles", L"HasDepth", L"TileRuns", L"TileBlend", L"TileJobs", L"Tiles", L"TileMs", L"TileLongestUs",
+                                   L"TileSavedMs", L"TileKinds", L"TileHangs", L"CostTimes", L"CostOpaque", L"CostBlend", L"CostLayer", L"CostTile", L"CostJob"};
     static const wchar_t *more[] = {L"Boot", L"Seconds", L"Status", L"Active", L"Visible", L"Rotation", L"FlipOn", L"FlipWhy",
                                     L"Flips"};
     static DWORD trace[96 * 3];
@@ -1657,6 +1785,8 @@ static void ApDispButtons(void)
         Ap(" %08lx", DispGet(name, TRUE));
     }
     Ap("\r\n");
+    ApBusy();
+    ApEffects();
     ApGpuMode();
     for (i = 0; i < T550_BTN_COUNT; i++) {
         ULONG act = BtnAct(i);
