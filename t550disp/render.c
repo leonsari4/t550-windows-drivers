@@ -238,7 +238,9 @@ typedef struct _RENDER {
     ULONG            FastTimes, FastWhy;
     LONG             DegC;
     T550_STAT        Stat[T550_STATS];  /* Spin protects it */
+    T550_BAD         Untranslated[T550_BADS];   /* the same; written once */
     ULONG            Items, Uploaded, WordCount, LastTarget;
+    ULONG            BorderPa, Border[DRAW_BORDER_BYTES / 4];   /* the last table of colours around textures; only within a job */
     DRAW_ITEM        Item[T550_ITEMS_MAX];
     ULONG            Words[AD_WORDS];
 } RENDER;
@@ -719,7 +721,7 @@ static BOOLEAN WantTiles(RENDER *R, const DRAW_OP *o, const UCHAR *End, BOOLEAN 
 }
 
 /* a job for the tiles; the first one opens them. FALSE = draw it straight into memory, without a depth test */
-static BOOLEAN TileJob(RENDER *R, const DRAW_OP *o, const UCHAR *End)
+static BOOLEAN TileJob(RENDER *R, const DRAW_OP *o, const UCHAR *End, ULONG Border)
 {
     ULONG *list = (ULONG *)(R->Lists + LISTS_AT + TILE_LIST_DRAW);
     const ULONG target = (ULONG)o->Dst + o->D.Offset;
@@ -751,7 +753,7 @@ static BOOLEAN TileJob(RENDER *R, const DRAW_OP *o, const UCHAR *End)
         DrawTilesHead(list, &R->Tile);
         R->TileOpen = TRUE;
     }
-    DrawTilesJob(list, &R->Tile, &o->D, R->Item, o->Tex);
+    DrawTilesJob(list, &R->Tile, &o->D, R->Item, o->Tex, Border);
     R->TileJobs++;
     return TRUE;
 }
@@ -808,7 +810,7 @@ static VOID NoteDraw(RENDER *R, const DRAW_OP *o)
 static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o, const UCHAR *End)
 {
     const T550_TEXTURE *t = (const T550_TEXTURE *)(&o->D + 1);
-    ULONG               i;
+    ULONG               i, border = 0, table[DRAW_BORDER_BYTES / 4];
 
     /* the places come from Windows; the sizes were compared with the allocations when the job was made */
     if (!Seg(R, o->Dst, DrawTargetEnd(&o->D)) || (o->D.ZFormat != 0 && !Seg(R, o->Z, DrawDepthEnd(&o->D))))
@@ -821,7 +823,20 @@ static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o, const UCHAR *End)
         if (!Seg(R, o->Other[i], DrawOtherEnd(&o->D, i)))
             return FALSE;
     }
-    if (TileJob(R, o, End)) {
+    if (o->D.Textures != 0 && DrawBorders(&o->D, table)) {
+        if (R->BorderPa == 0 || !RtlEqualMemory(R->Border, table, sizeof(table))) {     /* mostly the same one as before */
+            const ULONG at = (R->UploadPa + R->Uploaded + DRAW_BORDER_BYTES - 1) & ~(DRAW_BORDER_BYTES - 1u);
+
+            if (at - R->UploadPa > UPLOAD_BYTES - DRAW_BORDER_BYTES)
+                return FALSE;
+            RtlCopyMemory(R->Upload + (at - R->UploadPa), table, sizeof(table));
+            RtlCopyMemory(R->Border, table, sizeof(table));
+            R->Uploaded = at - R->UploadPa + DRAW_BORDER_BYTES;
+            R->BorderPa = at;
+        }
+        border = R->BorderPa;
+    }
+    if (TileJob(R, o, End, border)) {
         NoteDraw(R, o);
         R->LastTarget = (ULONG)o->Dst + o->D.Offset;
         R->Draws++;
@@ -835,7 +850,7 @@ static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o, const UCHAR *End)
         R->WordCount += DrawSync(R->Words + R->WordCount);
     NoteDraw(R, o);
     R->LastTarget = (ULONG)o->Dst + o->D.Offset;
-    R->WordCount += DrawWords(R->Words + R->WordCount, &o->D, R->Item, (ULONG)o->Dst, o->Tex, o->Other);
+    R->WordCount += DrawWords(R->Words + R->WordCount, &o->D, R->Item, (ULONG)o->Dst, o->Tex, o->Other, border);
     R->Draws++;
     return TRUE;
 }
@@ -853,7 +868,7 @@ static VOID DoJob(const SCREEN *s, const JOB *j)
     C_ASSERT(AD_WORDS > DRAW_BEGIN_MAX + DRAW_SYNC_MAX + DRAW_WORDS_MAX);
     R->Items = R->Uploaded = R->WordCount = 0;
     R->TileOpen = FALSE;
-    R->Straight = R->LastTarget = 0;
+    R->Straight = R->LastTarget = R->BorderPa = 0;
     R->Plan.Kind = NULL;
     RtlZeroMemory(&R->Now, sizeof(R->Now));
     while (j->Bytes - at >= sizeof(OP)) {
@@ -1200,6 +1215,10 @@ static VOID FullReport(RENDER *R, HANDLE k)
         KeReleaseInStackQueuedSpinLock(&q);
         RtlInitUnicodeString(&v, L"GpuDepth");
         (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->DepthTrial, sizeof(R->DepthTrial));
+        if (R->Untranslated[0].Magic != 0 || R->Untranslated[1].Magic != 0) {
+            RtlInitUnicodeString(&v, L"GpuBadProgram");
+            (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, R->Untranslated, sizeof(R->Untranslated));
+        }
         RtlInitUnicodeString(&v, L"GpuFormats");
         (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->FormatTrial, sizeof(R->FormatTrial));
         RtlInitUnicodeString(&v, L"GpuKinds");      /* a torn number in the report does no harm */
@@ -2455,6 +2474,22 @@ static NTSTATUS APIENTRY REscape(const HANDLE Adapter, const DXGKARG_ESCAPE *A)
     T550_STAT in;
     ULONG i, to = T550_STATS;
 
+    if (R && A->pPrivateDriverData && A->PrivateDriverDataSize == sizeof(T550_BAD)) {
+        const T550_BAD *b = A->pPrivateDriverData;
+
+        to = b->Name[0] == 'd' && b->Name[1] == 'w' && b->Name[2] == 'm' ? 0 : 1;
+        KeAcquireInStackQueuedSpinLock(&R->Spin, &q);
+        if (b->Magic == T550_BAD_MAGIC && R->Untranslated[to].Magic == 0) {
+            R->Untranslated[to] = *b;
+            for (i = 0; i < sizeof(b->Name); i++) {
+                char *c = &R->Untranslated[to].Name[i];
+
+                *c = i == sizeof(b->Name) - 1 ? 0 : *c != 0 && (*c < 33 || *c > 126) ? '?' : *c;
+            }
+        }
+        KeReleaseInStackQueuedSpinLock(&q);
+        return STATUS_SUCCESS;
+    }
     if (!R || !A->pPrivateDriverData || A->PrivateDriverDataSize != sizeof(in))
         return STATUS_NOT_SUPPORTED;
     RtlCopyMemory(&in, A->pPrivateDriverData, sizeof(in));

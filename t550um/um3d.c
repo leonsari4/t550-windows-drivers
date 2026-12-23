@@ -5,7 +5,8 @@
  * everything it needs: the corners that are really used, indices, constants and the translated programs. What the
  * jobs of one buffer have in common goes into the buffer only once.
  *
- * Not yet: volume textures, the colour around a texture (edge instead).
+ * Not yet: volume textures, the depth test together with several targets, loops whose number of rounds comes with the
+ * drawing, textures with gradients of their own.
  */
 #define D3D_UMD_INTERFACE_VERSION D3D_UMD_INTERFACE_VERSION_WIN8
 #include <windows.h>
@@ -121,6 +122,7 @@ static HRESULT Make(UM_DEVICE *D, CONST UINT *Code, UINT Bytes, BOOL Pixel, HAND
     if (s->Error) {
         D->Stat.BadPrograms++;
         D->Stat.LastProgram = (UINT)s->Error;
+        UmTellBad(D, Code, Bytes / 4, (UINT)s->Error);
     }
 #ifdef UM_TRACE
     {
@@ -427,7 +429,7 @@ static VOID SetBlend(T550_CMD_DRAW_DATA *D, const UINT *Rs)
 
 static VOID SetSampler(T550_TEXTURE *T, const UINT *S, UINT Levels)
 {
-    static const UCHAR wrap[6] = {A3XX_TEX_REPEAT, A3XX_TEX_REPEAT, A3XX_TEX_MIRROR_REPEAT, A3XX_TEX_CLAMP_TO_EDGE, A3XX_TEX_CLAMP_TO_EDGE, A3XX_TEX_MIRROR_CLAMP};
+    static const UCHAR wrap[6] = {A3XX_TEX_REPEAT, A3XX_TEX_REPEAT, A3XX_TEX_MIRROR_REPEAT, A3XX_TEX_CLAMP_TO_EDGE, A3XX_TEX_CLAMP_TO_BORDER, A3XX_TEX_MIRROR_CLAMP};
     static const UCHAR filter[4] = {A3XX_TEX_NEAREST, A3XX_TEX_NEAREST, A3XX_TEX_LINEAR, A3XX_TEX_ANISO};
 #define WRAP(n) wrap[S[n] < 6 ? S[n] : 0]
 #define FILTER(n) filter[S[n] < 4 ? S[n] : 2]
@@ -445,6 +447,7 @@ static VOID SetSampler(T550_TEXTURE *T, const UINT *S, UINT Levels)
                (S[D3DDDITSS_MIPFILTER] >= 2 ? A3_TEX_SAMP0_MIPFILTER_LINEAR : 0);
     if (!(bias > -1000.0f && bias < 1000.0f))
         bias = 0;
+    T->Border = S[D3DDDITSS_BORDERCOLOR];
     /* without levels the chip still needs a little room, to know "smaller" from "larger" */
     T->Samp1 = A3_TEX_SAMP1_LOD_BIAS((INT)bias) | A3_TEX_SAMP1_MAX_LOD(S[D3DDDITSS_MIPFILTER] != 0 && Levels > 1 ? (Levels - 1) * 64 : 8);
 #undef WRAP

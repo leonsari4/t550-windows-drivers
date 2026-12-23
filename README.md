@@ -105,7 +105,7 @@ the drivers moved here; their tags point at the same source.
 | `t550batt/` | MAX77849 fuel gauge, charger and MUIC; Windows battery; OTG power |
 | `t550accel/` | LIS2HH12 accelerometer for screen rotation, CM3323 light sensor |
 | `t550disp/` | WDDM driver: screen, tear-free swaps, and the GPU mode (graphics memory, checked drawing jobs, Adreno 306 commands, tiles with depth and stencil test). `sim.c` is a simulated chip for tests and not part of a release |
-| `t550um/` | Direct3D part (user mode): Direct3D 9 driver interface, translator from shader model 2 to the Adreno 306 |
+| `t550um/` | Direct3D part (user mode): Direct3D 9 driver interface (Windows' Direct3D 11 reaches feature level 9.3 through it), translator from shader model 2.x to the Adreno 306 |
 | `t550pep/` | Processor power plug-in (PEP): reports the CPU speed to Windows |
 | `gpu/` | Microcode for the GPU test, from [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware). Copyright Qualcomm Technologies, under its own licence (`LICENSE.qcom.txt`): binary only, for devices with their chips |
 | `tools/` | `t550info.c` (app and power mode helper), `setup.c` (installer), `guidcheck.c` (checks the power setting GUIDs against the Windows SDK during the build), icon, resources, build script |

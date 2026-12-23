@@ -1555,7 +1555,7 @@ static void ApDrawing(const char *What, HKEY Root, const wchar_t *Key)
     }
     size = sizeof(form);
     if (RegGetValueW(Root, Key, L"GpuFormats", RRF_RT_REG_BINARY, NULL, &form, &size) == ERROR_SUCCESS && size == sizeof(form)) {
-        static const char *step[FORMAT_STEPS] = {"4 x 16 bits", "one float", "two floats", "four floats", "two pictures"};
+        static const char *step[FORMAT_STEPS] = {"4 x 16 bits", "one float", "two floats", "four floats", "two pictures", "border"};
 
         Ap("GPU formats %s: ", What);
         for (i = 0; i < FORMAT_STEPS; i++) {
@@ -1722,6 +1722,28 @@ static void ApEffects(void)
        an.iMinAnimate, content, drag, all, clear, choice, mode);
 }
 
+/* programs that the Direct3D part could not translate, word by word: with them the reason can be found */
+static void ApBadPrograms(void)
+{
+    static T550_BAD b[T550_BADS];
+    DWORD           size = sizeof(b), i, k;
+
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\Live", L"GpuBadProgram", RRF_RT_REG_BINARY, NULL, b, &size) != ERROR_SUCCESS || size != sizeof(b)) {
+        return;
+    }
+    for (i = 0; i < T550_BADS; i++) {
+        if (b[i].Magic != T550_BAD_MAGIC) {
+            continue;
+        }
+        b[i].Name[sizeof(b[i].Name) - 1] = 0;
+        Ap("GPU untranslated: %s: error %u, %u words:", b[i].Name, b[i].Error, b[i].Words);
+        for (k = 0; k < min(b[i].Words, T550_BAD_WORDS); k++) {
+            Ap(" %x", b[i].Token[k]);
+        }
+        Ap("\r\n");
+    }
+}
+
 /* the GPU mode: this start, and the last start with it (also after a start with a black picture) */
 static void ApGpuMode(void)
 {
@@ -1750,6 +1772,7 @@ static void ApGpuMode(void)
             Ap(" %s=%lu", Narrow(num[i]), DispGet(num[i], TRUE));
         }
         Ap("\r\n");
+        ApBadPrograms();
     }
     if (LastGet(L"Boot") != 0) {
         ApDrawing("last", HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\" T550_DISP_LAST);

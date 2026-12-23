@@ -109,6 +109,7 @@ BOOL    UmRoom(UM_DEVICE *D, UINT Bytes, UINT Jobs, UINT Items, UINT Allocations
 PVOID   UmJob(UM_DEVICE *D, UINT Kind, UINT Bytes);
 UINT    UmListed(UM_DEVICE *D, const UM_RESOURCE *R, BOOL Write);
 VOID    UmTell(UM_DEVICE *D);           /* numbers for the report */
+VOID    UmTellBad(UM_DEVICE *D, const UINT *Code, UINT Words, UINT Error);     /* a program that could not be translated */
 UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube);
 #ifdef UM_TRACE
 VOID    UmTrace(PCSTR Format, ...);

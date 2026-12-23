@@ -1,7 +1,7 @@
 /*
  * um.c - t550um.dll, the Direct3D part of the SM-T550 graphics driver (user mode)
  *
- * WORK IN PROGRESS. Windows' Direct3D 11 reaches chips of this class through its own layer for feature level 9
+ * Windows' Direct3D 11 reaches chips of this class through its own layer for feature level 9 (up to 9.3)
  * (d3d10level9.dll), which talks to a Direct3D 9 driver: this file. It keeps textures and buffers, translates the
  * small programs of Direct3D (shader model 2) for the Adreno 306 and sends the work to t550disp.sys.
  *
@@ -296,6 +296,29 @@ VOID UmTell(UM_DEVICE *D)
     e.pPrivateDriverData = &D->Stat;
     e.PrivateDriverDataSize = sizeof(D->Stat);
     (VOID)D->Cb.pfnEscapeCb(D->Adapter, &e);
+}
+
+VOID UmTellBad(UM_DEVICE *D, const UINT *Code, UINT Words, UINT Error)
+{
+    static volatile LONG once;
+    D3DDDICB_ESCAPE e;
+    T550_BAD *b;
+
+    if (InterlockedExchange(&once, 1))  /* one is enough to find the reason */
+        return;
+    b = UmZero(sizeof(*b));
+    if (!b)
+        return;
+    b->Magic = T550_BAD_MAGIC;
+    b->Error = Error;
+    b->Words = Words;
+    CopyMemory(b->Name, D->Stat.Name, sizeof(b->Name));
+    CopyMemory(b->Token, Code, min(Words, T550_BAD_WORDS) * sizeof(UINT));
+    ZeroMemory(&e, sizeof(e));
+    e.pPrivateDriverData = b;
+    e.PrivateDriverDataSize = sizeof(*b);
+    (VOID)D->Cb.pfnEscapeCb(D->Adapter, &e);
+    UmDrop(b);
 }
 
 BOOL UmRoom(UM_DEVICE *D, UINT Bytes, UINT Jobs, UINT Items, UINT Allocations)

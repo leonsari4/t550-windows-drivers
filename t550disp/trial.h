@@ -33,8 +33,8 @@ typedef struct _DEPTH_RESULT {          /* also in the registry (GpuDepth) */
     ULONG Changed;                      /* pixels that the layers have changed; 0 = they were not drawn at all */
 } DEPTH_RESULT;
 
-/* the same for what feature level 9.3 brings: one colour into pictures of other formats, and into two pictures at once */
-#define FORMAT_STEPS 5                  /* 4 * 16 bits, one, two, four floating point numbers, two pictures */
+/* the same for what feature level 9.3 brings: one colour into pictures of other formats, into two pictures at once, and the colour around a texture */
+#define FORMAT_STEPS 6                  /* 4 * 16 bits, one, two, four floating point numbers, two pictures, border */
 typedef struct _FORMAT_RESULT {         /* also in the registry (GpuFormats) */
     ULONG Done, Good, Hang;             /* Done, Good: bit per step; Hang: number of the one that did not end, + 1 */
     ULONG Got[FORMAT_STEPS][4];         /* the pixel in the middle */

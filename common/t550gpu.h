@@ -105,6 +105,8 @@ typedef struct _T550_TEXTURE {
     unsigned int Srgb;
     unsigned int Samp0, Samp1;          /* the chip's two sampler words */
     unsigned int Offset[T550_LEVELS];
+    unsigned int Border;                /* the colour around it, as A8R8G8B8 */
+    unsigned int Pad;
 } T550_TEXTURE;
 
 typedef struct _T550_TARGET {           /* another picture that the same job draws; as large as the first one */
@@ -156,6 +158,16 @@ typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T55
 #define T550_STAT_MAGIC     0x35355453u
 #define T550_STATS          6           /* programs that are remembered */
 
+/* a program of Direct3D that could not be translated, as Windows gave it: for the report (escape call; registry GpuBadProgram) */
+#define T550_BAD_MAGIC      0x44414235u
+#define T550_BAD_WORDS      700
+#define T550_BADS           2           /* the first one of Windows' desktop, the first one of any other program */
+typedef struct _T550_BAD {
+    unsigned int Magic, Error, Words;                   /* Error: SH_*; Words: its whole length */
+    char         Name[20];
+    unsigned int Token[T550_BAD_WORDS];
+} T550_BAD;
+
 /*
  * What the Direct3D part may offer: the kernel part's answer to its question at the start of a program (registry
  * T550Disp\\Level91 = 1: the service has seen Windows' desktop crash with level 9.3, or somebody has set it)
@@ -193,7 +205,7 @@ typedef struct _T550_STAT {
     char         Name[20];              /* of the program */
     unsigned int Devices, Shows, Draws, Skipped;        /* Skipped: drawing calls without a picture */
     unsigned int Programs, BadPrograms, LastProgram;    /* LastProgram: SH_* of the last one that could not be translated */
-    unsigned int SendErrors, LastError, Depth;          /* Depth: drawn as if the depth test were off */
+    unsigned int SendErrors, LastError, Depth;          /* Depth: drawings with the depth test on */
 } T550_STAT;
 
 #endif

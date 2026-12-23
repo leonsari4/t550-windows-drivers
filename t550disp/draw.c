@@ -435,11 +435,8 @@ BOOLEAN DrawCheck(const T550_CMD_DRAW_DATA *D, ULONG Bytes, const DRAW_ITEM *Ite
         if (t[i].Unit >= T550_TEXTURES || (seen >> t[i].Unit & 1) != 0)
             return FALSE;
         seen |= 1u << t[i].Unit;
-        /* the colour around a texture would need a table of its own; other numbers mean nothing */
         for (k = 0; k < 3; k++) {
-            const ULONG wrap = t[i].Samp0 >> (6 + 3 * k) & 7;
-
-            if (wrap == A3XX_TEX_CLAMP_TO_BORDER || wrap > A3XX_TEX_MIRROR_CLAMP)
+            if ((t[i].Samp0 >> (6 + 3 * k) & 7) > A3XX_TEX_MIRROR_CLAMP)
                 return FALSE;
         }
         if ((t[i].Samp0 >> 2 & 3) == 3 || (t[i].Samp0 >> 4 & 3) == 3 || (t[i].Samp0 >> 15 & 7) > 4)
@@ -684,8 +681,69 @@ static ULONG *Programs(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *V
     return One(o, REG_VFD_PERFCOUNTER0_SELECT, 0);
 }
 
-/* emit_textures: samplers, textures, addresses of the levels; a unit that is left out is not read by the program */
-static ULONG *Textures(ULONG *o, const T550_CMD_DRAW_DATA *D, const ULONG *Tex)
+/* V / 255 as a floating point number, without calculating with one */
+static ULONG Part255(ULONG V)
+{
+    ULONGLONG m;
+    ULONG     e = 127;
+
+    if (V == 0)
+        return 0;
+    if (V >= 255)
+        return 0x3F800000;
+    m = ((ULONGLONG)V << 40) / 255;     /* 40 bits after the point */
+    while (m < 1ull << 40) {
+        m <<= 1;
+        e--;
+    }
+    return e << 23 | ((ULONG)(m >> 17) & 0x7FFFFF);
+}
+
+static USHORT Half(ULONG F)             /* a number from 0 to 1 in 16 bits */
+{
+    const ULONG e = F >> 23;
+
+    return e < 113 ? 0 : (USHORT)(((e - 112) << 10) + ((F >> 12 & 0x7FF) + 1) / 2);
+}
+
+static BOOLEAN Bordered(ULONG Samp0)
+{
+    return (Samp0 >> 6 & 7) == A3XX_TEX_CLAMP_TO_BORDER || (Samp0 >> 9 & 7) == A3XX_TEX_CLAMP_TO_BORDER || (Samp0 >> 12 & 7) == A3XX_TEX_CLAMP_TO_BORDER;
+}
+
+/* fd_setup_border_colors: 64 bytes per texture unit, those of the pixel programs after the first 16; the parts in the order in which they lie in memory */
+BOOLEAN DrawBorders(const T550_CMD_DRAW_DATA *D, ULONG *Table)
+{
+    const T550_TEXTURE *t = (const T550_TEXTURE *)(D + 1);
+    BOOLEAN             any = FALSE;
+    ULONG               i, k;
+
+    C_ASSERT(DRAW_BORDER_BYTES == 32 * 64);
+    for (i = 0; i < D->Textures; i++) {
+        ULONG *entry = Table + (16 + t[i].Unit) * 16;
+        USHORT small[4] = {0};
+
+        if (!Bordered(t[i].Samp0))
+            continue;
+        if (!any)
+            RtlZeroMemory(Table, DRAW_BORDER_BYTES);
+        any = TRUE;
+        for (k = 0; k < 4; k++) {       /* red, green, blue, alpha */
+            const ULONG from = g_Fmt[Format(t[i].Format)].Swiz >> (4 + 3 * k) & 7, v = Part255(t[i].Border >> (k == 3 ? 24 : 16 - 8 * k) & 255);
+
+            if (from > 3)
+                continue;               /* a part that the format does not have */
+            entry[8 + from] = v;
+            small[from] = Half(v);
+        }
+        entry[0] = small[0] | (ULONG)small[1] << 16;
+        entry[1] = small[2] | (ULONG)small[3] << 16;
+    }
+    return any;
+}
+
+/* emit_textures: samplers, textures, addresses of the levels; a unit that is left out is not read by the program. Border: 0 = no table */
+static ULONG *Textures(ULONG *o, const T550_CMD_DRAW_DATA *D, const ULONG *Tex, ULONG Border)
 {
     const T550_TEXTURE *t = (const T550_TEXTURE *)(D + 1), *at[T550_TEXTURES] = {0};
     ULONG               i, k, n = 0, pa[T550_TEXTURES] = {0};
@@ -719,7 +777,7 @@ static ULONG *Textures(ULONG *o, const T550_CMD_DRAW_DATA *D, const ULONG *Tex)
     for (i = 0; i < n; i++)
         for (k = 0; k < 14; k++)
             *o++ = at[i] && k < at[i]->Levels ? pa[i] + at[i]->Offset[k] : 0;
-    return o;
+    return Border != 0 ? One(o, REG_TPL1_TP_FS_BORDER_COLOR_BASE_ADDR, Border) : o;
 }
 
 /* fd3_emit_vertex_bufs */
@@ -777,9 +835,9 @@ static ULONG *Surface(ULONG *o, ULONG Fmt, ULONG Srgb, BOOLEAN Tiled, ULONG Pitc
     return o;
 }
 
-static ULONG *State(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex, ULONG BinW);
+static ULONG *State(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex, ULONG Border, ULONG BinW);
 
-ULONG DrawWords(ULONG *Out, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, ULONG Target, const ULONG *Tex, const ULONG *Others)
+ULONG DrawWords(ULONG *Out, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, ULONG Target, const ULONG *Tex, const ULONG *Others, ULONG Border)
 {
     ULONG *o = Out;
 
@@ -790,7 +848,7 @@ ULONG DrawWords(ULONG *Out, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items,
     o = Two(o, REG_GRAS_SC_SCREEN_SCISSOR_TL, 0, A3_GRAS_SC_SCREEN_SCISSOR_BR_X(D->Width - 1) | A3_GRAS_SC_SCREEN_SCISSOR_BR_Y(D->Height - 1));
     o = One(o, REG_RB_MODE_CONTROL, A3_RB_MODE_CONTROL_RENDER_MODE(RB_RENDERING_PASS) | A3_RB_MODE_CONTROL_GMEM_BYPASS | A3_RB_MODE_CONTROL_MARB_CACHE_SPLIT_MODE |
             A3_RB_MODE_CONTROL_MRT(D->More));
-    return (ULONG)(State(o, D, Items, Tex, 0) - Out);
+    return (ULONG)(State(o, D, Items, Tex, Border, 0) - Out);
 }
 
 /* the empty draw for this version of the chip, then the real one (draw_impl, fd_draw) */
@@ -807,7 +865,7 @@ static ULONG *Kick(ULONG *o, ULONG Prim, const T550_CMD_DRAW_DATA *D, const DRAW
 }
 
 /* fd3_emit_state and the drawing itself. BinW: width of a tile in the small memory, 0 = straight into memory: there the chip has no depth test */
-static ULONG *State(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex, ULONG BinW)
+static ULONG *State(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex, ULONG Border, ULONG BinW)
 {
     static const UCHAR prim[7] = {0, DI_PT_POINTLIST, DI_PT_LINELIST, DI_PT_LINESTRIP, DI_PT_TRILIST, DI_PT_TRISTRIP, DI_PT_TRIFAN};     /* by D3DPRIMITIVETYPE */
     const ULONG        fmt = Format(D->Format), values = LinkValues(D);
@@ -867,7 +925,7 @@ static ULONG *State(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Item
         *o++ = D->BlendColor[i] & 0xFFFF00FF;
     if (D->Textures) {
         o = Cmd(o, CP_WAIT_FOR_IDLE, 0);
-        o = Textures(o, D, Tex);
+        o = Textures(o, D, Tex, Border);
     }
     o = Corners(o, D, Items);
 
@@ -1042,7 +1100,7 @@ VOID DrawTilesHead(ULONG *List, DRAW_TILES *T)
     T->Words = (ULONG)(o - List);
 }
 
-VOID DrawTilesJob(ULONG *List, DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex)
+VOID DrawTilesJob(ULONG *List, DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex, ULONG Border)
 {
     TILE_JOB *j = &T->Job[T->Jobs++];
 
@@ -1059,7 +1117,7 @@ VOID DrawTilesJob(ULONG *List, DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, const
         T->Color = TRUE;
     if (DrawDepth(D) && ((D->DepthControl & A3_RB_DEPTH_CONTROL_Z_WRITE_ENABLE) != 0 || (D->StencilControl & A3_RB_STENCIL_CONTROL_STENCIL_ENABLE) != 0))
         T->Deep = TRUE;
-    T->Words = (ULONG)(State(List + T->Words, D, Items, Tex, T->BinW) - List);
+    T->Words = (ULONG)(State(List + T->Words, D, Items, Tex, Border, T->BinW) - List);
 }
 
 /* a picture as a texture over a whole picture of the same size, without changing a bit */
@@ -1097,7 +1155,7 @@ ULONG DrawTilesLoad(ULONG *Out, const DRAW_TILES *T, BOOLEAN Depth)
     Layer(&q.D, &q.T, T->Width, T->Height, plain, Depth ? T->ZPitch : T->Pitch, T->Own);
     o = Two(o, REG_RB_DEPTH_INFO, 0, 0);
     o = Surface(o, f, 0, TRUE, T->BinW * g_Fmt[f].Unit, Depth ? T->ZBase : 0, 0, NULL, NULL);
-    return (ULONG)(State(o, &q.D, T->Own, &pa, T->BinW) - Out);
+    return (ULONG)(State(o, &q.D, T->Own, &pa, 0, T->BinW) - Out);
 }
 
 static ULONG *Save(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_TILES *T, ULONG Mode, ULONG Small, ULONG Pa, ULONG Pitch, ULONG F)

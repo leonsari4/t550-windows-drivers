@@ -93,7 +93,7 @@ static const char *Texel(SIM *S, U32 Unit, U32 Face, U32 L, int x, int y, double
     const U32 *t = S->Tex[Unit], fmt = GET(t[0], A3_TEX_CONST0_FMT), w0 = GET(t[1], A3_TEX_CONST1_WIDTH), h0 = GET(t[1], A3_TEX_CONST1_HEIGHT);
     const U32 al = 16u << GET(t[1], A3_TEX_CONST1_PITCHALIGN), p0 = GET(t[2], A3_TEX_CONST2_PITCH), samp0 = S->Samp[Unit][0];
     const int w = (int)(w0 >> L ? w0 >> L : 1), h = (int)(h0 >> L ? h0 >> L : 1);
-    U32 unit, block = 1, pitch, rows, base, v; int i, at[2], wh[2]; double r[4] = {0, 0, 0, 1}, out[6]; const U8 *p;
+    U32 unit, block = 1, pitch, rows, base, v; int i, at[2], wh[2], around = 0; double r[4] = {0, 0, 0, 1}, out[6]; const U8 *p;
 
     switch (fmt) {
     case TFMT_8_UNORM: unit = 1; break;
@@ -117,10 +117,17 @@ static const char *Texel(SIM *S, U32 Unit, U32 Face, U32 L, int x, int y, double
         else if (how == A3XX_TEX_REPEAT) a = (a % n + n) % n;
         else if (how == A3XX_TEX_MIRROR_REPEAT) { a = (a % (2 * n) + 2 * n) % (2 * n); if (a >= n) a = 2 * n - 1 - a; }
         else if (how == A3XX_TEX_MIRROR_CLAMP) { a = a < 0 ? -1 - a : a; if (a >= n) a = n - 1; }
+        else if (how == A3XX_TEX_CLAMP_TO_BORDER) { if (a < 0 || a >= n) { around = 1; a = 0; } }
         else return "texture border";
         at[i] = a;
     }
     base = S->Mip[14 * Unit + L] + Face * pitch * rows;
+    if (around) {                                       /* 64 bytes per unit, the pixel programs' after the first 16; floating point numbers in the second half */
+        const U32 table = S->Reg[REG_TPL1_TP_FS_BORDER_COLOR_BASE_ADDR]; if (table & 0x7FF) return "table of border colours";
+        p = S->Mem(S->Context, table + (16 + Unit) * 64, 64); if (!p) return "border colour outside the memory";
+        for (i = 0; i < 4; i++) { r[i] = F(Le(p + 32 + 4 * i, 4)); if (Abs(r[i] - Half(Le(p + 2 * i, 2))) > 0.001) return "the two border colours differ"; }
+        goto swizzle;
+    }
     p = S->Mem(S->Context, base + (U32)at[1] / block * pitch + (U32)at[0] / block * unit, unit);
     if (!p) return "texture outside the memory";
     v = Le(p, unit < 4 ? unit : 4);
@@ -152,6 +159,7 @@ static const char *Texel(SIM *S, U32 Unit, U32 Face, U32 L, int x, int y, double
         break; }
     }
     if ((t[0] & A3_TEX_CONST0_SRGB)) for (i = 0; i < 3; i++) r[i] = ToLinear(r[i]);
+swizzle:
     for (i = 0; i < 4; i++) out[i] = r[i];
     out[4] = 0; out[5] = 1;
     for (i = 0; i < 4; i++) { const U32 s = t[0] >> (4 + 3 * i) & 7; if (s > 5) return "texture swizzle"; c[i] = out[s]; }
