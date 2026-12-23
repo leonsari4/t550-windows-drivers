@@ -51,7 +51,7 @@ typedef struct _INS {
 #define HALF0    (REGS + 2)             /* hr0.x */
 #define NUMS     (REGS + 8)
 #define NOWHERE  0xFFFF
-#define MAX_INS  2400
+#define MAX_INS  4800
 #define LEVELS   24                     /* most if and loops inside each other */
 
 typedef struct _USE {                   /* what an instruction reads and writes */
@@ -85,6 +85,8 @@ typedef struct _TR {
     U32         DefVal[256][4];
     int         Relative;
     unsigned char Read[16], ReadT[8];   /* components of the inputs that are read (pixel program) */
+    unsigned char Raw[REGS];            /* a number of r# can be infinite (Finite): 1 = it is a root as the chip gives it, 2 = it may be one */
+    int         KeepRaw;                /* the current instruction can take such a one */
     /*
      * if, else and loops: the chip runs straight on.  Both branches are worked out, and a result only counts if its
      * branch is the right one: number Act is not 0 then.  Loops have a known number of rounds and are written out.
@@ -389,6 +391,21 @@ static SRC TmpMad(TR *t, SRC a, SRC b, SRC c)
     return Reg(r);
 }
 
+/*
+ * For Direct3D 9, 0 times anything is 0, and compilers count on it: a branch that is not taken is often multiplied by 0.
+ * The chip follows the usual rules, 0 * infinite = no number, and a colour that is no number ends up as 0, see-through.
+ * So nothing may become infinite: 1/0, 1/root of 0 and the logarithm of 0 are very large numbers instead, but not so
+ * large that their square would not fit.  1/root is limited only when it is read, because the next instruction is mostly
+ * 1/x: that is the root, and right without a limit.
+ */
+#define HUGE_NUM    1.1529215e18f       /* 2^60 */
+#define TINY_NUM    8.6736174e-19f      /* 2^-60: added to a number above 2^-36 it changes nothing */
+
+static SRC Finite(TR *t, SRC v)
+{
+    return Tmp2(t, I_MIN, v, Num(t, HUGE_NUM));
+}
+
 /* ---- reading Direct3D's program ---- */
 
 #define TYPE(tok)   (((tok) >> 28 & 7) | ((tok) >> 8 & 0x18))
@@ -417,8 +434,8 @@ static U32 Group(TR *t, unsigned short *Slot)
 static ARG Source(TR *t, U32 *At, U32 Need)
 {
     const U32 tok = t->T[(*At)++], type = TYPE(tok), mod = tok >> 24 & 15;
-    U32 k, n = INDEX(tok), base = 0, file = F_REG, rel = tok >> 13 & 1;
-    SRC idx = Reg(0);
+    U32 k, n = INDEX(tok), base = 0, file = F_REG, rel = tok >> 13 & 1, limited = NOWHERE;
+    SRC idx = Reg(0), limit = Reg(0);
     ARG a;
 
     Zero(&a, sizeof(a));
@@ -510,6 +527,13 @@ static ARG Source(TR *t, U32 *At, U32 Need)
             i = Put(t, I_MOVREL, d);
             i->Imm = c;
             s = Reg(d);
+        }
+        if (type == R_TEMP && t->Raw[s.Num] && !t->KeepRaw) {
+            if (limited != s.Num) {
+                limited = s.Num;
+                limit = Finite(t, s);
+            }
+            s = limit;
         }
         s.Neg = mod == 1 || mod == 12;
         s.Abs = mod == 11 || mod == 12;
@@ -619,6 +643,10 @@ static void Done(TR *t, const DEST *d)
 {
     U32 k;
 
+    for (k = 0; k < 4; k++) {
+        if (d->Mask >> k & 1)           /* with a condition the old number may stay */
+            t->Raw[d->Base + k] = t->Raw[d->Base + k] && t->Cond ? 2 : 0;
+    }
     if (!d->Move)
         return;
     for (k = 0; k < 4; k++) {
@@ -661,10 +689,27 @@ static SRC Dot(TR *t, const ARG *a, const ARG *b, U32 N)
     return r;
 }
 
-/* the exponent function of a clamped product: a to the power of b, a >= 0 */
-static SRC Power(TR *t, SRC a, SRC b)
+/* a to the power of b, a >= 0; 0 to the power of 0 is 1. Tame: nothing can become infinite: a is not 0, or b is above 0 */
+static SRC Power(TR *t, SRC a, SRC b, int Tame)
 {
-    return Tmp1(t, I_EXP2, Tmp2(t, I_MUL, Tmp1(t, I_LOG2, a), b));
+    SRC l = Tmp1(t, I_LOG2, a);
+
+    if (!Tame)
+        l = Tmp2(t, I_MAX, l, Num(t, -HUGE_NUM));
+    l = Tmp1(t, I_EXP2, Tmp2(t, I_MUL, l, b));
+    return Tame ? l : Finite(t, l);
+}
+
+/* is the first number of this source a fixed one above 0? */
+static int Above0(const TR *t, U32 Tok)
+{
+    union { U32 U; float F; } v;
+    const U32 n = INDEX(Tok), mod = Tok >> 24 & 15;
+
+    if (TYPE(Tok) != R_CONST || (Tok >> 13 & 1) || n >= 256 || !t->Defd[n] || mod > 1)
+        return 0;
+    v.U = t->DefVal[n][Tok >> 16 & 3];
+    return mod == 1 ? v.F < 0.0f : v.F > 0.0f;
 }
 
 /* ---- declarations: a first look through the whole program ---- */
@@ -1137,7 +1182,7 @@ static void Find(TR *t)
 static void Translate(TR *t, U32 At)
 {
     const U32 op = t->T[At] & 0xFFFF, len = Length(t, At), end = At + 1 + len, pred = t->T[At] >> 28 & 1;
-    U32 at = At + 1, k, need;
+    U32 at = At + 1, k, need, raw = 0;
     ARG a, b, c;
     DEST d;
     SRC v;
@@ -1218,7 +1263,7 @@ static void Translate(TR *t, U32 At)
         if (t->Err)
             return;
         if (how == 1) {                 /* divided by w */
-            v = Tmp1(t, I_RCP, a.S[3]);
+            v = Tmp1(t, I_RCP, Tmp2(t, I_ADD, a.S[3], Num(t, TINY_NUM)));
             r = Some(t, 4);
             for (k = 0; k < coords; k++)
                 Two(t, I_MUL, r + k, a.S[k], v);
@@ -1320,8 +1365,10 @@ static void Translate(TR *t, U32 At)
     Zero(&a, sizeof(a));
     Zero(&b, sizeof(b));
     Zero(&c, sizeof(c));
+    t->KeepRaw = op == 6;
     if (g_Sources[op] > 1)
         a = Source(t, &at, need);
+    t->KeepRaw = 0;
     if (g_Sources[op] > 2)
         b = Source(t, &at, need);
     if (g_Sources[op] > 3)
@@ -1332,16 +1379,23 @@ static void Translate(TR *t, U32 At)
         return;
     switch (op) {
     case 6:                             /* rcp */
-        Spread(t, &d, Tmp1(t, I_RCP, a.S[0]));
+        v = a.S[0];
+        if (v.File != F_REG || t->Raw[v.Num] != 1)
+            v = Tmp2(t, I_ADD, v, Num(t, TINY_NUM));
+        Spread(t, &d, Tmp1(t, I_RCP, v));
         break;
     case 7:                             /* rsq, of the absolute value */
-        Spread(t, &d, Tmp1(t, I_RSQ, Abs(a.S[0])));
+        v = Tmp1(t, I_RSQ, Abs(a.S[0]));
+        raw = d.Sat || TYPE(t->T[At + 1]) != R_TEMP ? 0 : t->Cond ? 2 : 1;
+        Spread(t, &d, raw || d.Sat ? v : Finite(t, v));
         break;
     case 14: case 78:                   /* exp */
-        Spread(t, &d, Tmp1(t, I_EXP2, a.S[0]));
+        v = Tmp1(t, I_EXP2, a.S[0]);
+        Spread(t, &d, d.Sat ? v : Finite(t, v));
         break;
     case 15: case 79:                   /* log, of the absolute value */
-        Spread(t, &d, Tmp1(t, I_LOG2, Abs(a.S[0])));
+        v = Tmp1(t, I_LOG2, Abs(a.S[0]));
+        Spread(t, &d, d.Sat ? v : Tmp2(t, I_MAX, v, Num(t, -HUGE_NUM)));
         break;
     case 8:
         Spread(t, &d, Dot(t, &a, &b, 3));
@@ -1355,10 +1409,10 @@ static void Translate(TR *t, U32 At)
         Spread(t, &d, Tmp2(t, I_ADD, v, c.S[0]));
         break;
     case 32:                            /* pow, of the absolute value */
-        Spread(t, &d, Power(t, Abs(a.S[0]), b.S[0]));
+        Spread(t, &d, Power(t, Abs(a.S[0]), b.S[0], Above0(t, t->T[end - 1])));
         break;
     case 36:                            /* nrm */
-        v = Tmp1(t, I_RSQ, Dot(t, &a, &a, 3));
+        v = Finite(t, Tmp1(t, I_RSQ, Dot(t, &a, &a, 3)));
         for (k = 0; k < 4; k++) {
             if (d.Mask >> k & 1)
                 Two(t, I_MUL, d.T[k], a.S[k], v);
@@ -1385,7 +1439,7 @@ static void Translate(TR *t, U32 At)
         if (d.Mask & 4) {
             e = Tmp2(t, I_MIN, a.S[3], Num(t, 127.9961f));
             e = Tmp2(t, I_MAX, e, Num(t, -127.9961f));
-            e = Power(t, y, e);
+            e = Finite(t, Power(t, y, e, 1));   /* only taken for y above 0 */
             v = Reg(Some(t, 1));
             Sel(t, v.Num, Cmp(t, C_GT, y, Zero0()), e, Num(t, 0.0f));
             Sel(t, d.T[2], Cmp(t, C_GT, a.S[0], Zero0()), v, Num(t, 0.0f));
@@ -1477,6 +1531,10 @@ static void Translate(TR *t, U32 At)
         break;
     }
     Done(t, &d);
+    for (k = 0; k < 4 && raw; k++) {
+        if (d.Mask >> k & 1)
+            t->Raw[d.Base + k] = (unsigned char)raw;
+    }
 }
 
 /* ---- making it shorter: straight on, without jumps, so every number has one last writer at every place ---- */

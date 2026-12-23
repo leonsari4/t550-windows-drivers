@@ -236,6 +236,7 @@ static int    g_HistN, g_HistHead;
 static char    g_Report[NDRV * T550_STATUS_MAX + 8192];
 static wchar_t g_ReportW[NDRV * T550_STATUS_MAX + 8192];
 static size_t  g_RepLen;
+static BOOL    g_Testing;       /* the 3D tests run and add to the report */
 
 /* ------------------------------------------------------------------ */
 /* window state                                                       */
@@ -2084,12 +2085,13 @@ static void Ap3DTest(const wchar_t *Exe, const wchar_t *How, const char *What)
     HANDLE              f;
     DWORD               n = GetModuleFileNameW(NULL, dir, MAX_PATH), got = 0, code = 0;
     ULONGLONG           end;
+    static int          round;
 
     if (n == 0 || n >= MAX_PATH || (slash = wcsrchr(dir, L'\\')) == NULL || GetTempPathW(MAX_PATH, log) == 0) {
         return;
     }
     *slash = 0;
-    wcscat_s(log, ARRAYSIZE(log), L"t550cube.txt");
+    swprintf(log + wcslen(log), 32, L"t550cube%d.txt", ++round);      /* each its own: a file that a virus scanner still looks at cannot be made again */
     (void)DeleteFileW(log);
     swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\\%s\" %s/test 3 %s", dir, Exe, How, log);
     memset(&si, 0, sizeof(si));
@@ -2129,7 +2131,7 @@ static void Ap3DTest(const wchar_t *Exe, const wchar_t *How, const char *What)
         got--;
     }
     b[got] = 0;
-    Ap("3D test %s: %s%s", What, got ? b : code == 0x7550DEAD ? "did not end" : "no result", code != 0 ? "" : "\r\n");
+    Ap("3D test %s: %s%s", What, got ? b : code == 0x7550DEAD ? "did not end" : code == 4 ? "the window was closed" : code == 2 ? "its result could not be written" : "no result", code != 0 ? "" : "\r\n");
     if (code != 0) {
         Ap(", exit code %08lx\r\n", code);
     }
@@ -2147,10 +2149,12 @@ static void SaveReport(void)
     if (DispGet(L"FullOn", TRUE)) {     /* after everything else, so that the numbers above are the desktop's */
         HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
 
+        g_Testing = TRUE;
         EnableWindow(g_Wnd, FALSE);
         Ap3DTest(L"t550cube.exe", L"", "(ARM64)     ");
         Ap3DTest(L"t550cube32.exe", L"", "(PC program)");
         Ap3DTest(L"t550cube32.exe", L"/9 ", "(old game)  ");
+        g_Testing = FALSE;
         EnableWindow(g_Wnd, TRUE);
         SetForegroundWindow(g_Wnd);
         SetCursor(old);
@@ -4462,7 +4466,7 @@ static LRESULT CALLBACK MainProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
     }
 
     case WM_TIMER:
-        if (Wp == IDT_REFRESH) {
+        if (Wp == IDT_REFRESH && !g_Testing) {      /* it would write the report anew, without the tests' results */
             RefreshAll(FALSE);
         }
         return 0;

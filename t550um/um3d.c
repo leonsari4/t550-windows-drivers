@@ -1355,7 +1355,7 @@ static DECLSPEC_NOINLINE BOOL Tighten(PLAN *P, const SOURCE *S, const CALL *C, U
         b = HalfRect(P, v[3], v[4], v[5], r);
         if (a < 4 && b < 4 && (a ^ b) == 3) {           /* two halves with the missing corners opposite each other */
             d->Solid = d->Clip;
-            if (d->Shape != 0 || !Cut(&d->Solid, Floor(r[0] + 0.02f) + 1, Floor(r[1] + 0.02f) + 1, -Floor(0.02f - r[2]), -Floor(0.02f - r[3])))
+            if (d->Shape != 0 || !Cut(&d->Solid, Floor(r[0] + 0.04f) + 1, Floor(r[1] + 0.04f) + 1, -Floor(0.04f - r[2]), -Floor(0.04f - r[3])))       /* the chip rounds to 1/16 */
                 ZeroMemory(&d->Solid, sizeof(d->Solid));
         }
     }

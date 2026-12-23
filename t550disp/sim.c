@@ -499,7 +499,7 @@ static const char *Triangle(SIM *S, const CORNER *a, const CORNER *b, const CORN
     v[0] = a; v[1] = b; v[2] = c;
     for (i = 0; i < 3; i++) { W[i] = v[i]->P[3]; X[i] = v[i]->P[0] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 1]) + W[i] * F(r[REG_GRAS_CL_VPORT_XOFFSET]); Y[i] = v[i]->P[1] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 3]) + W[i] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 2]); }
     /* the chip counts in fractions of a pixel: without that, rounding decides about pixels whose centre lies exactly on an edge */
-    if (W[0] > 0 && W[1] > 0 && W[2] > 0) for (i = 0; i < 3; i++) if (Abs(X[i] / W[i]) < 30000 && Abs(Y[i] / W[i]) < 30000) { X[i] = Floor(X[i] / W[i] * 256 + 0.5) / 256 * W[i]; Y[i] = Floor(Y[i] / W[i] * 256 + 0.5) / 256 * W[i]; }
+    if (W[0] > 0 && W[1] > 0 && W[2] > 0) for (i = 0; i < 3; i++) if (Abs(X[i] / W[i]) < 30000 && Abs(Y[i] / W[i]) < 30000) { X[i] = Floor(X[i] / W[i] * 256 + 0.5) / 256 * W[i]; Y[i] = Floor(Y[i] / W[i] * 256 + 0.5) / 256 * W[i]; }   /* like Microsoft's; the real one rounds to 1/16 (measured) */
     for (i = 0; i < 3; i++) { const int j = (i + 1) % 3, l = (i + 2) % 3; E[i][0] = Y[j] * W[l] - Y[l] * W[j]; E[i][1] = X[l] * W[j] - X[j] * W[l]; E[i][2] = X[j] * Y[l] - X[l] * Y[j]; }
     if (more != GET(r[REG_SP_FS_OUTPUT_REG], A3_SP_FS_OUTPUT_REG_MRT) || (more != 0 && !(r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS))) return "number of pictures";
     det = X[0] * E[0][0] + Y[0] * E[0][1] + W[0] * E[0][2];

@@ -74,8 +74,9 @@ static BOOL Device(HWND Wnd)
     DXGI_SWAP_CHAIN_DESC d;
     D3D_FEATURE_LEVEL    got = 0;
     IDXGIDevice         *xd;
-    IDXGIAdapter        *xa;
-    DXGI_ADAPTER_DESC    ad;
+    IDXGIAdapter        *xa, *la;
+    IDXGIFactory1       *xf;
+    DXGI_ADAPTER_DESC    ad, ld;
     HRESULT              hr = E_FAIL;
     int                  i;
 
@@ -102,6 +103,16 @@ static BOOL Device(HWND Wnd)
     wcscpy(g_Who, L"?");
     if (SUCCEEDED(ID3D11Device_QueryInterface(g_Dev, &IID_IDXGIDevice, (void **)&xd)) && SUCCEEDED(IDXGIDevice_GetAdapter(xd, &xa)) && SUCCEEDED(IDXGIAdapter_GetDesc(xa, &ad))) {
         const BOOL chip = ad.VendorId != 0x1414;        /* Microsoft: the processor draws */
+
+        /* asked this way, Windows calls every chip of level 9 "Software Adapter"; its list of adapters has the name */
+        if (SUCCEEDED(IDXGIAdapter_GetParent(xa, &IID_IDXGIFactory1, (void **)&xf))) {
+            for (i = 0; SUCCEEDED(IDXGIFactory1_EnumAdapters(xf, (UINT)i, &la)); i++) {
+                if (SUCCEEDED(IDXGIAdapter_GetDesc(la, &ld)) && memcmp(&ld.AdapterLuid, &ad.AdapterLuid, sizeof(LUID)) == 0) {
+                    ad = ld;
+                }
+                IDXGIAdapter_Release(la);
+            }
+        }
 
         swprintf(g_Who, ARRAYSIZE(g_Who), L"%ls, Direct3D level %d.%d", chip ? ad.Description : L"PROCESSOR (no 3D acceleration)", got >> 12, got >> 8 & 15);
     }
@@ -376,14 +387,15 @@ static BOOL Old(HWND Wnd)
     return TRUE;
 }
 
-static void Tell(const wchar_t *File, const wchar_t *Text)
+static BOOL Tell(const wchar_t *File, const wchar_t *Text)
 {
     FILE *f = _wfopen(File, L"a");
 
     if (f) {
         fprintf(f, "%ls", Text);
-        fclose(f);
+        return fclose(f) == 0;
     }
+    return FALSE;
 }
 
 static LRESULT CALLBACK Proc(HWND Wnd, UINT Msg, WPARAM W, LPARAM L)
@@ -431,7 +443,7 @@ int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, LPWSTR Line, int Show)
     Shape();
     if (wcsstr(Line, L"/9") ? !Old(w) : !Device(w) || !Things()) {
         if (limit > 0) {
-            Tell(file, L"Direct3D does not start\n");
+            (void)Tell(file, L"Direct3D does not start\n");
         } else {
             MessageBoxW(w, L"Direct3D does not start.", L"T550 3D test", MB_ICONERROR);
         }
@@ -444,7 +456,7 @@ int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, LPWSTR Line, int Show)
     for (;;) {
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) {
-                return 0;
+                return limit > 0 ? 4 : 0;       /* a test that somebody has closed */
             }
             TranslateMessage(&m);
             DispatchMessageW(&m);
@@ -469,7 +481,9 @@ int WINAPI wWinMain(HINSTANCE Inst, HINSTANCE Prev, LPWSTR Line, int Show)
     }
     if (limit > 0) {
         swprintf(t, ARRAYSIZE(t), L"%.1f pictures/s, %ls, last result %08lx\n", (double)total / max(now - start, 0.001), g_Who, (unsigned long)hr);
-        Tell(file, t);
+        if (!Tell(file, t)) {
+            return 2;
+        }
     } else if (FAILED(hr)) {
         swprintf(t, ARRAYSIZE(t), L"The graphics driver has stopped (0x%08lx).", (unsigned long)hr);
         MessageBoxW(w, t, L"T550 3D test", MB_ICONERROR);
