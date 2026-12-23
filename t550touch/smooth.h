@@ -97,10 +97,15 @@ static VOID SmoothAt(const SMOOTH *S, ULONGLONG When, LONG *X, LONG *Y)
     *Y = S->Y[S->N - 1];
 }
 
-/* how far behind the moment has to lie so that a measurement every Every us is enough: a bit is guessed, not more than 9 ms */
-static ULONG SmoothLag(ULONG Every)
+/*
+ * how far behind the moment has to lie so that a measurement every Every us is enough: a bit is guessed, not more than 9 ms.
+ * That is for places that need 2.8 ms from the controller to here (the slow bus); what comes sooner (Read us) can be newer
+ */
+#define SMOOTH_READ_US  2800u
+
+static ULONG SmoothLag(ULONG Every, ULONG Read)
 {
-    return Every < 16000 ? 9000 : Every > 21000 ? 14000 : Every - 7000;
+    return (Every < 16000 ? 9000 : Every > 21000 ? 14000 : Every - 7000) - (Read == 0 || Read > SMOOTH_READ_US ? 0 : SMOOTH_READ_US - Read);
 }
 
 #endif /* T550_SMOOTH_H */

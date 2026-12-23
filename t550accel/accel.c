@@ -195,6 +195,7 @@ typedef struct _ACCEL {
     ULONG            Mount;
     BOOLEAN          ChipOk;
     BOOLEAN          Active;        /* chip measuring */
+    BOOLEAN          SlowBus;       /* the exact timing brought errors */
     ULONG            Tries;
     ULONGLONG        RetryAtUs;
     ULONG            Fails;
@@ -286,6 +287,8 @@ static NTSTATUS ChipInit(PACCEL A)
     NTSTATUS s;
 
     A->Tries++;
+    /* the 400 kHz that Android uses here, with some room; every second try with the slow bus, in case it does not work */
+    (VOID)T550I2cFast(&A->Bus, A->SlowBus || (A->Tries & 1) == 0 ? 0 : 1500, 900);
     s = T550I2cRead8(&A->Bus, ACC_ADDR, LIS_WHO_AM_I, &id);
     if (!NT_SUCCESS(s) || id != LIS_ID) {
         UCHAR st = 0;
@@ -485,7 +488,10 @@ static VOID AccelTickAxes(PACCEL A)
             SendLater(A);
         }
         if (++A->Fails >= 10) {
-            T550Log(&A->Log, "10 failed reads: re-initialising");
+            T550Log(&A->Log, "10 failed reads: re-initialising%s", A->Bus.Low != 0 ? " with the slow bus" : "");
+            if (A->Bus.Low != 0) {
+                A->SlowBus = TRUE;
+            }
             A->ChipOk = FALSE;
             A->Active = FALSE;
             (VOID)SetSensorState(A, STATE_ERROR);
@@ -851,6 +857,8 @@ static VOID AccelIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
             KeReleaseGuardedMutex(&A->Lock);
             T550Text(&t, "Sensor         : %s, %s, %u reads, %u reports to Windows\r\n",
                      chipOk ? "LIS2HH12 working" : "NOT found", active ? "measuring" : "idle", reads, reports);
+            T550Text(&t, "I2C            : %s, %u ns per bit, lines up after %u ns, %u transfers, %u errors\r\n", A->Bus.Low != 0 ? "exact timing" : "slow steps",
+                     A->Bus.Low != 0 ? A->Bus.BitNs : 3000 * A->Bus.HalfUs, A->Bus.RiseNs, A->Bus.Transfers, A->Bus.Errors);
             T550Text(&t, "Chip axes      : x %ld  y %ld  z %ld milli-g\r\n", rx, ry, rz);
             T550Text(&t, "Windows axes   : x %d  y %d  z %d milli-g (mount variant %u)\r\n", wx, wy, wz, mount);
             T550Text(&t, "Windows asks   : reporting %u, power %u, every %u ms, change %u milli-g\r\n", rep, pwr,

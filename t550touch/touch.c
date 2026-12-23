@@ -305,6 +305,8 @@ typedef struct _TOUCH {
     ULONGLONG        ScanUs;        /* time in the last report; it must not go back */
     ULONG            Beats, Moves;
     BOOLEAN          Plain;         /* registry NoSmooth: as before 1.0.54 */
+    BOOLEAN          SlowBus;       /* the exact timing does not work here, or the registry asks for a speed */
+    ULONG            ReadUs;        /* how long it takes to read what one measurement of the controller has brought */
     UCHAR            T7[2];         /* the controller's own pace: idle, active (ms, 255 = as fast as it can) */
 } TOUCH, *PTOUCH;
 
@@ -430,8 +432,19 @@ static NTSTATUS MxtInit(PTOUCH T)
 
     TouchPowerOn(T);
     T550I2cInit(&T->Bus, &T->Tlmm, GPIO_SDA, GPIO_SCL, T->Bus.HalfUs ? T->Bus.HalfUs : 2);
+    if (!T->SlowBus) {
+        (VOID)T550I2cFast(&T->Bus, 1500, 900);      /* the 400 kHz that Android uses here, with some room */
+    }
 
     s = MxtReadRetry(T, 0, T->Info, 7);
+    if (!NT_SUCCESS(s) && T->Bus.Low != 0) {
+        (VOID)T550I2cFast(&T->Bus, 0, 0);
+        s = MxtReadRetry(T, 0, T->Info, 7);
+        if (NT_SUCCESS(s)) {
+            T->SlowBus = TRUE;
+            T550Log(&T->Log, "the fast bus gets no answer, the slow one does: staying slow");
+        }
+    }
     if (!NT_SUCCESS(s)) {
         T550Log(&T->Log, "no answer at 0x%02x (0x%08x)", MXT_ADDR, s);
         return s;
@@ -730,7 +743,7 @@ static VOID Lift(CONTACT *C, BOOLEAN *TouchChanged)
 /* the screen has taken a new picture: Windows gets the places of the fingers for the next one, all for the same moment */
 static VOID AnswerBeat(PTOUCH T)
 {
-    const ULONGLONG beat = (ULONGLONG)InterlockedExchange64(&T->Beat, 0), when = beat - SmoothLag(T->EveryUs);
+    const ULONGLONG beat = (ULONGLONG)InterlockedExchange64(&T->Beat, 0), when = beat - SmoothLag(T->EveryUs, T->ReadUs);
     BOOLEAN         moved = FALSE;
     ULONG           i;
 
@@ -916,6 +929,11 @@ fail:
     }
 
 report:
+    if (rounds != 0 && T->FailStreak == 0) {
+        const ULONG us = (ULONG)(T550NowUs() - T->FrameUs);
+
+        T->ReadUs = T->ReadUs == 0 ? us : (T->ReadUs * 7 + us) / 8;
+    }
     if (ScreenIsOff(T)) {
         /* screen off: lift what Windows thinks is down, forget contacts, send no touches; release a held key */
         for (i = 0; i < MAX_CONTACTS; i++) {
@@ -949,7 +967,11 @@ static VOID AdaptBusSpeed(PTOUCH T)
     if (T->WindowXfers < 200) {
         return;
     }
-    if (T->WindowErrors * 50 > T->WindowXfers && T->Bus.HalfUs < 10) {   /* > 2 % errors */
+    if (T->WindowErrors * 50 > T->WindowXfers && T->Bus.Low != 0) {
+        T550Log(&T->Log, "%u/%u transfers failed on the fast bus - back to the slow one", T->WindowErrors, T->WindowXfers);
+        T->SlowBus = TRUE;
+        (VOID)T550I2cFast(&T->Bus, 0, 0);
+    } else if (T->WindowErrors * 50 > T->WindowXfers && T->Bus.HalfUs < 10) {   /* > 2 % errors */
         ULONG next = (T->Bus.HalfUs < 5) ? 5 : 10;
 
         T550Log(&T->Log, "%u/%u transfers failed at %u us - slowing to %u us", T->WindowErrors,
@@ -1097,6 +1119,7 @@ static NTSTATUS TouchDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         RtlInitUnicodeString(&n, L"I2cHalfPeriodUs");
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &n, &v)) && v >= 1 && v <= 20) {
             T->Bus.HalfUs = v;
+            T->SlowBus = TRUE;
         }
         RtlInitUnicodeString(&n, L"BackKey");
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &n, &v)) && v <= T550_BACKKEY_MAX) {
@@ -1290,8 +1313,12 @@ static VOID TouchIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
                      T->Info[2] & 0xF, T->Info[3], T->NObj);
             T550Text(&t, "Range          : %u x %u (cfg1 %02x), fingers down: %u\r\n", T->RangeX, T->RangeY,
                      T->Cfg1, active);
-            T550Text(&t, "I2C            : %u us half period (%u kHz), %u transfers, %u errors, %u recoveries\r\n",
-                     T->Bus.HalfUs, 500 / T->Bus.HalfUs, T->Bus.Transfers, T->Bus.Errors, T->Bus.Recoveries);
+            if (T->Bus.Low != 0) {
+                T550Text(&t, "I2C            : exact timing, %u ns per bit, lines up after %u ns", T->Bus.BitNs, T->Bus.RiseNs);
+            } else {
+                T550Text(&t, "I2C            : %u us steps (lines up after %u ns)", T->Bus.HalfUs, T->Bus.RiseNs);
+            }
+            T550Text(&t, ", %u transfers, %u errors, %u recoveries, reading a finger takes %u us\r\n", T->Bus.Transfers, T->Bus.Errors, T->Bus.Recoveries, T->ReadUs);
             for (i = 0; i < 2; i++) {
                 T550Text(&t, "Button         : %s = ", g_ActBtn[i]);
                 T550ActText(&t, BtnAction(T, i));
@@ -1300,10 +1327,10 @@ static VOID TouchIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
             T550Text(&t, "Button service : %u actions sent, %u could not be sent\r\n", T->ActQ.Sent, T->ActQ.Unsent);
             T550Text(&t, "Counters       : %u polls, %u messages, %u reports, %u inits, VHF %s\r\n", T->Polls,
                      T->Messages, T->Reports, T->InitCount, T->VhfStarted ? "started" : "NOT started");
-            T550Text(&t, "Finger's path  : measured every %u.%u ms (controller: idle %u, active %u), %s; %u pictures, %u with a new place\r\n",
+            T550Text(&t, "Finger's path  : measured every %u.%u ms (controller: idle %u, active %u), %s, %u.%u ms old; %u pictures, %u with a new place\r\n",
                      T->EveryUs / 1000, T->EveryUs / 100 % 10, T->T7[0], T->T7[1],
                      T->Plain ? "passed on as it comes (NoSmooth)" : Beating(T) ? "one place for each picture" : "no beat from the screen driver",
-                     T->Beats, T->Moves);
+                     SmoothLag(T->EveryUs, T->ReadUs) / 1000, SmoothLag(T->EveryUs, T->ReadUs) / 100 % 10, T->Beats, T->Moves);
             T550Text(&t, "Screen         : %s, Windows input mode %u\r\n", ScreenIsOff(T) ? "off" : "on",
                      T->DeviceMode);
             if (T->T15Min != 0) {

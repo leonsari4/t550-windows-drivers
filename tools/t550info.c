@@ -1813,7 +1813,6 @@ static void ApGpuMode(void)
             Ap(" %s=%lu", Narrow(num[i]), DispGet(num[i], TRUE));
         }
         Ap("\r\n");
-        ApBadPrograms();
     }
     if (LastGet(L"Boot") != 0) {
         ApDrawing("last", HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\" T550_DISP_LAST);
@@ -2184,9 +2183,10 @@ static void SaveReport(void)
 
     BuildReport();
     if (DispGet(L"FullOn", TRUE)) {     /* after everything else, so that the numbers above are the desktop's */
-        ApLongPrograms();
         HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
 
+        ApBadPrograms();
+        ApLongPrograms();
         g_Testing = TRUE;
         EnableWindow(g_Wnd, FALSE);
         Ap3DTest(L"t550cube.exe", L"", "(ARM64)     ");
