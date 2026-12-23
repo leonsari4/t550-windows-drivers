@@ -93,13 +93,16 @@ static const char *Texel(SIM *S, U32 Unit, U32 Face, U32 L, int x, int y, double
     const U32 *t = S->Tex[Unit], fmt = GET(t[0], A3_TEX_CONST0_FMT), w0 = GET(t[1], A3_TEX_CONST1_WIDTH), h0 = GET(t[1], A3_TEX_CONST1_HEIGHT);
     const U32 al = 16u << GET(t[1], A3_TEX_CONST1_PITCHALIGN), p0 = GET(t[2], A3_TEX_CONST2_PITCH), samp0 = S->Samp[Unit][0];
     const int w = (int)(w0 >> L ? w0 >> L : 1), h = (int)(h0 >> L ? h0 >> L : 1);
-    U32 unit, block = 1, pitch, rows, base, v; int i, at[2], wh[2]; double r[4] = {0, 0, 0, 1}, out[6]; const U8 *p;
+    U32 unit, block = 1, pitch, rows, base, v; int i, at[2], wh[2], around = 0; double r[4] = {0, 0, 0, 1}, out[6]; const U8 *p;
 
     switch (fmt) {
     case TFMT_8_UNORM: unit = 1; break;
     case TFMT_8_8_UNORM: case TFMT_8_8_SNORM: case TFMT_5_6_5_UNORM: case TFMT_5_5_5_1_UNORM: case TFMT_4_4_4_4_UNORM: unit = 2; break;
     case TFMT_8_8_8_8_UNORM: case TFMT_8_8_8_8_SNORM: case TFMT_16_16_UNORM: case TFMT_16_16_SNORM: case TFMT_16_16_FLOAT: unit = 4; break;
-    case TFMT_16_16_16_16_FLOAT: unit = 8; break;
+    case TFMT_16_UNORM: unit = 2; break;
+    case TFMT_32_FLOAT: unit = 4; break;
+    case TFMT_16_16_16_16_FLOAT: case TFMT_16_16_16_16_UNORM: case TFMT_32_32_FLOAT: unit = 8; break;
+    case TFMT_32_32_32_32_FLOAT: unit = 16; break;
     case TFMT_DXT1: unit = 8; block = 4; break;
     case TFMT_DXT3: case TFMT_DXT5: unit = 16; block = 4; break;
     default: return "texture format";
@@ -114,10 +117,17 @@ static const char *Texel(SIM *S, U32 Unit, U32 Face, U32 L, int x, int y, double
         else if (how == A3XX_TEX_REPEAT) a = (a % n + n) % n;
         else if (how == A3XX_TEX_MIRROR_REPEAT) { a = (a % (2 * n) + 2 * n) % (2 * n); if (a >= n) a = 2 * n - 1 - a; }
         else if (how == A3XX_TEX_MIRROR_CLAMP) { a = a < 0 ? -1 - a : a; if (a >= n) a = n - 1; }
+        else if (how == A3XX_TEX_CLAMP_TO_BORDER) { if (a < 0 || a >= n) { around = 1; a = 0; } }
         else return "texture border";
         at[i] = a;
     }
     base = S->Mip[14 * Unit + L] + Face * pitch * rows;
+    if (around) {                                       /* 64 bytes per unit, the pixel programs' after the first 16; floating point numbers in the second half */
+        const U32 table = S->Reg[REG_TPL1_TP_FS_BORDER_COLOR_BASE_ADDR]; if (table & 0x7FF) return "table of border colours";
+        p = S->Mem(S->Context, table + (16 + Unit) * 64, 64); if (!p) return "border colour outside the memory";
+        for (i = 0; i < 4; i++) { r[i] = F(Le(p + 32 + 4 * i, 4)); if (Abs(r[i] - Half(Le(p + 2 * i, 2))) > 0.001) return "the two border colours differ"; }
+        goto swizzle;
+    }
     p = S->Mem(S->Context, base + (U32)at[1] / block * pitch + (U32)at[0] / block * unit, unit);
     if (!p) return "texture outside the memory";
     v = Le(p, unit < 4 ? unit : 4);
@@ -134,6 +144,9 @@ static const char *Texel(SIM *S, U32 Unit, U32 Face, U32 L, int x, int y, double
     case TFMT_16_16_SNORM: r[0] = Sn((short)v, 32767); r[1] = Sn((short)(v >> 16), 32767); break;
     case TFMT_16_16_FLOAT: r[0] = Half(v & 65535); r[1] = Half(v >> 16); break;
     case TFMT_16_16_16_16_FLOAT: for (i = 0; i < 4; i++) r[i] = Half(Le(p + 2 * i, 2)); break;
+    case TFMT_16_16_16_16_UNORM: for (i = 0; i < 4; i++) r[i] = Le(p + 2 * i, 2) / 65535.0; break;
+    case TFMT_16_UNORM: r[0] = v / 65535.0; break;
+    case TFMT_32_FLOAT: case TFMT_32_32_FLOAT: case TFMT_32_32_32_32_FLOAT: for (i = 0; i < (int)unit / 4; i++) r[i] = F(Le(p + 4 * i, 4)); break;
     default: {
         const U8 *q = fmt == TFMT_DXT1 ? p : p + 8; const U32 a = Le(q, 2), b = Le(q + 2, 2), k = Le(q + 4, 4) >> 2 * ((at[1] & 3) * 4 + (at[0] & 3)) & 3;
         const double ca[3] = {(a >> 11) / 31.0, (a >> 5 & 63) / 63.0, (a & 31) / 31.0}, cb[3] = {(b >> 11) / 31.0, (b >> 5 & 63) / 63.0, (b & 31) / 31.0};
@@ -146,6 +159,7 @@ static const char *Texel(SIM *S, U32 Unit, U32 Face, U32 L, int x, int y, double
         break; }
     }
     if ((t[0] & A3_TEX_CONST0_SRGB)) for (i = 0; i < 3; i++) r[i] = ToLinear(r[i]);
+swizzle:
     for (i = 0; i < 4; i++) out[i] = r[i];
     out[4] = 0; out[5] = 1;
     for (i = 0; i < 4; i++) { const U32 s = t[0] >> (4 + 3 * i) & 7; if (s > 5) return "texture swizzle"; c[i] = out[s]; }
@@ -236,6 +250,13 @@ static const char *Run(SIM *S, const U32 *Code, U32 Units, int Pixel, TH *T, U32
         if (cat == 5) {
             double P[4][3], bias[4], out[4][4]; const U32 s = lo >> 1 & 255, unit = lo >> 21 & 15; const int three = hi >> 16 & 1;
             if (N != 4 || !Pixel) return "texture in a vertex program";
+            op = hi >> 22 & 31;
+            if (op == 14 || op == 15) {                 /* dsx, dsy: right minus left, lower minus upper */
+                if (d >= foot || (hi >> 8 & 15) != 1) return "gradient";
+                if (!(S->Reg[REG_SP_FS_CTRL_REG0] & A3_SP_FS_CTRL_REG0_PIXLODENABLE)) return "gradient without the switch for it";
+                { const float g = op == 14 ? (float)(F(T[1].R[s]) - F(T[0].R[s])) : (float)(F(T[2].R[s]) - F(T[0].R[s])); for (i = 0; i < 4; i++) T[i].R[d] = B(g); }
+                continue;
+            }
             for (i = 0; i < 4; i++) { for (k = 0; k < 3; k++) P[i][k] = F(T[i].R[(s + k) & 255]); bias[i] = (hi >> 22 & 31) == 4 ? F(T[i].R[lo >> 9 & 255]) : 0; }
             e = Sample(S, unit, three, P, bias, out); if (e) return e;
             if (d + 4 > foot) return "register beyond the footprint";
@@ -403,16 +424,29 @@ static const char *DepthTest(SIM *S, int x, int y, double Z, int Back, int *Pass
     return 0;
 }
 
-static const char *Pixel(SIM *S, int x, int y, const double *Color)
+static U32 ColorUnit(U32 fmt)
 {
-    const U32 *r = S->Reg, info = r[REG_RB_MRT0_BUF_INFO], fmt = GET(info, A3_RB_MRT0_BUF_INFO_COLOR_FORMAT), ctl = r[REG_RB_MRT0_CONTROL], bc = r[REG_RB_MRT0_BLEND_CONTROL];
-    const U32 base = GET(r[REG_RB_MRT0_BUF_BASE], A3_RB_MRT0_BUF_BASE_COLOR_BUF_BASE) << 5, pitch = GET(info, A3_RB_MRT0_BUF_INFO_COLOR_BUF_PITCH) << 5, en = GET(ctl, A3_RB_MRT0_CONTROL_COMPONENT_ENABLE);
-    const int isfloat = fmt == RB_R16G16_FLOAT || fmt == RB_R16G16B16A16_FLOAT, srgb = (info & A3_RB_MRT0_BUF_INFO_COLOR_SRGB) != 0; double s[4], d[4] = {0, 0, 0, 1}, bcolor[4], o[4]; U32 unit, v = 0, swap = GET(info, A3_RB_MRT0_BUF_INFO_COLOR_SWAP); int i; U8 *p;
+    switch (fmt) {
+    case RB_A8_UNORM: case RB_R8_UNORM: return 1;
+    case RB_R5G6B5_UNORM: case RB_R8G8_UNORM: return 2;
+    case RB_R8G8B8A8_UNORM: case RB_R16G16_UNORM: case RB_R16G16_FLOAT: case RB_R32_FLOAT: return 4;
+    case RB_R16G16B16A16_FLOAT: case RB_R16G16B16A16_UNORM: case RB_R32G32_FLOAT: return 8;
+    case RB_R32G32B32A32_FLOAT: return 16;
+    default: return 0;
+    }
+}
 
-    unit = fmt == RB_R8G8B8A8_UNORM || fmt == RB_R16G16_UNORM || fmt == RB_R16G16_FLOAT ? 4 : fmt == RB_R5G6B5_UNORM || fmt == RB_R8G8_UNORM ? 2 : fmt == RB_A8_UNORM || fmt == RB_R8_UNORM ? 1 : fmt == RB_R16G16B16A16_FLOAT ? 8 : 0;
+/* one of the pictures, N = 0..3 */
+static const char *Pixel(SIM *S, U32 N, int x, int y, const double *Color)
+{
+    const U32 *r = S->Reg + 4 * N, *g = S->Reg, info = r[REG_RB_MRT0_BUF_INFO], fmt = GET(info, A3_RB_MRT0_BUF_INFO_COLOR_FORMAT), ctl = r[REG_RB_MRT0_CONTROL], bc = r[REG_RB_MRT0_BLEND_CONTROL];
+    const U32 base = GET(r[REG_RB_MRT0_BUF_BASE], A3_RB_MRT0_BUF_BASE_COLOR_BUF_BASE) << 5, pitch = GET(info, A3_RB_MRT0_BUF_INFO_COLOR_BUF_PITCH) << 5, en = GET(ctl, A3_RB_MRT0_CONTROL_COMPONENT_ENABLE);
+    const int wide = fmt == RB_R32_FLOAT || fmt == RB_R32G32_FLOAT || fmt == RB_R32G32B32A32_FLOAT, isfloat = wide || fmt == RB_R16G16_FLOAT || fmt == RB_R16G16B16A16_FLOAT, srgb = (info & A3_RB_MRT0_BUF_INFO_COLOR_SRGB) != 0; double s[4], d[4] = {0, 0, 0, 1}, bcolor[4], o[4]; U32 unit, v = 0, swap = GET(info, A3_RB_MRT0_BUF_INFO_COLOR_SWAP); int i; U8 *p;
+
+    unit = ColorUnit(fmt);
     if (!unit) return "target format";
-    if (r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS ? pitch % (32 * unit < 128 ? 128 : 32 * unit) : pitch != (GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_BIN_WIDTH) << 5) * unit) return "target pitch";
-    if (r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS) {
+    if (g[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS ? pitch % (32 * unit < 128 ? 128 : 32 * unit) : pitch != (GET(g[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_BIN_WIDTH) << 5) * unit) return "target pitch";
+    if (g[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS) {
         if ((info & A3_RB_MRT0_BUF_INFO_COLOR_TILE_MODE_MASK) != A3_RB_MRT0_BUF_INFO_COLOR_TILE_MODE(A3_LINEAR)) return "target order in memory";
         p = S->Mem(S->Context, base + (U32)y * pitch + (U32)x * unit, unit); if (!p) return "target outside the memory";
     } else {
@@ -424,14 +458,15 @@ static const char *Pixel(SIM *S, int x, int y, const double *Color)
     case RB_R5G6B5_UNORM: v = Le(p, 2); d[0] = (v & 31) / 31.0; d[1] = (v >> 5 & 63) / 63.0; d[2] = (v >> 11) / 31.0; break;
     case RB_R8G8_UNORM: d[1] = p[1] / 255.0; d[0] = p[0] / 255.0; break;
     case RB_A8_UNORM: case RB_R8_UNORM: d[0] = p[0] / 255.0; break;
-    case RB_R16G16_UNORM: d[0] = Le(p, 2) / 65535.0; d[1] = Le(p + 2, 2) / 65535.0; break;
+    case RB_R16G16_UNORM: case RB_R16G16B16A16_UNORM: for (i = 0; i < (int)unit / 2; i++) d[i] = Le(p + 2 * i, 2) / 65535.0; break;
+    case RB_R32_FLOAT: case RB_R32G32_FLOAT: case RB_R32G32B32A32_FLOAT: for (i = 0; i < (int)unit / 4; i++) d[i] = F(Le(p + 4 * i, 4)); break;
     default: for (i = 0; i < (int)unit / 2; i++) d[i] = Half(Le(p + 2 * i, 2)); break;
     }
     if (swap != A3_WXYZ && swap != A3_WZYX) return "target order";
-    if (!(r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS)) swap = A3_WZYX;     /* turned round when it is saved */
+    if (!(g[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS)) swap = A3_WZYX;     /* turned round when it is saved */
     if (swap == A3_WXYZ) { const double q = d[0]; d[0] = d[2]; d[2] = q; }
     if (srgb) for (i = 0; i < 3; i++) d[i] = ToLinear(d[i]);
-    for (i = 0; i < 4; i++) { s[i] = isfloat ? Color[i] : Clamp(Color[i], 0, 1); bcolor[i] = Half(r[REG_RB_BLEND_RED + i] >> 16); }
+    for (i = 0; i < 4; i++) { s[i] = isfloat ? Color[i] : Clamp(Color[i], 0, 1); bcolor[i] = Half(g[REG_RB_BLEND_RED + i] >> 16); }
     if ((ctl & A3_RB_MRT0_CONTROL_BLEND) != 0 && !(ctl & A3_RB_MRT0_CONTROL_READ_DEST_ENABLE)) return "blending without the old picture";
     for (i = 0; i < 4; i++) {
         const U32 sf = i < 3 ? bc & 31 : bc >> 16 & 31, op = i < 3 ? bc >> 5 & 7 : bc >> 21 & 7, df = i < 3 ? bc >> 8 & 31 : bc >> 24 & 31;
@@ -446,9 +481,10 @@ static const char *Pixel(SIM *S, int x, int y, const double *Color)
     case RB_R5G6B5_UNORM: v = (U32)(o[0] * 31 + 0.5) | (U32)(o[1] * 63 + 0.5) << 5 | (U32)(o[2] * 31 + 0.5) << 11; p[0] = (U8)v; p[1] = (U8)(v >> 8); break;
     case RB_R8G8_UNORM: p[1] = N8(o[1]); p[0] = N8(o[0]); break;
     case RB_A8_UNORM: case RB_R8_UNORM: p[0] = N8(o[0]); break;
-    default: for (i = 0; i < (int)unit / 2; i++) { v = fmt == RB_R16G16_UNORM ? (U32)(o[i] * 65535 + 0.5) : ToHalf(o[i]); p[2 * i] = (U8)v; p[2 * i + 1] = (U8)(v >> 8); } break;
+    case RB_R32_FLOAT: case RB_R32G32_FLOAT: case RB_R32G32B32A32_FLOAT: for (i = 0; i < (int)unit / 4; i++) { int k; v = B((float)o[i]); for (k = 0; k < 4; k++) p[4 * i + k] = (U8)(v >> 8 * k); } break;
+    default: for (i = 0; i < (int)unit / 2; i++) { v = fmt == RB_R16G16_UNORM || fmt == RB_R16G16B16A16_UNORM ? (U32)(o[i] * 65535 + 0.5) : ToHalf(o[i]); p[2 * i] = (U8)v; p[2 * i + 1] = (U8)(v >> 8); } break;
     }
-    S->Pixels++;
+    S->Pixels += N == 0;
     return 0;
 }
 
@@ -456,11 +492,12 @@ static const char *Pixel(SIM *S, int x, int y, const double *Color)
 static const char *Triangle(SIM *S, const CORNER *a, const CORNER *b, const CORNER *c)
 {
     static TH t[4]; const U32 *r = S->Reg; const CORNER *v[3]; double X[3], Y[3], W[3], E[3][3], det, zz[4], bias = 0; int i, x, y, k, q, x0, y0, x1, y1, back; const char *e;
-    const U32 su = r[REG_GRAS_SU_MODE_CONTROL], n = GET(r[REG_VPC_ATTR], A3_VPC_ATTR_TOTALATTR), cr = GET(r[REG_SP_FS_MRT0_REG], A3_SP_FS_MRT0_REG_REGID), units = GET(r[REG_SP_FS_LENGTH_REG], A3_SP_FS_LENGTH_REG_SHADERLENGTH);
+    const U32 su = r[REG_GRAS_SU_MODE_CONTROL], n = GET(r[REG_VPC_ATTR], A3_VPC_ATTR_TOTALATTR), cr = GET(r[REG_SP_FS_MRT0_REG], A3_SP_FS_MRT0_REG_REGID), more = GET(r[REG_RB_MODE_CONTROL], A3_RB_MODE_CONTROL_MRT), units = GET(r[REG_SP_FS_LENGTH_REG], A3_SP_FS_LENGTH_REG_SHADERLENGTH);
 
     v[0] = a; v[1] = b; v[2] = c;
     for (i = 0; i < 3; i++) { W[i] = v[i]->P[3]; X[i] = v[i]->P[0] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 1]) + W[i] * F(r[REG_GRAS_CL_VPORT_XOFFSET]); Y[i] = v[i]->P[1] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 3]) + W[i] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 2]); }
     for (i = 0; i < 3; i++) { const int j = (i + 1) % 3, l = (i + 2) % 3; E[i][0] = Y[j] * W[l] - Y[l] * W[j]; E[i][1] = X[l] * W[j] - X[j] * W[l]; E[i][2] = X[j] * Y[l] - X[l] * Y[j]; }
+    if (more != GET(r[REG_SP_FS_OUTPUT_REG], A3_SP_FS_OUTPUT_REG_MRT) || (more != 0 && !(r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS))) return "number of pictures";
     det = X[0] * E[0][0] + Y[0] * E[0][1] + W[0] * E[0][2];
     if (det == 0 || det != det) return 0;
     /* y points down on the screen: a positive area is clockwise */
@@ -497,7 +534,8 @@ static const char *Triangle(SIM *S, const CORNER *a, const CORNER *b, const CORN
             if (r[REG_RB_RENDER_CONTROL] & A3_RB_RENDER_CONTROL_ALPHA_TEST) { const double a = o[3], lim = Half(r[REG_RB_ALPHA_REF] >> 16); const U32 f = GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_ALPHA_TEST_FUNC); if (!((f & 1 && a < lim) || (f & 2 && a == lim) || (f & 4 && a > lim))) continue; }
             e = DepthTest(S, x + (q & 1), y + (q >> 1), zz[q], back, &pass); if (e) return e;
             if (!pass) continue;
-            e = Pixel(S, x + (q & 1), y + (q >> 1), o); if (e) return e;
+            e = Pixel(S, 0, x + (q & 1), y + (q >> 1), o); if (e) return e;
+            for (i = 1; i <= (int)more; i++) { const U32 reg = GET(r[REG_SP_FS_MRT0_REG + i], A3_SP_FS_MRT0_REG_REGID); if (reg >= 192) return "no colour for another picture"; for (k = 0; k < 4; k++) o[k] = F(t[q].R[(reg + k) & 255]); e = Pixel(S, (U32)i, x + (q & 1), y + (q >> 1), o); if (e) return e; }
         }
     }
     return 0;
@@ -508,7 +546,7 @@ static const char *Resolve(SIM *S, U32 Count)
 {
     static CORNER c[2]; const U32 *r = S->Reg, cc = r[REG_RB_COPY_CONTROL], info = r[REG_RB_COPY_DEST_INFO], fmt = GET(info, A3_RB_COPY_DEST_INFO_FORMAT), swap = GET(info, A3_RB_COPY_DEST_INFO_SWAP), mode = GET(cc, A3_RB_COPY_CONTROL_MODE);
     const U32 base = cc & 0xFFFFC000, to = (r[REG_RB_COPY_DEST_BASE] >> 4) << 5, tp = r[REG_RB_COPY_DEST_PITCH] << 5, bw = GET(r[REG_RB_RENDER_CONTROL], A3_RB_RENDER_CONTROL_BIN_WIDTH) << 5, mrt = r[REG_RB_MRT0_BUF_INFO], di = r[REG_RB_DEPTH_INFO];
-    const U32 unit = fmt == RB_R8G8B8A8_UNORM || fmt == RB_R16G16_UNORM || fmt == RB_R16G16_FLOAT ? 4 : fmt == RB_R5G6B5_UNORM || fmt == RB_R8G8_UNORM ? 2 : fmt == RB_A8_UNORM || fmt == RB_R8_UNORM ? 1 : fmt == RB_R16G16B16A16_FLOAT ? 8 : 0;
+    const U32 unit = ColorUnit(fmt);
     const int x0 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_TL], 0, 14), y0 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_TL], 16, 30), x1 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 0, 14), y1 = (int)FL(r[REG_GRAS_SC_SCREEN_SCISSOR_BR], 16, 30);
     double X[2], Y[2]; const char *e; U32 i; int x, y;
 
@@ -519,7 +557,7 @@ static const char *Resolve(SIM *S, U32 Count)
     for (i = 0; i < 2; i++) { e = Corner(S, i, &c[i]); if (e) return e; X[i] = c[i].P[0] / c[i].P[3] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 1]) + F(r[REG_GRAS_CL_VPORT_XOFFSET]); Y[i] = c[i].P[1] / c[i].P[3] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 3]) + F(r[REG_GRAS_CL_VPORT_XOFFSET + 2]); }
     if (X[0] > x0 || Y[0] > y0 || X[1] <= x1 || Y[1] <= y1 || FL(r[REG_GRAS_SC_WINDOW_SCISSOR_TL], 0, 30) || (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 0, 14) < x1 || (int)FL(r[REG_GRAS_SC_WINDOW_SCISSOR_BR], 16, 30) < y1) return "rectangle does not cover the tile";
     for (y = y0; y <= y1; y++) for (x = x0; x <= x1; x++) {
-        const U8 *p = Small(S, x, y, base, bw * unit, unit); U8 *q = S->Mem(S->Context, to + (U32)y * tp + (U32)x * unit, unit); U8 b[8];
+        const U8 *p = Small(S, x, y, base, bw * unit, unit); U8 *q = S->Mem(S->Context, to + (U32)y * tp + (U32)x * unit, unit); U8 b[16];
         if (!p || !q) return "saving outside the memory";
         for (i = 0; i < unit; i++) b[i] = p[i];
         if (swap == A3_WXYZ && unit == 4) { b[0] = p[2]; b[2] = p[0]; }
@@ -555,7 +593,7 @@ static const char *Draw(SIM *S, U32 Init, U32 Count, U32 Pa, U32 Bytes)
     /* long programs are read from memory while they run */
     for (k = 0; k < 2; k++) {
         const U32 c0 = r[k ? REG_SP_FS_CTRL_REG0 : REG_SP_VS_CTRL_REG0], units = k ? fl : vl, len = GET(c0, A3_SP_VS_CTRL_REG0_LENGTH);
-        if (units == 0 || units > 256 || (c0 & 2 ? len != units : len < 128)) return "program length";
+        if (units == 0 || units > 512 || (c0 & 2 ? len != units : len < 128)) return "program length";
         if (c0 & 2) continue;
         p = (const U32 *)S->Mem(S->Context, r[k ? REG_SP_FS_OBJ_OFFSET_REG + 1 : REG_SP_VS_OBJ_OFFSET_REG + 1], units * 32); if (!p) return "program outside the memory";
         for (i = 0; i < units * 8; i++) (k ? S->Fs : S->Vs)[i] = p[i];

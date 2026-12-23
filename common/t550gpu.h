@@ -105,9 +105,18 @@ typedef struct _T550_TEXTURE {
     unsigned int Srgb;
     unsigned int Samp0, Samp1;          /* the chip's two sampler words */
     unsigned int Offset[T550_LEVELS];
+    unsigned int Border;                /* the colour around it, as A8R8G8B8 */
+    unsigned int Pad;
 } T550_TEXTURE;
 
-typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTURE */
+typedef struct _T550_TARGET {           /* another picture that the same job draws; as large as the first one */
+    unsigned int Index, Format, Offset, Pitch;
+    unsigned int Blend;                 /* like Blend of the job: which parts of it are written */
+    unsigned int Reg;                   /* of its colour in the pixel program */
+} T550_TARGET;
+#define T550_TARGETS        4           /* most pictures of a job, with the first one */
+
+typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTURE, then More times T550_TARGET */
     T550_CMD Head;
     unsigned int   Prim;                /* D3DPRIMITIVETYPE */
     unsigned int   Count;               /* corners or indices */
@@ -129,7 +138,8 @@ typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTU
     unsigned int   ZIndex, ZFormat, ZOffset, ZPitch;
     unsigned int   DepthControl, StencilControl, StencilMask[2];        /* StencilMask: front and back */
     /* the programs */
-    unsigned char  Position, PointReg, Color, Pad1;
+    unsigned char  Position, PointReg, Color;
+    unsigned char  More;                /* pictures after the first one */
     unsigned char  Streams, Links, Textures, Pad;
     T550_STREAM    Stream[T550_STREAMS];
     T550_LINK      Link[T550_LINKS];
@@ -139,7 +149,7 @@ typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTU
 
 typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T550_CMD_FILL_DATA) & 7) == 0 &&
                             (sizeof(T550_CMD_ITEM_DATA) & 7) == 0 && (sizeof(T550_CMD_DRAW_DATA) & 7) == 0 &&
-                            (sizeof(T550_TEXTURE) & 7) == 0 ? 1 : -1];
+                            (sizeof(T550_TEXTURE) & 7) == 0 && (sizeof(T550_TARGET) & 7) == 0 ? 1 : -1];
 
 #define T550_CMDS_MAX       200         /* most jobs in one buffer */
 #define T550_ITEMS_MAX      200
@@ -147,6 +157,25 @@ typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T55
 /* what the Direct3D part tells the driver about itself now and then, for the report (escape call) */
 #define T550_STAT_MAGIC     0x35355453u
 #define T550_STATS          6           /* programs that are remembered */
+
+/* a program of Direct3D that could not be translated, as Windows gave it: for the report (escape call; registry GpuBadProgram) */
+#define T550_BAD_MAGIC      0x44414235u
+#define T550_BAD_WORDS      700
+#define T550_BADS           2           /* the first one of Windows' desktop, the first one of any other program */
+typedef struct _T550_BAD {
+    unsigned int Magic, Error, Words;                   /* Error: SH_*; Words: its whole length */
+    char         Name[20];
+    unsigned int Token[T550_BAD_WORDS];
+} T550_BAD;
+
+/*
+ * What the Direct3D part may offer: the kernel part's answer to its question at the start of a program (registry
+ * T550Disp\\Level91 = 1: the service has seen Windows' desktop crash with level 9.3, or somebody has set it)
+ */
+#define T550_OFFER_MAGIC    0x4C355435u
+typedef struct _T550_OFFER {
+    unsigned int Magic, Level;                          /* 0x9100 or 0x9300, like D3D_FEATURE_LEVEL */
+} T550_OFFER;
 
 /* a kind of picture and what the driver has found out about it (t550disp/render.c, WantTiles); for the report (registry GpuKinds) */
 #define T550_KINDS          64
@@ -176,7 +205,7 @@ typedef struct _T550_STAT {
     char         Name[20];              /* of the program */
     unsigned int Devices, Shows, Draws, Skipped;        /* Skipped: drawing calls without a picture */
     unsigned int Programs, BadPrograms, LastProgram;    /* LastProgram: SH_* of the last one that could not be translated */
-    unsigned int SendErrors, LastError, Depth;          /* Depth: drawn as if the depth test were off */
+    unsigned int SendErrors, LastError, Depth;          /* Depth: drawings with the depth test on */
 } T550_STAT;
 
 #endif

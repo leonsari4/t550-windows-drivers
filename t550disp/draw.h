@@ -10,6 +10,7 @@ typedef struct _DRAW_CODE {             /* what a program of the chip uses, foun
     ULONG   Samplers;                   /* bit per texture unit */
     ULONG   Values;                     /* numbers that it reads per corner */
     BOOLEAN Pixel, Indexed, Kills;
+    BOOLEAN Slopes;                     /* asks for differences between neighbouring pixels */
 } DRAW_CODE;
 
 typedef struct _DRAW_ITEM {             /* a DATA or CODE job */
@@ -32,12 +33,21 @@ BOOLEAN DrawCheck(const T550_CMD_DRAW_DATA *D, ULONG Bytes, const DRAW_ITEM *Ite
 /* first byte after the picture, from the start of its allocation; 0 = impossible numbers */
 ULONGLONG DrawTargetEnd(const T550_CMD_DRAW_DATA *D);
 ULONGLONG DrawTextureEnd(const T550_TEXTURE *T);
+const T550_TARGET *DrawOthers(const T550_CMD_DRAW_DATA *D);     /* its further pictures, More of them */
+ULONGLONG DrawOtherEnd(const T550_CMD_DRAW_DATA *D, ULONG N);
 ULONGLONG DrawDepthEnd(const T550_CMD_DRAW_DATA *D);    /* of the depth buffer */
+
+/*
+ * The colours around the textures: a table that lies in the chip's memory at a multiple of its size (Border below is its
+ * address). FALSE = the job does not need one
+ */
+#define DRAW_BORDER_BYTES 0x800
+BOOLEAN DrawBorders(const T550_CMD_DRAW_DATA *D, ULONG *Table);
 
 /* commands for the chip; they return the number of words. Target, Tex: physical address of the allocations */
 ULONG DrawBegin(ULONG *Out);
 ULONG DrawSync(ULONG *Out);             /* what was drawn so far can be read as a texture after it */
-ULONG DrawWords(ULONG *Out, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, ULONG Target, const ULONG *Tex);
+ULONG DrawWords(ULONG *Out, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, ULONG Target, const ULONG *Tex, const ULONG *Others, ULONG Border);     /* Others: like Target, NULL without More */
 
 /*
  * Depth and stencil tests: the chip can do them only in its own small memory (128 KB). The picture is cut into tiles that
@@ -82,7 +92,7 @@ ULONG   DrawTilesCount(const DRAW_TILES *T, const T550_BOX *Box);       /* tiles
 BOOLEAN DrawBlends(const T550_CMD_DRAW_DATA *D);                        /* does it need the old picture? */
 BOOLEAN DrawTilesSame(const DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, ULONG Target, ULONG Depth);     /* can this job join in? */
 VOID    DrawTilesHead(ULONG *List, DRAW_TILES *T);                      /* the drawing list: its start, then every job; T->Words long */
-VOID    DrawTilesJob(ULONG *List, DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex);
+VOID    DrawTilesJob(ULONG *List, DRAW_TILES *T, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, const ULONG *Tex, ULONG Border);
 ULONG   DrawTilesLoad(ULONG *Out, const DRAW_TILES *T, BOOLEAN Depth);
 ULONG   DrawTilesSave(ULONG *Out, const DRAW_TILES *T);
 ULONG   DrawTilesBegin(ULONG *Out, const DRAW_TILES *T);                /* for the ring, after DrawBegin */

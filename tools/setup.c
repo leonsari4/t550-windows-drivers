@@ -951,6 +951,9 @@ static DWORD InstallDisp(const wchar_t *Inf)
                 Log(L"screen driver: %s not stored (error %ld)", on[i], (long)e);
             }
         }
+        /* every version may try Direct3D level 9.3 again */
+        (void)RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, DISP_REG, L"Level91");
+        (void)RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, DISP_REG, L"DesktopCrash");
     }
     Log(L"screen driver put over Microsoft's: error 0x%08lx, restart %s, boot %lu", code, restart ? L"yes" : L"no", boot);
     return code;

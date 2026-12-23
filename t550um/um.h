@@ -6,6 +6,7 @@
 
 typedef struct _UM_ADAPTER {
     HANDLE Runtime;
+    UINT   Level;                       /* highest feature level that may be offered: 0x9100 or 0x9300 */
 } UM_ADAPTER;
 
 typedef struct _UM_SURFACE {            /* one picture: a mip level or a side of a cube */
@@ -34,7 +35,8 @@ typedef struct _UM_SHADER {             /* a translated program (sm2.h without t
     BOOL               Pixel;
     int                Error;           /* SH_*: why it cannot be used */
     UINT               Words, Consts;
-    UCHAR              Position, PointSize, Color, Kills;
+    UCHAR              Position, PointSize, Kills;
+    UCHAR              Color[4];        /* one for each picture */
     UCHAR              Link[SH_LINKS], LinkMask[SH_LINKS];
     UINT               Samplers;
     UCHAR              SamplerKind[16];
@@ -72,6 +74,8 @@ typedef struct _UM_DEVICE {
     UM_RESOURCE              *Target;
     UM_RESOURCE              *Depth;            /* depth buffer, NULL = none */
     UINT                      TargetSub;
+    UM_RESOURCE              *Other[T550_TARGETS - 1];         /* further pictures that are drawn at the same time */
+    UINT                      OtherSub[T550_TARGETS - 1];
     D3DDDIARG_VIEWPORTINFO    View;
     FLOAT                     MinZ, MaxZ;
     RECT                      Scissor;
@@ -85,7 +89,10 @@ typedef struct _UM_DEVICE {
     const UCHAR              *IndexUser;
     UINT                      IndexBytes;
     FLOAT                     Vc[256][4], Pc[256][4];
+    BOOL                      Vb[16], Pb[16];           /* on/off constants */
     UINT                      VcSerial, PcSerial;       /* count up with every change */
+    UINT                      Freq[16];                 /* of each stream: D3DSTREAMSOURCE_* */
+    UINT                      Instance;                 /* the copy that is being drawn */
     UINT                      Order[2048];      /* room for Draw */
     /* of our own: for copies with another size or format, filling, texture levels; made when first needed */
     UM_SHADER                *QuadVs, *QuadCopy, *QuadFill;
@@ -102,6 +109,7 @@ BOOL    UmRoom(UM_DEVICE *D, UINT Bytes, UINT Jobs, UINT Items, UINT Allocations
 PVOID   UmJob(UM_DEVICE *D, UINT Kind, UINT Bytes);
 UINT    UmListed(UM_DEVICE *D, const UM_RESOURCE *R, BOOL Write);
 VOID    UmTell(UM_DEVICE *D);           /* numbers for the report */
+VOID    UmTellBad(UM_DEVICE *D, const UINT *Code, UINT Words, UINT Error);     /* a program that could not be translated */
 UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube);
 #ifdef UM_TRACE
 VOID    UmTrace(PCSTR Format, ...);

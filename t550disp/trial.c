@@ -23,6 +23,7 @@
 #define TOLERANCE   4                   /* steps of 255: the chip calculates a little differently */
 
 C_ASSERT(ARRAYSIZE(s_Trial) <= TRIAL_COUNT);
+C_ASSERT(TRIAL_JOB == sizeof(T550_CMD_DRAW_DATA) && TRIAL_TEXTURE == sizeof(T550_TEXTURE));      /* else: generate trial_gen.h again */
 
 static ULONG Off(ULONG A, ULONG B)      /* the largest difference of the four parts */
 {
@@ -68,7 +69,7 @@ static BOOLEAN One(ULONG N, volatile UCHAR *Mem, ULONG Pa, ULONG *Words, TRIAL_R
         for (x = 0; x < 8; x++)
             tex[y * PITCH / 4 + x] = s_TrialTex[y * 8 + x];
     n = DrawBegin(Words);
-    n += DrawWords(Words + n, d, item, Pa + TARGET_AT, &place);
+    n += DrawWords(Words + n, d, item, Pa + TARGET_AT, &place, NULL, 0);
     if (!Run(Context, Words, n))
         return FALSE;
     Out->Done |= 1u << N;
@@ -246,8 +247,8 @@ static BOOLEAN LayerTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG Lis
             tiles.BinW = tiles.BinH = 32;       /* small ones, so that there are many */
             DrawTilesHead((ULONG *)(Lists + TILE_LIST_DRAW), &tiles);
         }
-        DrawTilesJob((ULONG *)(Lists + TILE_LIST_DRAW), &tiles, &q.D, item, &texture);
-        n += DrawWords(Words + n, &q.D, item, Pa + STRAIGHT_AT, &texture);
+        DrawTilesJob((ULONG *)(Lists + TILE_LIST_DRAW), &tiles, &q.D, item, &texture, 0);
+        n += DrawWords(Words + n, &q.D, item, Pa + STRAIGHT_AT, &texture, NULL, 0);
     }
     if (!Run(Context, Words, n) || !AllTiles(Lists, ListsPa, &tiles, Words, Room, Run, Context)) {
         Out->Hang = DEPTH_LAYERS;
@@ -326,7 +327,7 @@ BOOLEAN DepthTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG ListsPa, c
                 DrawTilesHead((ULONG *)(Lists + TILE_LIST_DRAW), &tiles);
                 first = FALSE;
             }
-            DrawTilesJob((ULONG *)(Lists + TILE_LIST_DRAW), &tiles, &d, item, NULL);
+            DrawTilesJob((ULONG *)(Lists + TILE_LIST_DRAW), &tiles, &d, item, NULL, 0);
             if (step != 2)
                 Wanted(i);
         }
@@ -353,6 +354,105 @@ BOOLEAN DepthTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG ListsPa, c
         if (Out->Wrong != 0)
             return FALSE;
         Out->Good = step;
+    }
+    return TRUE;
+}
+
+/* ---- other formats, two pictures at once ---- */
+
+#define FW          40
+#define FH          8
+#define FIRST_AT    0x01000
+#define SECOND_AT   0x04000
+#define TABLE_AT    0x05000             /* colours around textures: a multiple of its size */
+#define PICTURE_AT  0x06000
+#define CORNERS_AT  0x00100
+
+BOOLEAN FormatTrial(volatile UCHAR *Mem, ULONG Pa, const DRAW_ITEM *Own, ULONG *Words, TRIAL_RUN Run, PVOID Context, FORMAT_RESULT *Out)
+{
+    static const ULONG colour[4] = {0x3E800000, 0x3F000000, 0x3F400000, 0x3F800000};       /* 0.25, 0.5, 0.75, 1 */
+    static const struct { USHORT Format, Bytes; } step[FORMAT_STEPS] = {{36, 8}, {114, 4}, {115, 8}, {116, 16}, {21, 4}, {21, 4}};
+    struct { T550_CMD_DRAW_DATA D; T550_TARGET O; } q;
+    struct { T550_CMD_DRAW_DATA D; T550_TEXTURE T; } p;
+    ULONG       table[DRAW_BORDER_BYTES / 4];
+    const ULONG picture = Pa + PICTURE_AT;
+    volatile ULONG *c = (volatile ULONG *)Mem;
+    const ULONG second = Pa + SECOND_AT;
+    DRAW_ITEM   item[TILE_OWN + 2];
+    ULONG       i, k, n;
+
+    C_ASSERT(sizeof(q) == sizeof(T550_CMD_DRAW_DATA) + sizeof(T550_TARGET));        /* it comes right behind the job */
+    RtlZeroMemory(Out, sizeof(*Out));
+    for (i = 0; i < 4; i++)
+        c[i] = colour[i];
+    for (i = 0; i < TILE_OWN; i++)
+        item[i] = Own[i];
+    RtlZeroMemory(&item[TILE_OWN], sizeof(item[0]));
+    item[TILE_OWN].Bytes = 16;
+    item[TILE_OWN].Pa = Pa;
+    /* the corners of the whole picture once more; of the texture they ask for -0.5 to 1.5 */
+    item[TILE_OWN + 1] = Own[4];
+    item[TILE_OWN + 1].Pa = Pa + CORNERS_AT;
+    for (k = 0; k < 4 * 8; k++) {
+        const ULONG at = k % 8;
+
+        ((volatile ULONG *)(Mem + CORNERS_AT))[k] = at < 2 ? ((k / 8) >> at & 1 ? 0x3F800000 : 0xBF800000) : at == 2 ? 0 : at == 3 ? 0x3F800000 :
+                                                    at < 6 ? ((k / 8) >> (at - 4) & 1 ? 0x3FC00000 : 0xBF000000) : 0;
+    }
+    for (k = 0; k < T550_PITCH(FW * 4, 4) / 4 * FH; k++)
+        ((volatile ULONG *)(Mem + PICTURE_AT))[k] = 0xFF20C060;
+    for (i = 0; i < FORMAT_STEPS; i++) {
+        const ULONG     pitch = T550_PITCH((ULONG)FW * step[i].Bytes, (ULONG)step[i].Bytes), at = pitch * (FH / 2) + FW / 2 * step[i].Bytes;
+        volatile ULONG *first = (volatile ULONG *)(Mem + FIRST_AT + at), *other = (volatile ULONG *)(Mem + SECOND_AT + T550_PITCH(FW * 4, 4) * (FH / 2) + FW / 2 * 4);
+        ULONG           good = 1;
+
+        for (k = 0; k < (SECOND_AT - FIRST_AT) / 4; k++)
+            ((volatile ULONG *)(Mem + FIRST_AT))[k] = GUARD;
+        *other = GUARD;
+        DrawOwnJob(&q.D, FW, FH, step[i].Format, 2, 4, 4, Own);
+        q.D.PsConst = TILE_OWN;
+        q.D.Color = 0;
+        q.D.Pitch = pitch;
+        if (i == 4) {                   /* the same colour once more, as one floating point number */
+            q.D.More = 1;
+            RtlZeroMemory(&q.O, sizeof(q.O));
+            q.O.Format = 114;
+            q.O.Pitch = T550_PITCH(FW * 4, 4);
+            q.O.Blend = A3_RB_MRT0_CONTROL_COMPONENT_ENABLE(15);
+        }
+        n = DrawBegin(Words);
+        if (i == 5) {                   /* a quarter of the width on each side lies outside of the texture */
+            DrawLayer(&p.D, &p.T, FW, FH, pitch, Own);
+            p.D.Stream[0].Item = p.D.Stream[1].Item = TILE_OWN + 1;
+            p.T.Samp0 = A3_TEX_SAMP0_WRAP_S(A3XX_TEX_CLAMP_TO_BORDER) | A3_TEX_SAMP0_WRAP_T(A3XX_TEX_CLAMP_TO_BORDER) | A3_TEX_SAMP0_WRAP_R(A3XX_TEX_CLAMP_TO_BORDER);
+            p.T.Border = 0x80FF4000;
+            (VOID)DrawBorders(&p.D, table);
+            for (k = 0; k < DRAW_BORDER_BYTES / 4; k++)
+                ((volatile ULONG *)(Mem + TABLE_AT))[k] = table[k];
+            n += DrawWords(Words + n, &p.D, item, Pa + FIRST_AT, &picture, NULL, Pa + TABLE_AT);
+        } else {
+            n += DrawWords(Words + n, &q.D, item, Pa + FIRST_AT, NULL, &second, 0);
+        }
+        if (!Run(Context, Words, n)) {
+            Out->Hang = i + 1;
+            return FALSE;
+        }
+        for (k = 0; k < step[i].Bytes / 4u; k++)
+            Out->Got[i][k] = first[k];
+        if (i == 4) {
+            Out->Got[i][1] = *other;
+            good = Off(Out->Got[i][0], 0xFF4080BF) <= TOLERANCE && Out->Got[i][1] == colour[0];
+        } else if (i == 5) {
+            Out->Got[i][1] = *(volatile ULONG *)(Mem + FIRST_AT);   /* the corner */
+            good = Off(Out->Got[i][0], 0xFF20C060) <= TOLERANCE && Off(Out->Got[i][1], 0x80FF4000) <= TOLERANCE;
+        } else if (i == 0) {            /* two numbers of 16 bits in each word: the upper halves decide */
+            good = Off(Out->Got[i][0] >> 8 & 0x00FF00FF, 0x00800040) <= 1 && Off(Out->Got[i][1] >> 8 & 0x00FF00FF, 0x00FF00BF) <= 1;
+        } else {
+            for (k = 0; k < step[i].Bytes / 4u; k++)
+                good &= Out->Got[i][k] == colour[k];
+        }
+        Out->Done |= 1u << i;
+        Out->Good |= good << i;
     }
     return TRUE;
 }
@@ -392,7 +492,7 @@ BOOLEAN DrawBench(ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, U
             if (kind < 2) {
                 n = DrawBegin(Words);
                 for (i = 0; i < layers; i++)
-                    n += DrawWords(Words + n, &q.D, Own, Pa, &texture);
+                    n += DrawWords(Words + n, &q.D, Own, Pa, &texture, NULL, 0);
                 t0 = Clock();
                 if (!Run(Context, Words, n))
                     return FALSE;
@@ -405,7 +505,7 @@ BOOLEAN DrawBench(ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, U
             for (i = 0; i < layers; i++) {
                 if (kind == 4 && i == 1)
                     q.D.Clip.Right = q.D.Clip.Bottom = 1;
-                DrawTilesJob((ULONG *)(Lists + TILE_LIST_DRAW), &tiles, &q.D, Own, &texture);
+                DrawTilesJob((ULONG *)(Lists + TILE_LIST_DRAW), &tiles, &q.D, Own, &texture, 0);
             }
             t0 = Clock();
             if (!AllTiles(Lists, ListsPa, &tiles, Words, Room, Run, Context))
