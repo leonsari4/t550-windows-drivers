@@ -498,6 +498,8 @@ static const char *Triangle(SIM *S, const CORNER *a, const CORNER *b, const CORN
 
     v[0] = a; v[1] = b; v[2] = c;
     for (i = 0; i < 3; i++) { W[i] = v[i]->P[3]; X[i] = v[i]->P[0] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 1]) + W[i] * F(r[REG_GRAS_CL_VPORT_XOFFSET]); Y[i] = v[i]->P[1] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 3]) + W[i] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 2]); }
+    /* the chip counts in fractions of a pixel: without that, rounding decides about pixels whose centre lies exactly on an edge */
+    if (W[0] > 0 && W[1] > 0 && W[2] > 0) for (i = 0; i < 3; i++) if (Abs(X[i] / W[i]) < 30000 && Abs(Y[i] / W[i]) < 30000) { X[i] = Floor(X[i] / W[i] * 256 + 0.5) / 256 * W[i]; Y[i] = Floor(Y[i] / W[i] * 256 + 0.5) / 256 * W[i]; }
     for (i = 0; i < 3; i++) { const int j = (i + 1) % 3, l = (i + 2) % 3; E[i][0] = Y[j] * W[l] - Y[l] * W[j]; E[i][1] = X[l] * W[j] - X[j] * W[l]; E[i][2] = X[j] * Y[l] - X[l] * Y[j]; }
     if (more != GET(r[REG_SP_FS_OUTPUT_REG], A3_SP_FS_OUTPUT_REG_MRT) || (more != 0 && !(r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS))) return "number of pictures";
     det = X[0] * E[0][0] + Y[0] * E[0][1] + W[0] * E[0][2];
@@ -664,7 +666,11 @@ static const char *Draw(SIM *S, U32 Init, U32 Count, U32 Pa, U32 Bytes)
         U32 a, b, d;
         if (prim == DI_PT_TRILIST) { a = 3 * i; b = a + 1; d = a + 2; } else if (prim == DI_PT_TRIFAN) { a = i + 1; b = i + 2; d = 0; } else { a = i; b = i + 1 + (i & 1); d = i + 2 - (i & 1); }
         if ((e = Corner(S, IX(a), &c[0])) || (e = Corner(S, IX(b), &c[1])) || (e = Corner(S, IX(d), &c[2]))) return e;
-        if (r[REG_PC_PRIM_VTX_CNTL] & A3_PC_PRIM_VTX_CNTL_POLYMODE_ENABLE && FL(r[REG_PC_PRIM_VTX_CNTL], 5, 7) == A3_PC_DRAW_LINES) {      /* without leaving out the ones that face away */
+        if (r[REG_PC_PRIM_VTX_CNTL] & A3_PC_PRIM_VTX_CNTL_POLYMODE_ENABLE && FL(r[REG_PC_PRIM_VTX_CNTL], 5, 7) == A3_PC_DRAW_LINES) {
+            const U32 su = r[REG_GRAS_SU_MODE_CONTROL]; double x[3], y[3], det; int hidden = 1;
+            for (k = 0; k < 3; k++) { x[k] = c[k].P[0] / c[k].P[3] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 1]); y[k] = c[k].P[1] / c[k].P[3] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 3]); if (!(c[k].P[3] > 0)) hidden = 0; }
+            det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+            if (hidden && ((det > 0) == ((su & A3_GRAS_SU_MODE_CONTROL_FRONT_CW) != 0) ? (su & A3_GRAS_SU_MODE_CONTROL_CULL_FRONT) != 0 : (su & A3_GRAS_SU_MODE_CONTROL_CULL_BACK) != 0)) continue;
             for (k = 0; k < 3; k++) { static CORNER x, y; x = c[k]; y = c[(k + 1) % 3]; e = Line(S, &x, &y); if (e) return e; }
             continue;
         }

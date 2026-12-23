@@ -2515,9 +2515,9 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, const SH_STATE *
         Fail(t, SH_BAD);
     if (t->Fog)
         MixFog(t);
-    for (k = 1; k < 6 && !t->Pixel && !t->New; k++) {   /* colours and fog reach the pixels only as 0..1 */
-        if ((k == 1 || k > 3) && t->Out[k] != NOWHERE) {
-            for (at = 0; at < (k == 1 ? 1u : 4u); at++)
+    for (k = 4; k < 6 && !t->Pixel && !t->New; k++) {   /* colours reach the pixels only as 0..1; fog is limited there (MixFog) */
+        if (t->Out[k] != NOWHERE) {
+            for (at = 0; at < 4; at++)
                 Two(t, I_MAX, t->Out[k] + at, Reg(t->Out[k] + at), Reg(t->Out[k] + at))->Sat = 1;
         }
     }
