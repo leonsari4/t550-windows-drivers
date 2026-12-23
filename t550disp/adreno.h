@@ -51,6 +51,7 @@ typedef struct _ADRENO {
     /* for the report */
     ULONG           Version, Copies, Batches, Lists, LongestUs, Irqs, IrqErrors, Mask;
     ULONGLONG       SumUs;
+    BOOLEAN         Fast;           /* 400 MHz */
 } ADRENO;
 
 /* PASSIVE_LEVEL, one caller at a time for all but AdrenoIsr */
@@ -59,6 +60,7 @@ VOID    AdrenoStop(ADRENO *A);
 BOOLEAN AdrenoCan(const AD_COPY *C);
 BOOLEAN AdrenoCopy(ADRENO *A, const AD_COPY *C, ULONG N);      /* FALSE = did not end: the chip is out of use then */
 BOOLEAN AdrenoRun(ADRENO *A, const ULONG *Words, ULONG N);      /* a command list of draw.c, up to AD_WORDS words; the same */
+BOOLEAN AdrenoFast(ADRENO *A, BOOLEAN Fast);    /* 400 or 266 MHz; FALSE = not done. 400 only with the voltage for it (t550plat) */
 BOOLEAN AdrenoIsr(ADRENO *A);                                   /* TRUE = it was the chip; then AdrenoDpc has to follow */
 VOID    AdrenoDpc(ADRENO *A);
 ULONG   AdrenoCrc32(const UCHAR *Data, ULONG Len);

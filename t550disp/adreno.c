@@ -9,8 +9,8 @@
  * New here: the end of a job is reported by the chip's interrupt (CACHE_FLUSH_TS with the IRQ bit, as Linux does).
  * The fence in memory decides; the interrupt only wakes the waiting thread, so a missing one costs time, not pictures.
  *
- * 266.67 MHz from the 800 MHz PLL: the CX voltage that is always there is enough for it (t550plat votes for nothing
- * extra; the GPU test ran its screen demo like this).
+ * 266.67 MHz from the 800 MHz PLL: the CX voltage that is always there is enough for it. 400 MHz (AdrenoFast), the
+ * most that Samsung uses, only after t550plat has asked for the voltage that the stock kernel uses there.
  */
 #include <ntddk.h>
 #include <windef.h>
@@ -22,6 +22,7 @@
 #define   GFX3D_CFG     0x004       /* divider 4:0, source 10:8 (0 = crystal), mode 13:12 */
 #define   CFG_FIELDS    0x0000371Fu
 #define   CFG_266MHZ    ((3u << 8) | (2 * 3 - 1))   /* source GPLL0 AUX (800 MHz), divided by 3 */
+#define   CFG_400MHZ    ((3u << 8) | (2 * 2 - 1))
 #define   OXILI_GDSC    0x01C       /* bit 0 collapse, bit 31 powered */
 #define   OXILI_GFX3D   0x020
 #define   OXILI_GMEM    0x024
@@ -636,6 +637,35 @@ fail:
     return FALSE;
 }
 
+BOOLEAN AdrenoFast(ADRENO *A, BOOLEAN Fast)
+{
+    const ULONG rest = A->OldCfg & ~CFG_FIELDS;
+
+    if (!A->On)
+        return !Fast;                                           /* off: it starts with 266 MHz */
+    if (A->Fast == Fast)
+        return TRUE;
+    if (!WaitBit(&A->Gpu, RBBM_STATUS, 0x80000000, 0, 2000))    /* the last job's end came before the last block is idle */
+        return FALSE;
+    if (!Fast) {
+        if (!SetClock(A, rest | CFG_266MHZ))
+            return FALSE;
+        A->Fast = FALSE;
+        return TRUE;
+    }
+    if (SetClock(A, rest | CFG_400MHZ)) {
+        A->Fast = TRUE;
+        if (Trial(A))
+            return TRUE;
+        if (!A->On)
+            return FALSE;                                       /* it hung and is off */
+        A->Why = A->WhyValue = 0;                               /* wrong only at this speed */
+    }
+    (VOID)SetClock(A, rest | CFG_266MHZ);
+    A->Fast = FALSE;
+    return FALSE;
+}
+
 /* Why and the counters stay for the report */
 VOID AdrenoStop(ADRENO *A)
 {
@@ -653,6 +683,7 @@ VOID AdrenoStop(ADRENO *A)
     /* the crystal again before the fast source loses its vote */
     if (A->Undo & U_PLL)
         (VOID)SetClock(A, A->OldCfg & ~CFG_FIELDS);
+    A->Fast = FALSE;
     SwitchOff(A);
     if (A->Mem)
         MmFreeContiguousMemorySpecifyCache((PVOID)A->Mem, MEM_BYTES, MmNonCached);

@@ -167,6 +167,7 @@ typedef struct _RENDER {
     /* the screen */
     volatile LONGLONG Primary;          /* what is shown, in one number, because it changes at any time: see SHOW_* */
     volatile LONG    Dirty;             /* the primary has changed since it was last shown */
+    BOOLEAN          WasFast;           /* the speed of the list that is running */
     BOOLEAN          NoDirect;          /* registry: always copy */
     ULONG            LastCopied;        /* the last picture that Windows was told about while buffers of ours were shown */
     ULONG            LastTaken, Directs, Late;      /* Late: refreshes that this driver slept through */
@@ -190,6 +191,12 @@ typedef struct _RENDER {
     /* where the time goes, in microseconds */
     ULONGLONG        CpuUs, JobUs, ShowUs, LastShow;
     ULONG            CpuFills, CpuCopies, CpuKB, LongestJobUs, Gap[5];      /* Gap: time between two pictures: up to 20, 37, 54, 100, 500 ms */
+    T550_SLOW        Slow, Now;         /* the slowest job so far, and the one at work */
+    ULONGLONG        KPixels, PsWork;   /* all jobs: 1024 pixels, and the same times the pixel program's length */
+    BOOLEAN          MayFast;           /* t550plat has not taken its voltage back since the last question; ChipLock */
+    BOOLEAN          NoFast, FastBad;   /* registry: always 266 MHz; it did not work at 400 */
+    ULONG            FastTimes;
+    LONG             DegC;
     T550_STAT        Stat[T550_STATS];  /* Spin protects it */
     ULONG            Items, Uploaded, WordCount, LastTarget;
     DRAW_ITEM        Item[T550_ITEMS_MAX];
@@ -455,6 +462,7 @@ static UCHAR *SimMem(PVOID Context, unsigned int Pa, unsigned int Bytes)
 static VOID Restart(RENDER *R)
 {
     R->HangValue = R->Chip.WhyValue;
+    R->FastBad = R->FastBad || R->WasFast;
     if (R->Chip.LeftOn || R->Restarts >= 3)
         return;
     R->Restarts++;
@@ -496,6 +504,7 @@ static VOID DrawRun(RENDER *R)
     if (R->WordCount == 0)
         return;
     LockChip(R);
+    R->WasFast = R->Chip.Fast;
     ok = AdrenoRun(&R->Chip, R->Words, R->WordCount);
     if (!ok && R->Chip.Why == AD_HANG)
         Restart(R);
@@ -528,6 +537,36 @@ static BOOLEAN DoItem(RENDER *R, const ITEM_OP *o)
     return TRUE;
 }
 
+/* for the report: what the slowest job consists of */
+static VOID NoteDraw(RENDER *R, const DRAW_OP *o)
+{
+    const T550_CMD_DRAW_DATA *d = &o->D;
+    const T550_TEXTURE       *t = (const T550_TEXTURE *)(d + 1);
+    const ULONG w = (ULONG)max(d->Clip.Right - d->Clip.Left, 0), h = (ULONG)max(d->Clip.Bottom - d->Clip.Top, 0);
+    const ULONG ps = d->PsCode < R->Items ? R->Item[d->PsCode].Code.Units : 0, k = w * h / 1024;
+    const BOOLEAN fresh = R->Now.Draws == 0 || R->LastTarget != (ULONG)o->Dst + d->Offset;
+    const ULONG i = R->Now.Draws++;
+
+    R->Now.KPixels += k;
+    R->Now.Targets += fresh;
+    R->KPixels += k;
+    R->PsWork += (ULONGLONG)k * ps * 4;
+    if (i >= T550_SLOW_DRAWS)
+        return;
+    R->Now.Draw[i].W = (USHORT)d->Width;
+    R->Now.Draw[i].H = (USHORT)d->Height;
+    R->Now.Draw[i].ClipW = (USHORT)w;
+    R->Now.Draw[i].ClipH = (USHORT)h;
+    R->Now.Draw[i].TexW = d->Textures ? (USHORT)t->Width : 0;
+    R->Now.Draw[i].TexH = d->Textures ? (USHORT)t->Height : 0;
+    R->Now.Draw[i].Count = (USHORT)min(d->Count, 0xFFFF);
+    R->Now.Draw[i].Textures = d->Textures;
+    R->Now.Draw[i].NewTarget = fresh;
+    R->Now.Draw[i].VsUnits = (USHORT)(d->VsCode < R->Items ? R->Item[d->VsCode].Code.Units : 0);
+    R->Now.Draw[i].PsUnits = (USHORT)ps;
+    R->Now.Draw[i].Blend = d->BlendControl;
+}
+
 static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o)
 {
     const T550_TEXTURE *t = (const T550_TEXTURE *)(&o->D + 1);
@@ -546,6 +585,7 @@ static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o)
         R->WordCount = DrawBegin(R->Words);
     else if (R->LastTarget != (ULONG)o->Dst + o->D.Offset)      /* perhaps the last target is a texture now */
         R->WordCount += DrawSync(R->Words + R->WordCount);
+    NoteDraw(R, o);
     R->LastTarget = (ULONG)o->Dst + o->D.Offset;
     R->WordCount += DrawWords(R->Words + R->WordCount, &o->D, R->Item, (ULONG)o->Dst, o->Tex);
     R->Draws++;
@@ -564,6 +604,7 @@ static VOID DoJob(const SCREEN *s, const JOB *j)
 
     C_ASSERT(AD_WORDS > DRAW_BEGIN_MAX + DRAW_SYNC_MAX + DRAW_WORDS_MAX);
     R->Items = R->Uploaded = R->WordCount = 0;
+    RtlZeroMemory(&R->Now, sizeof(R->Now));
     while (j->Bytes - at >= sizeof(OP)) {
         const OP *o = (const OP *)(j->Ops + at);
 
@@ -660,6 +701,10 @@ static VOID Worker(PVOID Context)
                 us = TimeUs() - t0;
                 R->JobUs += us;
                 R->LongestJobUs = max(R->LongestJobUs, (ULONG)us);
+                if (us > R->Slow.Us && R->Now.Draws != 0) {     /* a torn picture of it in the report does no harm */
+                    R->Slow = R->Now;
+                    R->Slow.Us = (ULONG)us;
+                }
                 R->JobTime[us < 4000 ? 0 : us < 8000 ? 1 : us < 12000 ? 2 : us < 17000 ? 3 : 4]++;
             }
             KeMemoryBarrier();
@@ -856,6 +901,8 @@ static VOID FullReport(RENDER *R, HANDLE k)
         KeAcquireInStackQueuedSpinLock(&R->Spin, &q);
         RtlCopyMemory(stat, R->Stat, sizeof(stat));
         KeReleaseInStackQueuedSpinLock(&q);
+        RtlInitUnicodeString(&v, L"GpuSlow");
+        (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->Slow, sizeof(R->Slow));
         RtlInitUnicodeString(&v, L"GpuPrograms");
         (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, stat, sizeof(stat));
     }
@@ -887,6 +934,12 @@ static VOID FullReport(RENDER *R, HANDLE k)
     RegPut(k, L"Gap100", R->Gap[3]);
     RegPut(k, L"Gap500", R->Gap[4]);
     RegPut(k, L"Directs", R->Directs);
+    RegPut(k, L"GpuMHz", R->Chip.On ? (R->Chip.Fast ? 400 : 266) : 0);
+    RegPut(k, L"FastTimes", R->FastTimes);
+    RegPut(k, L"FastBad", R->FastBad);
+    RegPut(k, L"GpuDegC", (ULONG)max(R->DegC, 0));
+    RegPut(k, L"MPixels", (ULONG)(R->KPixels >> 10));
+    RegPut(k, L"PsWork", (ULONG)(R->PsWork >> 10));
     RegPut(k, L"BeatsLate", R->Late);
     RegPut(k, L"FlipTimes", R->FlipTimes);
     RegPut(k, L"FlipMs", (ULONG)(R->FlipUs / 1000));
@@ -931,6 +984,70 @@ static VOID SaveLast(SCREEN *s, NTSTATUS Status, ULONG Seconds)
     ZwClose(k);
 }
 
+/* t550plat stops: its voltage goes away. It waits for this, and it is never called with the chip's lock held */
+static VOID SlowDown(PVOID Context)
+{
+    RENDER *R = Context;
+
+    LockChip(R);
+    R->MayFast = FALSE;
+    if (!AdrenoFast(&R->Chip, FALSE) && R->Chip.On)
+        AdrenoStop(&R->Chip);           /* never fast without the voltage; the processor goes on */
+    UnlockChip(R);
+}
+
+/* 400 MHz as long as t550plat provides the voltage and nothing is too hot; FALSE = the callback has nobody behind it */
+static BOOLEAN AskSpeed(RENDER *R, ULONG Want)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(T550_GPU_SPEED_CALLBACK);
+    OBJECT_ATTRIBUTES oa;
+    PCALLBACK_OBJECT cb;
+    T550_GPU_SPEED m;
+
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&cb, &oa, FALSE, TRUE)))
+        return FALSE;
+    RtlZeroMemory(&m, sizeof(m));
+    m.Size = sizeof(m);
+    m.Want = Want;
+    m.Drop = SlowDown;
+    m.Context = R;
+    ExNotifyCallback(cb, &m, NULL);
+    ObDereferenceObject(cb);
+    if (Want)
+        R->DegC = m.DegC;
+    return m.Ok != 0;
+}
+
+static VOID SpeedTick(RENDER *R)
+{
+    BOOLEAN ok;
+
+    if (!R->HasChip)
+        return;
+    LockChip(R);
+    R->MayFast = TRUE;
+    UnlockChip(R);
+    if (!R->NoFast && !R->FastBad && R->Chip.On && AskSpeed(R, 1)) {
+        LockChip(R);
+        ok = !R->Chip.On || R->Chip.Fast || !R->MayFast;    /* taken back meanwhile: asked again next time */
+        if (!ok) {
+            ok = AdrenoFast(&R->Chip, TRUE);
+            if (ok)
+                R->FastTimes++;
+            else
+                R->FastBad = TRUE;
+            if (!R->Chip.On && R->Chip.Why == AD_HANG)
+                Restart(R);
+        }
+        UnlockChip(R);
+        if (ok)
+            return;
+    }
+    SlowDown(R);
+    (VOID)AskSpeed(R, 0);
+}
+
 /* every 5 seconds the numbers for the app; a thread of its own, because the SD card can be slow */
 static VOID Saver(PVOID Context)
 {
@@ -943,6 +1060,7 @@ static VOID Saver(PVOID Context)
     t.QuadPart = -5 * 10000000LL;
     while (KeWaitForSingleObject(&R->Quit, Executive, KernelMode, FALSE, &t) == STATUS_TIMEOUT) {
         five++;
+        SpeedTick(R);
         LiveReport(s, STATUS_SUCCESS);
         k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
         if (k) {
@@ -953,6 +1071,10 @@ static VOID Saver(PVOID Context)
             GuardGood(s);
         if (five == 1 || five == 3 || five == 6 || five == 12 || five == 24 || five == 48 || five % 360 == 0)
             SaveLast(s, STATUS_SUCCESS, five * 5);
+    }
+    if (R->HasChip) {
+        SlowDown(R);
+        (VOID)AskSpeed(R, 0);
     }
     SaveLast(s, STATUS_SUCCESS, five * 5);
     k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
@@ -2171,6 +2293,7 @@ static NTSTATUS RenderStart(SCREEN *s)
         HANDLE k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
 
         R->NoDirect = RegGet(k, L"NoDirect") != 0;
+        R->NoFast = RegGet(k, L"NoFast") != 0;
         if (k)
             ZwClose(k);
     }

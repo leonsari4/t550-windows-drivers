@@ -196,6 +196,23 @@ typedef struct _T550_GPU_MEM {
 } T550_GPU_MEM;
 #endif
 
+/*
+ * The voltage for the graphics chip's 400 MHz, asked for by t550disp from t550plat (ExNotifyCallback at PASSIVE_LEVEL,
+ * Argument1 = T550_GPU_SPEED).  t550disp raises the clock only after Ok, asks again every few seconds and lowers the
+ * clock before it sends Want = 0.  t550plat calls Drop, and waits for it, before it stops itself.
+ */
+#define T550_GPU_SPEED_CALLBACK L"\\Callback\\T550GpuSpeed"
+#ifdef _NTDDK_
+typedef struct _T550_GPU_SPEED {
+    ULONG   Size;                       /* of this structure */
+    ULONG   Want;                       /* 1 = 400 MHz, 0 = no longer */
+    VOID  (*Drop)(PVOID Context);       /* back to 266 MHz, at once */
+    PVOID   Context;
+    ULONG   Ok;                         /* answer: the voltage is there and nothing is too hot */
+    LONG    DegC;                       /* answer: the hottest place of the chip */
+} T550_GPU_SPEED;
+#endif
+
 /* Keys for the accelerometer driver (t550accel) */
 #define T550_KEY_ACCEL_MOUNT     30 /* 0..7: axis mapping variant (see t550info) */
 

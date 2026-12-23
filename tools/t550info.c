@@ -1514,6 +1514,7 @@ static void ApDrawing(const char *What, HKEY Root, const wchar_t *Key)
     static const char *name[] = {"colour", "corners", "texture", "matrix", "maths", "blending", "long"};
     TRIAL_RESULT r;
     T550_STAT    s[T550_STATS];
+    T550_SLOW    slow;
     DWORD        size = sizeof(r), i;
 
     if (RegGetValueW(Root, Key, L"GpuTrial", RRF_RT_REG_BINARY, NULL, &r, &size) == ERROR_SUCCESS && size == sizeof(r) && r.Count != 0) {
@@ -1527,6 +1528,15 @@ static void ApDrawing(const char *What, HKEY Root, const wchar_t *Key)
             } else {
                 Ap("%s ok (%u); ", name[i], r.Test[i].Most);
             }
+        }
+        Ap("\r\n");
+    }
+    size = sizeof(slow);
+    if (RegGetValueW(Root, Key, L"GpuSlow", RRF_RT_REG_BINARY, NULL, &slow, &size) == ERROR_SUCCESS && size == sizeof(slow) && slow.Us != 0) {
+        Ap("GPU slowest %s: %u us, %u drawings, %u targets, up to %u K pixels:", What, slow.Us, slow.Draws, slow.Targets, slow.KPixels);
+        for (i = 0; i < slow.Draws && i < T550_SLOW_DRAWS; i++) {
+            Ap(" %s%ux%u:%ux%u n%u t%u(%ux%u) v%u p%u b%x;", slow.Draw[i].NewTarget ? ">" : "", slow.Draw[i].W, slow.Draw[i].H, slow.Draw[i].ClipW, slow.Draw[i].ClipH,
+               slow.Draw[i].Count, slow.Draw[i].Textures, slow.Draw[i].TexW, slow.Draw[i].TexH, slow.Draw[i].VsUnits * 4, slow.Draw[i].PsUnits * 4, slow.Draw[i].Blend);
         }
         Ap("\r\n");
     }
@@ -1549,7 +1559,7 @@ static void ApGpuMode(void)
                                    L"FullPreempts", L"FullResets", L"FullPagedKB", L"GpuOn", L"GpuWhy", L"GpuWhyValue",
                                    L"GpuVersion", L"GpuOps", L"CpuOps", L"GpuBatches", L"GpuMs", L"GpuLongestUs", L"GpuIrqs",
                                    L"GpuIrqErrors", L"GpuShows", L"GpuLongestShowUs", L"GpuShowMs", L"JobMs", L"JobLongestUs", L"CpuMs", L"CpuFills",
-                                   L"CpuCopies", L"CpuKB", L"Gap20", L"Gap37", L"Gap54", L"Gap100", L"Gap500", L"Directs", L"BeatsLate", L"FlipTimes", L"FlipMs", L"Job4", L"Job8", L"Job12", L"Job17", L"JobMore"};
+                                   L"CpuCopies", L"CpuKB", L"Gap20", L"Gap37", L"Gap54", L"Gap100", L"Gap500", L"Directs", L"BeatsLate", L"FlipTimes", L"FlipMs", L"Job4", L"Job8", L"Job12", L"Job17", L"JobMore", L"GpuMHz", L"FastTimes", L"FastBad", L"GpuDegC", L"MPixels", L"PsWork"};
     static const wchar_t *more[] = {L"Boot", L"Seconds", L"Status", L"Active", L"Visible", L"Rotation", L"FlipOn", L"FlipWhy",
                                     L"Flips"};
     static DWORD trace[96 * 3];
