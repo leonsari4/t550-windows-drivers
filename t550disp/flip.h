@@ -29,10 +29,25 @@ typedef struct _FLIP {
     ULONG           Flips;
     ULONG           LongestWaitUs;
     ULONGLONG       WaitUs;
+    /* pictures of Windows shown where they are, without a copy (FlipDirect) */
+    volatile LONG   Gate;           /* GATE_*: who may write the address */
+    ULONG           Direct;         /* the address asked for last, 0 = one of the two buffers is shown */
+    ULONG           Taken;          /* the one that is on the panel for certain */
+    ULONG           Open;           /* how many looks in a row found the last order not taken */
+    BOOLEAN         Counts;         /* the display unit's counter of refreshes works */
 } FLIP;
+
+#define GATE_SHUT   0               /* no picture of Windows is shown: only with the screen's lock */
+#define GATE_OPEN   1
+#define GATE_BUSY   2               /* somebody is writing the registers right now */
 
 VOID    FlipStart(FLIP *F, UCHAR *Fb, ULONGLONG Pa, ULONG Width, ULONG Height, ULONG Pitch);
 VOID    FlipStop(FLIP *F);          /* shows buffer 0 again and lets go of everything */
+VOID    FlipDirect(FLIP *F, ULONG Pa);     /* shows a picture anywhere in memory (same size and pitch) from the next refresh on */
+BOOLEAN FlipQuick(FLIP *F, ULONG Pa);      /* the same without the screen's lock and at any interrupt level; FALSE = not now */
+ULONG   FlipTaken(FLIP *F);                /* the direct picture that is on the panel; what was shown before it is free */
+VOID    FlipLeave(FLIP *F, BOOLEAN Wait);  /* back to the driver's own buffer, before the direct picture's memory goes away */
+ULONG   FlipFrame(FLIP *F);                /* number of the refresh, only if Counts */
 BOOLEAN FlipWait(FLIP *F);          /* until the last swap has happened: only then the other buffer may be written */
 VOID    FlipShow(FLIP *F);          /* shows the other buffer from the next refresh on */
 

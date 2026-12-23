@@ -8,6 +8,8 @@
  *
  * The screen: Windows draws into its own picture memory (the "primary"). At the next beat after a change the chip
  * copies it into the buffer that is not shown and flip.c swaps the two, so the pictures are tear-free here too.
+ * An upright picture that Windows swaps itself (the desktop's) is not copied: the display unit reads it where it is.
+ * Windows hears that a picture is shown only when the display unit has taken it, because it draws into the one before.
  *
  * Memory: one block of contiguous physical memory is the only segment, because the Adreno 306 is used without its
  * page tables so far. Everything else stays in ordinary memory until Windows moves it in (paging jobs).
@@ -35,6 +37,7 @@
 #define THREADS         3
 #define CHUNK           0x10000         /* most bytes per paging order: 16 pages */
 #define VSYNC_100NS     166667
+#define EARLY_US        300             /* the beat looks this much before the next refresh is expected */
 
 /* ---- the first and the last calls from Windows, for the search of faults (registry Live\Trace) ---- */
 
@@ -164,6 +167,12 @@ typedef struct _RENDER {
     /* the screen */
     volatile LONGLONG Primary;          /* what is shown, in one number, because it changes at any time: see SHOW_* */
     volatile LONG    Dirty;             /* the primary has changed since it was last shown */
+    BOOLEAN          NoDirect;          /* registry: always copy */
+    ULONG            LastCopied;        /* the last picture that Windows was told about while buffers of ours were shown */
+    ULONG            LastTaken, Directs, Late;      /* Late: refreshes that this driver slept through */
+    volatile LONGLONG BeatUs;           /* when Windows got its last beat */
+    ULONGLONG        FlipUs;            /* from a beat to the next picture from Windows, sum */
+    ULONG            FlipTimes, JobTime[5];         /* JobTime: jobs up to 4, 8, 12, 17 ms and longer */
     /* the graphics chip; Chip.On says if it takes orders */
     BOOLEAN          HasChip;           /* this is the tablet: the chip was started */
     KEVENT           ChipLock;          /* one thread at a time */
@@ -189,6 +198,7 @@ typedef struct _RENDER {
 
 /* address (whole pages below 4 GB), pitch in 128 bytes, how to turn it (D3DKMDT_VPPR_*); the size follows from the panel */
 #define SHOW(Pa, Pitch, Turn)   ((LONGLONG)(ULONG)(Pa) | (LONGLONG)((Pitch) / 128) << 32 | (LONGLONG)(Turn) << 48)
+#define SHOW_DIRECT             (1LL << 52)     /* the display unit can read it where it is */
 #define SHOW_PA(v)              ((ULONG)(v))
 #define SHOW_PITCH(v)           (((ULONG)((v) >> 32) & 0xFFFF) * 128)
 #define SHOW_TURN(v)            ((ULONG)((v) >> 48) & 7)
@@ -650,6 +660,7 @@ static VOID Worker(PVOID Context)
                 us = TimeUs() - t0;
                 R->JobUs += us;
                 R->LongestJobUs = max(R->LongestJobUs, (ULONG)us);
+                R->JobTime[us < 4000 ? 0 : us < 8000 ? 1 : us < 12000 ? 2 : us < 17000 ? 3 : 4]++;
             }
             KeMemoryBarrier();
             R->Jobs++;
@@ -753,6 +764,17 @@ static NTSTATUS APIENTRY RDebugInfo(const HANDLE Adapter, const DXGKARG_COLLECTD
 
 /* ---- the screen ---- */
 
+/* a new picture is on its way to the panel */
+static VOID CountShow(RENDER *R)
+{
+    const ULONGLONG now = TimeUs(), gap = now - R->LastShow;
+
+    R->Shows++;
+    if (R->LastShow != 0 && gap < 500000)
+        R->Gap[gap < 20000 ? 0 : gap < 37000 ? 1 : gap < 54000 ? 2 : gap < 100000 ? 3 : 4]++;
+    R->LastShow = now;
+}
+
 /* the primary -> the hidden buffer -> the screen; FALSE = the chip is out of use */
 static BOOLEAN ShowByChip(SCREEN *s, LONGLONG Show)
 {
@@ -760,6 +782,7 @@ static BOOLEAN ShowByChip(SCREEN *s, LONGLONG Show)
     LARGE_INTEGER f, t0 = KeQueryPerformanceCounter(&f), t1;
     AD_COPY c;
     BOOLEAN ok, flip = s->Flip.On && FlipWait(&s->Flip);
+    const BOOLEAN direct = s->Flip.Direct != 0;
 
     RtlZeroMemory(&c, sizeof(c));
     c.Src = SHOW_PA(Show);
@@ -781,18 +804,14 @@ static BOOLEAN ShowByChip(SCREEN *s, LONGLONG Show)
     UnlockChip(R);
     if (!ok)
         return FALSE;
-    if (flip)
+    if (flip) {
         FlipShow(&s->Flip);
-    t1 = KeQueryPerformanceCounter(NULL);
-    R->Shows++;
-    R->ShowUs += (ULONGLONG)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart);
-    {
-        const ULONGLONG now = TimeUs(), gap = now - R->LastShow;
-
-        if (R->LastShow != 0 && gap < 500000)
-            R->Gap[gap < 20000 ? 0 : gap < 37000 ? 1 : gap < 54000 ? 2 : gap < 100000 ? 3 : 4]++;
-        R->LastShow = now;
+        if (direct)
+            (VOID)FlipWait(&s->Flip);   /* Windows' own picture was shown until now: not free before the swap */
     }
+    t1 = KeQueryPerformanceCounter(NULL);
+    R->ShowUs += (ULONGLONG)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart);
+    CountShow(R);
     R->LongestShowUs = max(R->LongestShowUs, (ULONG)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart));
     return TRUE;
 }
@@ -800,9 +819,13 @@ static BOOLEAN ShowByChip(SCREEN *s, LONGLONG Show)
 /* the same by the processor: slow on the tablet, only for the emulator and after a failure of the chip */
 static VOID ShowByCpu(SCREEN *s, const UCHAR *From, LONGLONG Show)
 {
+    const BOOLEAN direct = s->Flip.Direct != 0;
+
     if (s->Flip.On && FlipWait(&s->Flip)) {
         ScreenCopy(s, s->Flip.Buf[s->Flip.Front ^ 1], From, SHOW_PITCH(Show), (D3DKMDT_VIDPN_PRESENT_PATH_ROTATION)SHOW_TURN(Show));
         FlipShow(&s->Flip);
+        if (direct)
+            (VOID)FlipWait(&s->Flip);
     } else {
         ScreenCopy(s, s->Fb, From, SHOW_PITCH(Show), (D3DKMDT_VIDPN_PRESENT_PATH_ROTATION)SHOW_TURN(Show));
     }
@@ -863,6 +886,15 @@ static VOID FullReport(RENDER *R, HANDLE k)
     RegPut(k, L"Gap54", R->Gap[2]);
     RegPut(k, L"Gap100", R->Gap[3]);
     RegPut(k, L"Gap500", R->Gap[4]);
+    RegPut(k, L"Directs", R->Directs);
+    RegPut(k, L"BeatsLate", R->Late);
+    RegPut(k, L"FlipTimes", R->FlipTimes);
+    RegPut(k, L"FlipMs", (ULONG)(R->FlipUs / 1000));
+    RegPut(k, L"Job4", R->JobTime[0]);
+    RegPut(k, L"Job8", R->JobTime[1]);
+    RegPut(k, L"Job12", R->JobTime[2]);
+    RegPut(k, L"Job17", R->JobTime[3]);
+    RegPut(k, L"JobMore", R->JobTime[4]);
     RegPut(k, L"GpuLongestShowUs", R->LongestShowUs);
     RegPut(k, L"FullPagedKB", (ULONG)(R->PagedBytes >> 10));
     TracePut(k);
@@ -931,48 +963,118 @@ static VOID Saver(PVOID Context)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-/* 60 times a second: the shown picture goes to the panel's memory, then Windows gets its beat */
+/* the new picture, if there is one, goes to the panel; with the screen's lock */
+static VOID ShowNew(SCREEN *s)
+{
+    RENDER  *R = s->Render;
+    LONGLONG Show;
+    UCHAR   *from;
+
+    /* the emulator's small checks also catch what Windows writes without a job: always there */
+    if (!InterlockedExchange(&R->Dirty, 0) && R->HasChip)
+        return;
+    Show = R->Primary;                  /* after the mark: whoever sets it has written the address before */
+    if (Show == 0)
+        return;
+    from = Seg(R, SHOW_PA(Show), (ULONGLONG)SHOW_PITCH(Show) * SHOW_ROWS(s, Show));
+    if (!from) {
+        R->LastCopied = SHOW_PA(Show);
+        return;
+    }
+    if ((Show & SHOW_DIRECT) && s->Flip.On) {
+        /* a newer one that has come meanwhile is already in place or sets Dirty after this and is next */
+        if (s->Flip.Direct == 0)
+            FlipDirect(&s->Flip, SHOW_PA(Show));
+        else if (R->Primary == Show)
+            (VOID)FlipQuick(&s->Flip, SHOW_PA(Show));
+        return;
+    }
+    if (!R->Chip.On || !ShowByChip(s, Show))
+        ShowByCpu(s, from, Show);
+    R->LastCopied = SHOW_PA(Show);
+}
+
+/*
+ * Once per refresh of the panel: the shown picture goes there, then Windows gets its beat. The display unit counts its
+ * refreshes; without that (emulator, screen off) a timer gives 60 beats a second.
+ */
 static VOID Beat(PVOID Context)
 {
     SCREEN *s = Context;
     RENDER *R = s->Render;
-    EXT_SET_PARAMETERS sp;
     PEX_TIMER timer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
+    ULONGLONG next = TimeUs() + VSYNC_100NS / 10;
+    ULONG     frame = 0;
+    BOOLEAN   counting = FALSE;
 
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 1);
-    if (timer) {
-        ExInitializeSetTimerParameters(&sp);
-        (VOID)ExSetTimer(timer, -VSYNC_100NS, VSYNC_100NS, &sp);
-    }
     for (;;) {
         PVOID w[2];
         LARGE_INTEGER t;
-        LONGLONG pa;
-        UCHAR *from;
+        ULONGLONG now = TimeUs();
+        ULONG shown;
         NOTE n;
 
         w[0] = &R->Quit;
         w[1] = timer;
-        t.QuadPart = -VSYNC_100NS;
+        t.QuadPart = next > now + 100 ? -(LONGLONG)(next - now) * 10 : -1000;
+        if (timer)
+            (VOID)ExSetTimer(timer, t.QuadPart, 0, NULL);
         if (KeWaitForMultipleObjects(timer ? 2 : 1, w, WaitAny, Executive, KernelMode, FALSE, timer ? NULL : &t, NULL) ==
             STATUS_WAIT_0)
             break;
-        pa = R->Primary;
         LockScreen(s);
-        if (s->Active && s->Fb && s->Visible && pa != 0) {
-            from = Seg(R, SHOW_PA(pa), (ULONGLONG)SHOW_PITCH(pa) * SHOW_ROWS(s, pa));
-            /* the emulator's small checks also catch what Windows writes without a job: always there */
-            if (from && (InterlockedExchange(&R->Dirty, 0) || !R->HasChip)) {
-                if (!R->Chip.On || !ShowByChip(s, pa))
-                    ShowByCpu(s, from, pa);
+        now = TimeUs();
+        if (s->Flip.On && s->Flip.Counts) {
+            const ULONG f = FlipFrame(&s->Flip), gone = f - frame;
+
+            if (counting && gone == 0 && now < next + 40000) {      /* too early; a counter that stands still is no reason to stop */
+                UnlockScreen(s);
+                if (timer) {
+                    (VOID)ExSetTimer(timer, -3000, 0, NULL);
+                    (VOID)KeWaitForSingleObject(timer, Executive, KernelMode, FALSE, NULL);
+                } else {
+                    t.QuadPart = -3000;
+                    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &t);
+                }
+                LockScreen(s);
+                now = TimeUs();
+                if (s->Flip.On && s->Flip.Counts && FlipFrame(&s->Flip) == frame && now < next + 40000) {
+                    UnlockScreen(s);
+                    continue;           /* next is over: only a short sleep */
+                }
+            } else if (counting && gone > 1 && gone < 1000) {
+                R->Late += gone - 1;
             }
+            frame = s->Flip.On ? FlipFrame(&s->Flip) : 0;
+            counting = s->Flip.On;
+            next = now + s->Flip.RefreshUs - EARLY_US;
+        } else {
+            counting = FALSE;
+            next = next + VSYNC_100NS / 10 > now ? next + VSYNC_100NS / 10 : now + VSYNC_100NS / 10;
         }
+        shown = FlipTaken(&s->Flip);
+        if (R->LastTaken != 0 && s->Flip.Direct == 0)
+            (VOID)InterlockedExchange(&R->Dirty, 1);    /* no longer shown directly: the copy is missing */
+        if (shown != 0 && shown != R->LastTaken) {
+            R->Directs++;
+            CountShow(R);
+        }
+        R->LastTaken = shown;
+        if (s->Active && s->Fb && s->Visible)
+            ShowNew(s);
+        else
+            R->LastCopied = SHOW_PA(R->Primary);        /* nothing is shown: Windows must not wait for it */
+        /* a direct picture counts from the refresh on that has taken it, a copied one at once */
+        if (s->Flip.Direct == 0 || shown == 0)
+            shown = R->LastCopied;
         UnlockScreen(s);
+        (VOID)InterlockedExchange64(&R->BeatUs, (LONGLONG)TimeUs());
         if (R->VsyncOn) {
             RtlZeroMemory(&n, sizeof(n));
             n.s = s;
             n.d.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
-            n.d.CrtcVsync.PhysicalAddress.QuadPart = SHOW_PA(pa);
+            n.d.CrtcVsync.PhysicalAddress.QuadPart = shown;
             Notify(&n);
             R->Vsyncs++;
         }
@@ -994,6 +1096,7 @@ static NTSTATUS APIENTRY RSetAddress(const HANDLE Adapter, const DXGKARG_SETVIDP
         const SCREEN     *s = Adapter;
         const ALLOC_INFO *i = A->hAllocation ? &((const ALLOC *)A->hAllocation)->Info : NULL;
         ULONG             pitch = s->Info.Pitch, turn = D3DKMDT_VPPR_IDENTITY;
+        LONGLONG          direct = 0;
 
         if (i && i->Rotation >= D3DKMDT_VPPR_IDENTITY && i->Rotation <= D3DKMDT_VPPR_ROTATE270) {
             const BOOLEAN side = i->Rotation == D3DKMDT_VPPR_ROTATE90 || i->Rotation == D3DKMDT_VPPR_ROTATE270;
@@ -1003,8 +1106,21 @@ static NTSTATUS APIENTRY RSetAddress(const HANDLE Adapter, const DXGKARG_SETVIDP
                 return STATUS_INVALID_PARAMETER;
             pitch = i->Pitch;
             turn = i->Rotation;
+            /* Rotation is only set in pictures that Windows swaps: nothing is drawn into them while they are shown */
+            if (turn == D3DKMDT_VPPR_IDENTITY && pitch == s->Info.Pitch && !R->NoDirect &&
+                Seg(R, (ULONGLONG)A->PrimaryAddress.QuadPart, (ULONGLONG)pitch * h))
+                direct = SHOW_DIRECT;
         }
-        (VOID)InterlockedExchange64(&R->Primary, SHOW(A->PrimaryAddress.QuadPart, pitch, turn));
+        (VOID)InterlockedExchange64(&R->Primary, SHOW(A->PrimaryAddress.QuadPart, pitch, turn) | direct);
+        /* at once, so that it is on the panel with the next refresh; else the beat does it */
+        if (direct && FlipQuick(&((SCREEN *)Adapter)->Flip, (ULONG)A->PrimaryAddress.QuadPart)) {
+            const ULONGLONG us = TimeUs() - (ULONGLONG)R->BeatUs;
+
+            if (us < 100000) {
+                R->FlipUs += us;
+                R->FlipTimes++;
+            }
+        }
     }
     (VOID)InterlockedExchange(&R->Dirty, 1);
     R->Flips++;
@@ -1889,6 +2005,9 @@ static VOID RenderStop(SCREEN *s)
             ObDereferenceObject(R->Thread[i]);
         }
     }
+    LockScreen(s);
+    FlipLeave(&s->Flip, TRUE);          /* off Windows' memory before it is given back */
+    UnlockScreen(s);
     s->Render = NULL;
     AdrenoStop(&R->Chip);
     KeFlushQueuedDpcs();                /* a late interrupt message may still be on its way (RDpc) */
@@ -2046,6 +2165,13 @@ static NTSTATUS RenderStart(SCREEN *s)
     KeInitializeEvent(&R->Idle, NotificationEvent, TRUE);
     KeInitializeEvent(&R->ChipLock, SynchronizationEvent, TRUE);
     s->Render = R;
+    {
+        HANDLE k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
+
+        R->NoDirect = RegGet(k, L"NoDirect") != 0;
+        if (k)
+            ZwClose(k);
+    }
     lo.QuadPart = 0;
     hi.QuadPart = 0xFFFFFFFF;
     any.QuadPart = 0;
