@@ -244,6 +244,7 @@ typedef struct _RENDER {
     ULONGLONG        CameUs, LateUs, LateAskUs, LateDrawUs;     /* LateUs = until Windows gave the job + drawing + the rest */
     PCALLBACK_OBJECT BeatCb, BoostCb;   /* signals for t550touch and t550plat (t550sig.h) */
     volatile LONG64  AskedUs;           /* when a picture's address was written into the display unit's registers */
+    LONG64           JudgedUs;
     ULONG            TellEarly, LeadFixed;      /* told too early in a row; how often LeadUs was corrected */
     ULONG            LateTimes;
     ULONGLONG        KPixels, PsWork;   /* all jobs: 1024 pixels, and the same times the pixel program's length */
@@ -1611,14 +1612,16 @@ static VOID Beat(PVOID Context)
         shown = FlipTaken(&s->Flip);
         if (direct && s->Flip.Direct == 0)
             (VOID)InterlockedExchange(&R->Dirty, 1);    /* given up: the picture has to be copied */
-        if (told && direct && s->Flip.Direct != 0 && shown != s->Flip.Direct && now - (ULONGLONG)R->AskedUs > 1500) {
-            if (++R->TellEarly >= 6) {  /* written long ago and still not taken over: that happens later than measured */
+        /* one that was written in the middle between two beats says whether the moment is right; every picture once */
+        if (told && direct && s->Flip.Direct != 0 && R->AskedUs != R->JudgedUs && now - (ULONGLONG)R->AskedUs > 1500 && now - (ULONGLONG)R->AskedUs < 13000) {
+            R->JudgedUs = R->AskedUs;
+            if (shown == s->Flip.Direct) {
+                R->TellEarly = 0;
+            } else if (++R->TellEarly >= 6) {   /* written long ago and still not taken over: that happens later than measured */
                 s->Flip.LeadUs -= min(s->Flip.LeadUs, 250u);
                 R->LeadFixed++;
                 R->TellEarly = 0;
             }
-        } else if (told && direct) {
-            R->TellEarly = 0;
         }
         if (shown != 0 && shown != R->LastTaken) {
             R->Directs++;
@@ -2565,7 +2568,6 @@ static NTSTATUS APIENTRY REscape(const HANDLE Adapter, const DXGKARG_ESCAPE *A)
 
     if (R && A->pPrivateDriverData && A->PrivateDriverDataSize == sizeof(T550_LONG)) {
         const T550_LONG *l = A->pPrivateDriverData;
-        ULONG            to;
 
         if (l->Magic != T550_LONG_MAGIC)
             return STATUS_INVALID_PARAMETER;

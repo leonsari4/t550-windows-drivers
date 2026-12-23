@@ -236,6 +236,7 @@ typedef struct _CONTACT {
     BOOLEAN Active;         /* finger on the screen */
     BOOLEAN SendUp;         /* report one "tip up" */
     BOOLEAN UpAfterReport;  /* quick tap: down now, up in the next report */
+    BOOLEAN Told;           /* Windows knows that it is down */
     USHORT  X;              /* what Windows was told */
     USHORT  Y;
     SMOOTH  Path;           /* what was measured */
@@ -598,6 +599,7 @@ static VOID SendTouch(PTOUCH T, ULONGLONG When)
         r.Finger[n].X = c->X;
         r.Finger[n].Y = c->Y;
         n++;
+        c->Told = c->Active;
         c->SendUp = FALSE;
         if (c->UpAfterReport) {
             c->UpAfterReport = FALSE;
@@ -713,6 +715,18 @@ static VOID Place(PTOUCH T, CONTACT *C, USHORT X, USHORT Y, BOOLEAN *TouchChange
     *TouchChanged = TRUE;
 }
 
+/* a finger has left the screen */
+static VOID Lift(CONTACT *C, BOOLEAN *TouchChanged)
+{
+    if (C->Told) {
+        C->Active = FALSE;
+        C->SendUp = TRUE;
+    } else {
+        C->UpAfterReport = TRUE;        /* a tap within one batch of messages: Windows has to see it go down first */
+    }
+    *TouchChanged = TRUE;
+}
+
 /* the screen has taken a new picture: Windows gets the places of the fingers for the next one, all for the same moment */
 static VOID AnswerBeat(PTOUCH T)
 {
@@ -784,9 +798,7 @@ static BOOLEAN HandleMessage(PTOUCH T, const UCHAR *M, BOOLEAN *TouchChanged, BO
         if (touching) {
             Place(T, c, Scale((ULONG)(M[2] | (M[3] << 8)), T->RangeX), Scale((ULONG)(M[4] | (M[5] << 8)), T->RangeY), TouchChanged);
         } else if (c->Active) {
-            c->Active = FALSE;
-            c->SendUp = TRUE;
-            *TouchChanged = TRUE;
+            Lift(c, TouchChanged);
         } else if ((status & 0x0F) == MXT_T100_EVENT_DOWNUP) {
             /* press and lift within one scan: report a down, then an up */
             Place(T, c, Scale((ULONG)(M[2] | (M[3] << 8)), T->RangeX), Scale((ULONG)(M[4] | (M[5] << 8)), T->RangeY), TouchChanged);
@@ -806,9 +818,7 @@ static BOOLEAN HandleMessage(PTOUCH T, const UCHAR *M, BOOLEAN *TouchChanged, BO
         if (M[1] & 0x80) {
             Place(T, c, Scale((ULONG)((M[2] << 4) | (M[4] >> 4)), T->RangeX), Scale((ULONG)((M[3] << 4) | (M[4] & 0x0F)), T->RangeY), TouchChanged);
         } else if (c->Active) {
-            c->Active = FALSE;
-            c->SendUp = TRUE;
-            *TouchChanged = TRUE;
+            Lift(c, TouchChanged);
         }
         return TRUE;
     }
@@ -907,7 +917,13 @@ fail:
 
 report:
     if (ScreenIsOff(T)) {
-        /* screen off: forget contacts, send no touches; release a held key */
+        /* screen off: lift what Windows thinks is down, forget contacts, send no touches; release a held key */
+        for (i = 0; i < MAX_CONTACTS; i++) {
+            T->C[i].Active = T->C[i].UpAfterReport = FALSE;
+            T->C[i].SendUp = T->C[i].Told;
+        }
+        SendTouch(T, T550NowUs());
+        T->MoreReports = FALSE;
         RtlZeroMemory(T->C, sizeof(T->C));
         ReleaseKeys(T);
         T->Event[0] = T->Event[1] = 0;
@@ -978,7 +994,7 @@ static VOID TouchTick(PVOID Context)
         period = POLL_OFF_US;
     } else if (T->Fingers != 0 || T->MoreReports) {
         period = POLL_FINGER_US;
-    } else if (now - T->LastTouchUs < 2000000) {
+    } else if (T550NowUs() - T->LastTouchUs < 2000000) {
         period = POLL_ACTIVE_US;
     } else {
         period = POLL_IDLE_US;
