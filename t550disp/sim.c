@@ -183,7 +183,7 @@ static const char *Level(SIM *S, U32 Unit, U32 Face, U32 L, U32 Smooth, double u
 }
 
 /* four neighbouring pixels at a time, for the size of the level */
-static const char *Sample(SIM *S, U32 Unit, int Three, double P[4][3], const double *Bias, double Out[4][4])
+static const char *Sample(SIM *S, U32 Unit, int Three, double P[4][3], const double *Bias, int Named, double Out[4][4])       /* Named: Bias is the level itself */
 {
     const U32 *t = S->Tex[Unit], *s = S->Samp[Unit], type = GET(t[0], A3_TEX_CONST0_TYPE), last = GET(t[0], A3_TEX_CONST0_MIPLVLS);
     const double w = GET(t[1], A3_TEX_CONST1_WIDTH), h = GET(t[1], A3_TEX_CONST1_HEIGHT); double uv[4][2], q[4]; U32 face[4], i, k; const char *e;
@@ -203,7 +203,7 @@ static const char *Sample(SIM *S, U32 Unit, int Three, double P[4][3], const dou
     for (i = 0; i < 4; i++) {
         const double dx = (uv[i | 1][0] - uv[i & 2][0]) * w, dy = (uv[i | 1][1] - uv[i & 2][1]) * h, ex = (uv[i | 2][0] - uv[i & 1][0]) * w, ey = (uv[i | 2][1] - uv[i & 1][1]) * h;
         const double a = dx * dx + dy * dy, b = ex * ex + ey * ey, m = a > b ? a : b;
-        double lod = (m > 0 ? Log2(m) / 2 : -20) + Bias[i] + (double)((int)(FL(s[1], 0, 10) << 21) >> 21) / 64, lo = FL(s[1], 22, 31) / 64.0, hi = FL(s[1], 12, 21) / 64.0;
+        double lod = (Named ? 0 : m > 0 ? Log2(m) / 2 : -20) + Bias[i] + (double)((int)(FL(s[1], 0, 10) << 21) >> 21) / 64, lo = FL(s[1], 22, 31) / 64.0, hi = FL(s[1], 12, 21) / 64.0;
         const U32 mag = GET(s[0], A3_TEX_SAMP0_XY_MAG), min = GET(s[0], A3_TEX_SAMP0_XY_MIN); U32 smooth, l; double f;
 
         lod = Clamp(lod, lo, hi < last + 0.0 || last == 0 ? hi : last);
@@ -257,8 +257,8 @@ static const char *Run(SIM *S, const U32 *Code, U32 Units, int Pixel, TH *T, U32
                 { const float g = op == 14 ? (float)(F(T[1].R[s]) - F(T[0].R[s])) : (float)(F(T[2].R[s]) - F(T[0].R[s])); for (i = 0; i < 4; i++) T[i].R[d] = B(g); }
                 continue;
             }
-            for (i = 0; i < 4; i++) { for (k = 0; k < 3; k++) P[i][k] = F(T[i].R[(s + k) & 255]); bias[i] = (hi >> 22 & 31) == 4 ? F(T[i].R[lo >> 9 & 255]) : 0; }
-            e = Sample(S, unit, three, P, bias, out); if (e) return e;
+            for (i = 0; i < 4; i++) { for (k = 0; k < 3; k++) P[i][k] = F(T[i].R[(s + k) & 255]); bias[i] = op == 4 || op == 5 ? F(T[i].R[lo >> 9 & 255]) : 0; }
+            e = Sample(S, unit, three, P, bias, op == 5, out); if (e) return e;
             if (d + 4 > foot) return "register beyond the footprint";
             for (i = 0; i < 4; i++) for (k = 0; k < 4; k++) if (hi >> (8 + k) & 1) T[i].R[d + k] = B((float)out[i][k]);
             continue;
@@ -316,6 +316,8 @@ static const char *Run(SIM *S, const U32 *Code, U32 Units, int Pixel, TH *T, U32
 /* ---- drawing ---- */
 
 typedef struct _CORNER { double P[4], V[64], Size; } CORNER;
+static int g_Sprite;                    /* the triangles at hand are the two halves of a point: V[0], V[1] of Uv are the place inside */
+static double g_Uv[3][2];
 
 static const char *Corner(SIM *S, U32 Index, CORNER *C)
 {
@@ -496,6 +498,8 @@ static const char *Triangle(SIM *S, const CORNER *a, const CORNER *b, const CORN
 
     v[0] = a; v[1] = b; v[2] = c;
     for (i = 0; i < 3; i++) { W[i] = v[i]->P[3]; X[i] = v[i]->P[0] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 1]) + W[i] * F(r[REG_GRAS_CL_VPORT_XOFFSET]); Y[i] = v[i]->P[1] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 3]) + W[i] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 2]); }
+    /* the chip counts in fractions of a pixel: without that, rounding decides about pixels whose centre lies exactly on an edge */
+    if (W[0] > 0 && W[1] > 0 && W[2] > 0) for (i = 0; i < 3; i++) if (Abs(X[i] / W[i]) < 30000 && Abs(Y[i] / W[i]) < 30000) { X[i] = Floor(X[i] / W[i] * 256 + 0.5) / 256 * W[i]; Y[i] = Floor(Y[i] / W[i] * 256 + 0.5) / 256 * W[i]; }   /* like Microsoft's; the real one rounds to 1/16 (measured) */
     for (i = 0; i < 3; i++) { const int j = (i + 1) % 3, l = (i + 2) % 3; E[i][0] = Y[j] * W[l] - Y[l] * W[j]; E[i][1] = X[l] * W[j] - X[j] * W[l]; E[i][2] = X[j] * Y[l] - X[l] * Y[j]; }
     if (more != GET(r[REG_SP_FS_OUTPUT_REG], A3_SP_FS_OUTPUT_REG_MRT) || (more != 0 && !(r[REG_RB_MODE_CONTROL] & A3_RB_MODE_CONTROL_GMEM_BYPASS))) return "number of pictures";
     det = X[0] * E[0][0] + Y[0] * E[0][1] + W[0] * E[0][2];
@@ -521,10 +525,16 @@ static const char *Triangle(SIM *S, const CORNER *a, const CORNER *b, const CORN
             }
             for (i = 0; i < 3; i++) w += l[i];
             if (!(w > 0)) ok = 0;
+            for (k = 0; k < (int)GET(r[REG_GRAS_CL_CLIP_CNTL], A3_GRAS_CL_CLIP_CNTL_NUM_USER_CLIP_PLANES); k++) { double s = 0; int j; for (i = 0; i < 3; i++) for (j = 0; j < 4; j++) s += l[i] * v[i]->P[j] * F(r[REG_GRAS_CL_USER_PLANE0_X + 4 * k + j]); if (!(s >= 0)) ok = 0; }
             { double zc = 0, wc = 0; for (i = 0; i < 3; i++) { zc += l[i] * v[i]->P[2]; wc += l[i] * v[i]->P[3]; } if (zc < -1e-9 * Abs(wc) || zc > wc * (1 + 1e-9)) ok = 0; zz[q] = wc != 0 ? zc / wc * F(r[REG_GRAS_CL_VPORT_XOFFSET + 5]) + F(r[REG_GRAS_CL_VPORT_XOFFSET + 4]) + bias : 0; }
             for (i = 0; i < 256; i++) t[q].R[i] = 0x7FC00000;
             t[q].H0 = t[q].A0 = t[q].P0 = 0; t[q].Dead = !ok; in |= ok;
-            for (k = 0; k < (int)n; k++) { double s = 0; for (i = 0; i < 3; i++) s += l[i] * v[i]->V[k]; t[q].V[k] = GET(r[REG_VPC_VARYING_INTERP0_MODE + k / 16] >> 2 * (k % 16), A3_SP_VS_CTRL_REG0_THREADMODE) ? a->V[k] : w != 0 ? s / w : 0; }
+            for (k = 0; k < (int)n; k++) {
+                double s = 0; const U32 mode = r[REG_VPC_VARYING_INTERP0_MODE + k / 16] >> 2 * (k % 16) & 3, repl = r[REG_VPC_VARYING_PS_REPL0_MODE + k / 16] >> 2 * (k % 16) & 3;
+                for (i = 0; i < 3; i++) s += l[i] * v[i]->V[k];
+                t[q].V[k] = mode == A3_FLAT ? a->V[k] : mode == A3_ZERO ? 0 : mode == A3_ONE ? 1 : w != 0 ? s / w : 0;
+                if (g_Sprite && repl) { s = 0; for (i = 0; i < 3; i++) s += l[i] * v[i]->P[3] * g_Uv[i][repl == 1 ? 0 : 1]; s /= w; t[q].V[k] = repl == 3 ? 1 - s : s; }
+            }
             for (; k < 64; k++) t[q].V[k] = 1e30;
         }
         if (!in) continue;
@@ -539,6 +549,36 @@ static const char *Triangle(SIM *S, const CORNER *a, const CORNER *b, const CORN
         }
     }
     return 0;
+}
+
+/* a square around the corner, Size pixels wide */
+static const char *Point(SIM *S, const CORNER *a, double Size)
+{
+    static CORNER q[4]; const U32 *r = S->Reg; const double w = a->P[3], dx = Size / 2 * w / F(r[REG_GRAS_CL_VPORT_XOFFSET + 1]), dy = Size / 2 * w / Abs(F(r[REG_GRAS_CL_VPORT_XOFFSET + 3])); const char *e; int i, k;
+
+    if (!(w > 0)) return 0;
+    for (i = 0; i < 4; i++) { q[i] = *a; q[i].P[0] += i & 1 ? dx : -dx; q[i].P[1] += i & 2 ? -dy : dy; }        /* the y axis points up here */
+    g_Sprite = 1;
+    for (k = 0; k < 2; k++) {
+        const int n[3] = {k ? 1 : 0, k ? 3 : 1, 2};
+        for (i = 0; i < 3; i++) { g_Uv[i][0] = n[i] & 1; g_Uv[i][1] = n[i] >> 1; }
+        e = Triangle(S, &q[n[0]], &q[n[1]], &q[n[2]]); if (e) { g_Sprite = 0; return e; }
+    }
+    g_Sprite = 0;
+    return 0;
+}
+
+/* one pixel wide: along the longer axis one pixel in every column or row. The corners lie on whole pixels, so half a pixel to each side of it covers just that */
+static const char *Line(SIM *S, const CORNER *a, const CORNER *b)
+{
+    static CORNER q[4]; const U32 *r = S->Reg; const double sx = F(r[REG_GRAS_CL_VPORT_XOFFSET + 1]), sy = F(r[REG_GRAS_CL_VPORT_XOFFSET + 3]); double X[2], Y[2]; int i, flat; const char *e;
+
+    if (!(a->P[3] > 0) || !(b->P[3] > 0)) return 0;             /* behind the eye: not needed for the tests */
+    X[0] = a->P[0] / a->P[3] * sx; Y[0] = a->P[1] / a->P[3] * sy; X[1] = b->P[0] / b->P[3] * sx; Y[1] = b->P[1] / b->P[3] * sy;
+    flat = Abs(X[1] - X[0]) >= Abs(Y[1] - Y[0]);
+    for (i = 0; i < 4; i++) { const double d = i & 1 ? 0.5 : -0.5; q[i] = i & 2 ? *b : *a; if (flat) q[i].P[1] += d / sy * q[i].P[3]; else q[i].P[0] += d / sx * q[i].P[3]; }
+    e = Triangle(S, &q[0], &q[1], &q[2]); if (e) return e;
+    return Triangle(S, &q[2], &q[1], &q[3]);
 }
 
 /* from the small memory to the real one; what is under the rectangle and inside the tile */
@@ -605,14 +645,39 @@ static const char *Draw(SIM *S, U32 Init, U32 Count, U32 Pa, U32 Bytes)
     if (resolve) return Resolve(S, Count);
     if (prim == DI_PT_TRILIST) tris = Count / 3;
     else if (prim == DI_PT_TRISTRIP || prim == DI_PT_TRIFAN) tris = Count < 3 ? 0 : Count - 2;
-    else {      /* points and lines: only their corners are worked out */
-        for (i = 0; i < Count; i++) { e = Corner(S, IX(i), &c[0]); if (e) return e; }
-        return prim == DI_PT_POINTLIST || prim == DI_PT_LINELIST || prim == DI_PT_LINESTRIP || prim == DI_PT_POINTLIST_PSIZE ? 0 : "primitive";
+    else {
+        const U32 su = S->Reg[REG_GRAS_SU_MODE_CONTROL]; const U32 mm = r[REG_GRAS_SU_POINT_MINMAX];
+
+        if (prim != DI_PT_POINTLIST && prim != DI_PT_LINELIST && prim != DI_PT_LINESTRIP && prim != DI_PT_POINTLIST_PSIZE) return "primitive";
+        S->Reg[REG_GRAS_SU_MODE_CONTROL] &= ~(A3_GRAS_SU_MODE_CONTROL_CULL_FRONT | A3_GRAS_SU_MODE_CONTROL_CULL_BACK);
+        for (i = 0, e = 0; i < Count && !e; i++) {
+            e = Corner(S, IX(i), &c[i & 1]); if (e) break;
+            if (prim == DI_PT_POINTLIST || prim == DI_PT_POINTLIST_PSIZE) {
+                double s = prim == DI_PT_POINTLIST ? (r[REG_GRAS_SU_POINT_MINMAX + 1] & 0xFFFF) / 16.0 : c[i & 1].Size;
+                if (!(s >= (mm & 0xFFFF) / 16.0)) s = (mm & 0xFFFF) / 16.0;
+                if (s > (mm >> 16) / 16.0) s = (mm >> 16) / 16.0;
+                e = Point(S, &c[i & 1], s);
+            } else if (i != 0 && (prim == DI_PT_LINESTRIP || (i & 1))) e = Line(S, &c[(i - 1) & 1], &c[i & 1]);
+        }
+        S->Reg[REG_GRAS_SU_MODE_CONTROL] = su;
+        return e;
     }
     for (i = 0; i < tris; i++) {
         U32 a, b, d;
         if (prim == DI_PT_TRILIST) { a = 3 * i; b = a + 1; d = a + 2; } else if (prim == DI_PT_TRIFAN) { a = i + 1; b = i + 2; d = 0; } else { a = i; b = i + 1 + (i & 1); d = i + 2 - (i & 1); }
-        if ((e = Corner(S, IX(a), &c[0])) || (e = Corner(S, IX(b), &c[1])) || (e = Corner(S, IX(d), &c[2])) || (e = Triangle(S, &c[0], &c[1], &c[2]))) return e;
+        if ((e = Corner(S, IX(a), &c[0])) || (e = Corner(S, IX(b), &c[1])) || (e = Corner(S, IX(d), &c[2]))) return e;
+        if (r[REG_PC_PRIM_VTX_CNTL] & A3_PC_PRIM_VTX_CNTL_POLYMODE_ENABLE && FL(r[REG_PC_PRIM_VTX_CNTL], 5, 7) == A3_PC_DRAW_LINES) {
+            const U32 su = r[REG_GRAS_SU_MODE_CONTROL]; double x[3], y[3], det; int hidden = 1;
+            for (k = 0; k < 3; k++) { x[k] = c[k].P[0] / c[k].P[3] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 1]); y[k] = c[k].P[1] / c[k].P[3] * F(r[REG_GRAS_CL_VPORT_XOFFSET + 3]); if (!(c[k].P[3] > 0)) hidden = 0; }
+            det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+            if (hidden && ((det > 0) == ((su & A3_GRAS_SU_MODE_CONTROL_FRONT_CW) != 0) ? (su & A3_GRAS_SU_MODE_CONTROL_CULL_FRONT) != 0 : (su & A3_GRAS_SU_MODE_CONTROL_CULL_BACK) != 0)) continue;
+            S->Reg[REG_GRAS_SU_MODE_CONTROL] = su & ~(A3_GRAS_SU_MODE_CONTROL_CULL_FRONT | A3_GRAS_SU_MODE_CONTROL_CULL_BACK);
+            for (k = 0, e = 0; k < 3 && !e; k++) { static CORNER from, to; from = c[k]; to = c[(k + 1) % 3]; e = Line(S, &from, &to); }
+            S->Reg[REG_GRAS_SU_MODE_CONTROL] = su;
+            if (e) return e;
+            continue;
+        }
+        e = Triangle(S, &c[0], &c[1], &c[2]); if (e) return e;
     }
     return 0;
 }

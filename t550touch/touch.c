@@ -22,6 +22,8 @@
 #include "../common/t550ioctl.h"
 #include "../common/t550vhf.h"
 #include "../common/t550act.h"
+#include "../common/t550sig.h"
+#include "smooth.h"
 
 #define GPIO_SDA        18
 #define GPIO_SCL        19
@@ -33,6 +35,7 @@
 
 #define MXT_GEN_MESSAGE_T5      5
 #define MXT_GEN_COMMAND_T6      6
+#define MXT_GEN_POWER_T7        7
 #define MXT_TOUCH_MULTI_T9      9
 #define MXT_TOUCH_KEYARRAY_T15  15
 #define MXT_SPT_MESSAGECOUNT_T44 44
@@ -47,9 +50,11 @@
 
 #define MAX_CONTACTS    10
 #define MAX_OBJECTS     64
+#define POLL_FINGER_US  1500    /* a finger is down: the time of each measurement has to be known well (smooth.h) */
 #define POLL_ACTIVE_US  8000
 #define POLL_IDLE_US    16000
 #define POLL_OFF_US     100000
+#define BEAT_LOST_US    60000   /* no picture of the screen driver for so long: places go to Windows as they come */
 
 /* Physical size of the 9.7" 4:3 panel, portrait (768 x 1024 px) in 0.1 mm */
 #define PHYS_W          1475
@@ -231,8 +236,10 @@ typedef struct _CONTACT {
     BOOLEAN Active;         /* finger on the screen */
     BOOLEAN SendUp;         /* report one "tip up" */
     BOOLEAN UpAfterReport;  /* quick tap: down now, up in the next report */
-    USHORT  X;
+    BOOLEAN Told;           /* Windows knows that it is down */
+    USHORT  X;              /* what Windows was told */
     USHORT  Y;
+    SMOOTH  Path;           /* what was measured */
 } CONTACT;
 
 typedef struct _TOUCH {
@@ -285,6 +292,20 @@ typedef struct _TOUCH {
     UCHAR            DeviceId;
 
     ULONG            Messages, Reports, Polls, InitCount;
+
+    /* one place per picture of the screen (smooth.h) */
+    PCALLBACK_OBJECT BeatCb, BoostCb;
+    PVOID            BeatReg;
+    volatile LONG64  Beat;          /* time of a picture that has not been answered yet, 0 = none */
+    volatile LONG64  LastBeat;      /* ... of the last one */
+    volatile LONG    Fingers;       /* how many are down */
+    ULONGLONG        SeenUs;        /* when the messages at hand were announced */
+    ULONGLONG        FrameUs;       /* the measurement before */
+    ULONG            EveryUs;       /* average time between two measurements */
+    ULONGLONG        ScanUs;        /* time in the last report; it must not go back */
+    ULONG            Beats, Moves;
+    BOOLEAN          Plain;         /* registry NoSmooth: as before 1.0.54 */
+    UCHAR            T7[2];         /* the controller's own pace: idle, active (ms, 255 = as fast as it can) */
 } TOUCH, *PTOUCH;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(TOUCH, TouchGet)
@@ -464,6 +485,10 @@ static NTSTATUS MxtInit(PTOUCH T)
     }
     o = MxtObj(T, MXT_GEN_COMMAND_T6);
     T->T6Start = o ? o->Start : 0;
+    o = MxtObj(T, MXT_GEN_POWER_T7);
+    if (o != NULL) {
+        (VOID)MxtReadRetry(T, o->Start, T->T7, 2);
+    }
 
     o = MxtObj(T, MXT_TOUCH_KEYARRAY_T15);
     if (o != NULL) {
@@ -554,7 +579,8 @@ static BOOLEAN ScreenIsOff(PTOUCH T)
     return (T->ScreenOn != NULL && KeReadStateEvent(T->ScreenOn) == 0);
 }
 
-static VOID SendTouch(PTOUCH T)
+/* When: the moment that the places in it stand for */
+static VOID SendTouch(PTOUCH T, ULONGLONG When)
 {
     HID_TOUCH_REPORT r;
     ULONG            i, n = 0;
@@ -573,6 +599,7 @@ static VOID SendTouch(PTOUCH T)
         r.Finger[n].X = c->X;
         r.Finger[n].Y = c->Y;
         n++;
+        c->Told = c->Active;
         c->SendUp = FALSE;
         if (c->UpAfterReport) {
             c->UpAfterReport = FALSE;
@@ -585,7 +612,8 @@ static VOID SendTouch(PTOUCH T)
         return;
     }
     r.Count = (UCHAR)n;
-    r.ScanTime = (USHORT)(T550NowUs() / 100);
+    T->ScanUs = max(When, T->ScanUs + 100);         /* Windows works out the speed with it: it must not go back */
+    r.ScanTime = (USHORT)(T->ScanUs / 100);
     Submit(T, &r, sizeof(r), RID_TOUCH);
     T->Reports++;
 }
@@ -655,6 +683,83 @@ static VOID ReleaseKeys(PTOUCH T)
     }
 }
 
+/* do pictures of the screen come, so that the places can wait for them? */
+static BOOLEAN Beating(PTOUCH T)
+{
+    return !T->Plain && T550NowUs() - (ULONGLONG)InterlockedCompareExchange64(&T->LastBeat, 0, 0) < BEAT_LOST_US;
+}
+
+/* a finger was measured at X, Y */
+static VOID Place(PTOUCH T, CONTACT *C, USHORT X, USHORT Y, BOOLEAN *TouchChanged)
+{
+    T->LastTouchUs = T->SeenUs;
+    if (C->UpAfterReport) {
+        SendTouch(T, T->SeenUs);        /* the short tap before this touch: down... */
+    }
+    if (!C->Active) {
+        if (C->SendUp) {
+            SendTouch(T, T->SeenUs);    /* ... and up; the same if a finger is lifted and down again within one batch */
+        }
+        SmoothStart(&C->Path, T->SeenUs, X, Y);
+    } else {
+        SmoothAdd(&C->Path, T->SeenUs, X, Y);
+        if (Beating(T)) {
+            return;                     /* AnswerBeat passes it on */
+        }
+    }
+    C->X = X;
+    C->Y = Y;
+    C->Active = TRUE;
+    C->SendUp = FALSE;
+    C->UpAfterReport = FALSE;
+    *TouchChanged = TRUE;
+}
+
+/* a finger has left the screen */
+static VOID Lift(CONTACT *C, BOOLEAN *TouchChanged)
+{
+    if (C->Told) {
+        C->Active = FALSE;
+        C->SendUp = TRUE;
+    } else {
+        C->UpAfterReport = TRUE;        /* a tap within one batch of messages: Windows has to see it go down first */
+    }
+    *TouchChanged = TRUE;
+}
+
+/* the screen has taken a new picture: Windows gets the places of the fingers for the next one, all for the same moment */
+static VOID AnswerBeat(PTOUCH T)
+{
+    const ULONGLONG beat = (ULONGLONG)InterlockedExchange64(&T->Beat, 0), when = beat - SmoothLag(T->EveryUs);
+    BOOLEAN         moved = FALSE;
+    ULONG           i;
+
+    if (beat == 0 || T->Plain || !T->ChipOk || ScreenIsOff(T)) {
+        return;
+    }
+    T->Beats++;
+    for (i = 0; i < MAX_CONTACTS; i++) {
+        CONTACT *c = &T->C[i];
+        LONG     x, y;
+
+        if (!c->Active || c->UpAfterReport) {
+            continue;
+        }
+        SmoothAt(&c->Path, when, &x, &y);
+        x = max(0, min(x, 4095));
+        y = max(0, min(y, 4095));
+        if (c->X != x || c->Y != y) {
+            c->X = (USHORT)x;
+            c->Y = (USHORT)y;
+            moved = TRUE;
+        }
+    }
+    if (moved) {
+        T->Moves++;
+        SendTouch(T, when);
+    }
+}
+
 static USHORT Scale(ULONG V, ULONG Range)
 {
     ULONG r = (Range == 0) ? 4095 : Range;
@@ -691,25 +796,13 @@ static BOOLEAN HandleMessage(PTOUCH T, const UCHAR *M, BOOLEAN *TouchChanged, BO
         /* finger (1), passive stylus (2), glove (5); hover (4) and suppressed large touch (6) are not contacts */
         touching = (status & MXT_T100_DETECT) && (type == 1 || type == 2 || type == 5);
         if (touching) {
-            c->X = Scale((ULONG)(M[2] | (M[3] << 8)), T->RangeX);
-            c->Y = Scale((ULONG)(M[4] | (M[5] << 8)), T->RangeY);
-            c->Active = TRUE;
-            c->SendUp = FALSE;
-            c->UpAfterReport = FALSE;
-            T->LastTouchUs = T550NowUs();
-            *TouchChanged = TRUE;
+            Place(T, c, Scale((ULONG)(M[2] | (M[3] << 8)), T->RangeX), Scale((ULONG)(M[4] | (M[5] << 8)), T->RangeY), TouchChanged);
         } else if (c->Active) {
-            c->Active = FALSE;
-            c->SendUp = TRUE;
-            *TouchChanged = TRUE;
+            Lift(c, TouchChanged);
         } else if ((status & 0x0F) == MXT_T100_EVENT_DOWNUP) {
             /* press and lift within one scan: report a down, then an up */
-            c->X = Scale((ULONG)(M[2] | (M[3] << 8)), T->RangeX);
-            c->Y = Scale((ULONG)(M[4] | (M[5] << 8)), T->RangeY);
-            c->Active = TRUE;
+            Place(T, c, Scale((ULONG)(M[2] | (M[3] << 8)), T->RangeX), Scale((ULONG)(M[4] | (M[5] << 8)), T->RangeY), TouchChanged);
             c->UpAfterReport = TRUE;
-            T->LastTouchUs = T550NowUs();
-            *TouchChanged = TRUE;
         }
         return TRUE;
     }
@@ -723,16 +816,10 @@ static BOOLEAN HandleMessage(PTOUCH T, const UCHAR *M, BOOLEAN *TouchChanged, BO
         }
         c = &T->C[id];
         if (M[1] & 0x80) {
-            c->X = Scale((ULONG)((M[2] << 4) | (M[4] >> 4)), T->RangeX);
-            c->Y = Scale((ULONG)((M[3] << 4) | (M[4] & 0x0F)), T->RangeY);
-            c->Active = TRUE;
-            c->SendUp = FALSE;
-            T->LastTouchUs = T550NowUs();
+            Place(T, c, Scale((ULONG)((M[2] << 4) | (M[4] >> 4)), T->RangeX), Scale((ULONG)((M[3] << 4) | (M[4] & 0x0F)), T->RangeY), TouchChanged);
         } else if (c->Active) {
-            c->Active = FALSE;
-            c->SendUp = TRUE;
+            Lift(c, TouchChanged);
         }
-        *TouchChanged = TRUE;
         return TRUE;
     }
 
@@ -764,15 +851,23 @@ static VOID ReadMessages(PTOUCH T)
 {
     UCHAR    buf[1 + 16 * 16];
     BOOLEAN  touchChanged = FALSE, keysChanged = FALSE;
-    ULONG    rounds;
+    ULONG    rounds, i, down;
     NTSTATUS s;
 
     for (rounds = 0; rounds < 8; rounds++) {
         if (T550TlmmGet(&T->Tlmm, GPIO_CHG)) {
             break;      /* CHG released: queue empty */
         }
+        T->SeenUs = T550NowUs();
+        if (T->BoostCb != NULL) {
+            ExNotifyCallback(T->BoostCb, (PVOID)(ULONG_PTR)T550_BOOST_TOUCH, NULL);     /* full speed before anything else */
+        }
+        if (T->LastTouchUs != 0 && T->SeenUs - T->FrameUs > 5000 && T->SeenUs - T->FrameUs < 30000) {
+            T->EveryUs = (ULONG)((LONG)T->EveryUs + ((LONG)(T->SeenUs - T->FrameUs) - (LONG)T->EveryUs) / 8);
+        }
+        T->FrameUs = T->SeenUs;
         if (T->T44Burst) {
-            ULONG count, i, done;
+            ULONG count, done;
 
             s = MxtRead(T, T->T44Start, buf, 1 + T->T5Stride);
             if (!NT_SUCCESS(s)) {
@@ -783,6 +878,7 @@ static VOID ReadMessages(PTOUCH T)
                 break;
             }
             (VOID)HandleMessage(T, buf + 1, &touchChanged, &keysChanged);
+            AnswerBeat(T);
             done = 1;
             while (done < count) {
                 ULONG n = min(count - done, 16u);
@@ -794,6 +890,7 @@ static VOID ReadMessages(PTOUCH T)
                 for (i = 0; i < n; i++) {
                     (VOID)HandleMessage(T, buf + i * T->T5Stride, &touchChanged, &keysChanged);
                 }
+                AnswerBeat(T);
                 done += n;
             }
         } else {
@@ -820,18 +917,30 @@ fail:
 
 report:
     if (ScreenIsOff(T)) {
-        /* screen off: forget contacts, send no touches; release a held key */
+        /* screen off: lift what Windows thinks is down, forget contacts, send no touches; release a held key */
+        for (i = 0; i < MAX_CONTACTS; i++) {
+            T->C[i].Active = T->C[i].UpAfterReport = FALSE;
+            T->C[i].SendUp = T->C[i].Told;
+        }
+        SendTouch(T, T550NowUs());
+        T->MoreReports = FALSE;
         RtlZeroMemory(T->C, sizeof(T->C));
         ReleaseKeys(T);
         T->Event[0] = T->Event[1] = 0;
+        (VOID)InterlockedExchange(&T->Fingers, 0);
         return;
     }
-    if (touchChanged || T->MoreReports) {
-        SendTouch(T);
+    /* the second half of a very short tap follows a moment later */
+    if (touchChanged || (T->MoreReports && T550NowUs() > T->ScanUs + 7000)) {
+        SendTouch(T, T550NowUs());
     }
     if (keysChanged) {
         SendKeys(T);
     }
+    for (i = 0, down = 0; i < MAX_CONTACTS; i++) {
+        down += T->C[i].Active ? 1 : 0;
+    }
+    (VOID)InterlockedExchange(&T->Fingers, (LONG)down);
 }
 
 /* Slow the bus down if it is unreliable at the current speed */
@@ -868,6 +977,7 @@ static VOID TouchTick(PVOID Context)
         KeReleaseGuardedMutex(&T->Lock);
         return;
     }
+    AnswerBeat(T);              /* first: the program that is moved needs all the time until the next picture */
     ReadMessages(T);
     AdaptBusSpeed(T);
     event[0] = T->Event[0];
@@ -882,7 +992,9 @@ static VOID TouchTick(PVOID Context)
 
     if (ScreenIsOff(T)) {
         period = POLL_OFF_US;
-    } else if (now - T->LastTouchUs < 2000000) {
+    } else if (T->Fingers != 0 || T->MoreReports) {
+        period = POLL_FINGER_US;
+    } else if (T550NowUs() - T->LastTouchUs < 2000000) {
         period = POLL_ACTIVE_US;
     } else {
         period = POLL_IDLE_US;
@@ -978,6 +1090,10 @@ static NTSTATUS TouchDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &n, &v)) && v != 0) {
             T->Disabled = TRUE;
         }
+        RtlInitUnicodeString(&n, L"NoSmooth");
+        if (NT_SUCCESS(WdfRegistryQueryULong(key, &n, &v)) && v != 0) {
+            T->Plain = TRUE;
+        }
         RtlInitUnicodeString(&n, L"I2cHalfPeriodUs");
         if (NT_SUCCESS(WdfRegistryQueryULong(key, &n, &v)) && v >= 1 && v <= 20) {
             T->Bus.HalfUs = v;
@@ -1039,6 +1155,23 @@ static VOID TouchCleanup(WDFOBJECT Object)
     }
 }
 
+/* t550disp: the screen has taken a new picture (t550sig.h) */
+static CALLBACK_FUNCTION OnBeat;
+static VOID OnBeat(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    PTOUCH T = (PTOUCH)Context;
+
+    UNREFERENCED_PARAMETER(Argument2);
+    if (T == NULL || Argument1 == NULL) {
+        return;
+    }
+    (VOID)InterlockedExchange64(&T->LastBeat, (LONG64)(ULONG_PTR)Argument1);
+    if (InterlockedCompareExchange(&T->Fingers, 0, 0) != 0) {
+        (VOID)InterlockedExchange64(&T->Beat, (LONG64)(ULONG_PTR)Argument1);
+        T550WorkerKick(&T->Worker);
+    }
+}
+
 static NTSTATUS TouchD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
 {
     PTOUCH         T = TouchGet(Device);
@@ -1063,6 +1196,9 @@ static NTSTATUS TouchD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSt
 
     KeAcquireGuardedMutex(&T->Lock);
     RtlZeroMemory(T->C, sizeof(T->C));
+    T->Fingers = 0;
+    T->EveryUs = 19000;
+    T->BoostCb = T550SigOpen(T550_SIG_BOOST);
     s = MxtInit(T);
     if (!NT_SUCCESS(s)) {
         T->RetryAtUs = T550NowUs() + 5000000;
@@ -1072,6 +1208,8 @@ static NTSTATUS TouchD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSt
     s = T550WorkerStart(&T->Worker, POLL_IDLE_US, TRUE, LOW_REALTIME_PRIORITY + 2, TouchTick, T);
     if (NT_SUCCESS(s)) {
         T->Running = TRUE;
+        T->BeatCb = T->Plain ? NULL : T550SigOpen(T550_SIG_BEAT);
+        T->BeatReg = T->BeatCb ? ExRegisterCallback(T->BeatCb, OnBeat, T) : NULL;
     } else {
         T550Log(&T->Log, "worker start failed 0x%08x", s);
     }
@@ -1084,9 +1222,21 @@ static NTSTATUS TouchD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState
     ULONG  i;
 
     UNREFERENCED_PARAMETER(TargetState);
+    if (T->BeatReg != NULL) {
+        ExUnregisterCallback(T->BeatReg);       /* waits for one that is under way */
+        T->BeatReg = NULL;
+    }
     if (T->Running) {
         T550WorkerStop(&T->Worker);
         T->Running = FALSE;
+    }
+    if (T->BeatCb != NULL) {
+        ObDereferenceObject(T->BeatCb);
+        T->BeatCb = NULL;
+    }
+    if (T->BoostCb != NULL) {
+        ObDereferenceObject(T->BoostCb);
+        T->BoostCb = NULL;
     }
     /* lift any finger Windows still thinks is down */
     for (i = 0; i < MAX_CONTACTS; i++) {
@@ -1095,7 +1245,8 @@ static NTSTATUS TouchD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState
             T->C[i].SendUp = TRUE;
         }
     }
-    SendTouch(T);
+    T->Fingers = 0;
+    SendTouch(T, T550NowUs());
     ReleaseKeys(T);
     if (T->ScreenOnHandle != NULL) {
         ZwClose(T->ScreenOnHandle);
@@ -1149,6 +1300,10 @@ static VOID TouchIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen, size_t
             T550Text(&t, "Button service : %u actions sent, %u could not be sent\r\n", T->ActQ.Sent, T->ActQ.Unsent);
             T550Text(&t, "Counters       : %u polls, %u messages, %u reports, %u inits, VHF %s\r\n", T->Polls,
                      T->Messages, T->Reports, T->InitCount, T->VhfStarted ? "started" : "NOT started");
+            T550Text(&t, "Finger's path  : measured every %u.%u ms (controller: idle %u, active %u), %s; %u pictures, %u with a new place\r\n",
+                     T->EveryUs / 1000, T->EveryUs / 100 % 10, T->T7[0], T->T7[1],
+                     T->Plain ? "passed on as it comes (NoSmooth)" : Beating(T) ? "one place for each picture" : "no beat from the screen driver",
+                     T->Beats, T->Moves);
             T550Text(&t, "Screen         : %s, Windows input mode %u\r\n", ScreenIsOff(T) ? "off" : "on",
                      T->DeviceMode);
             if (T->T15Min != 0) {

@@ -1,5 +1,5 @@
 /*
- * sm2.c - shader model 2 (2.0, 2.x) -> Adreno a3xx (see sm2.h)
+ * sm2.c - shader model 2 and 3 -> Adreno a3xx (see sm2.h)
  *
  * Direct3D's programs work on groups of four numbers, the chip on single ones: every instruction becomes one or more
  * for each number that is written.  Encodings, waiting times and flags follow Mesa's ir3 compiler (isa/ir3-cat*.xml,
@@ -19,7 +19,7 @@ enum {                                  /* kind << 8 | number (bits 53-58, cat3:
     I_FLOOR = 0x209, I_RNDNE = 0x20B, I_BARY = 0x239,
     I_MAD = 0x307, I_SEL = 0x309,
     I_RCP = 0x400, I_RSQ = 0x401, I_LOG2 = 0x402, I_EXP2 = 0x403, I_SIN = 0x404, I_COS = 0x405,
-    I_SAM = 0x503, I_SAMB = 0x504, I_DSX = 0x50E, I_DSY = 0x50F
+    I_SAM = 0x503, I_SAMB = 0x504, I_SAML = 0x505, I_DSX = 0x50E, I_DSY = 0x50F
 };
 #define KIND(op) ((op) >> 8)
 #define ALONE(op) ((op) == I_DSX || (op) == I_DSY)      /* one number in, one out; the rest of this kind reads neighbours and gives four */
@@ -51,7 +51,7 @@ typedef struct _INS {
 #define HALF0    (REGS + 2)             /* hr0.x */
 #define NUMS     (REGS + 8)
 #define NOWHERE  0xFFFF
-#define MAX_INS  2400
+#define MAX_INS  4800
 #define LEVELS   24                     /* most if and loops inside each other */
 
 typedef struct _USE {                   /* what an instruction reads and writes */
@@ -69,7 +69,13 @@ typedef struct _TR {
     USE         Use[MAX_INS];           /* of I, as long as Known says so (UseOf) */
     unsigned char Known[MAX_INS];
     /* where Direct3D's registers live: first number of the group of four, NOWHERE = not yet */
-    unsigned short Temp[32], In[16], Tex[8], Out[16], Addr, Pred;
+    unsigned short Temp[32], In[16], Tex[8], Out[16], Addr, Pred, FogIn, Spot;
+    U32         Fog;                    /* SH_FOG_* */
+    const SH_STATE *State;              /* can be NULL */
+    int         New;                    /* model 3: inputs and outputs have names, Out[n] is o#n */
+    int         AnyIn;                  /* inputs are chosen by an index */
+    unsigned short OutKey[16];          /* model 3: what o# means, NOWHERE = nothing */
+    unsigned char ReadSpot;             /* components of the place on the screen that are read */
     U32         Next;                   /* next free group */
     U32         Scratch, ScratchTop;    /* numbers for one instruction, and the most ever used */
     U32         ScratchBase;
@@ -79,6 +85,8 @@ typedef struct _TR {
     U32         DefVal[256][4];
     int         Relative;
     unsigned char Read[16], ReadT[8];   /* components of the inputs that are read (pixel program) */
+    unsigned char Raw[REGS];            /* a number of r# can be infinite (Finite): 1 = it is a root as the chip gives it, 2 = it may be one */
+    int         KeepRaw;                /* the current instruction can take such a one */
     /*
      * if, else and loops: the chip runs straight on.  Both branches are worked out, and a result only counts if its
      * branch is the right one: number Act is not 0 then.  Loops have a known number of rounds and are written out.
@@ -383,12 +391,27 @@ static SRC TmpMad(TR *t, SRC a, SRC b, SRC c)
     return Reg(r);
 }
 
+/*
+ * For Direct3D 9, 0 times anything is 0, and compilers count on it: a branch that is not taken is often multiplied by 0.
+ * The chip follows the usual rules, 0 * infinite = no number, and a colour that is no number ends up as 0, see-through.
+ * So nothing may become infinite: 1/0, 1/root of 0 and the logarithm of 0 are very large numbers instead, but not so
+ * large that their square would not fit.  1/root is limited only when it is read, because the next instruction is mostly
+ * 1/x: that is the root, and right without a limit.
+ */
+#define HUGE_NUM    1.1529215e18f       /* 2^60 */
+#define TINY_NUM    8.6736174e-19f      /* 2^-60: added to a number above 2^-36 it changes nothing */
+
+static SRC Finite(TR *t, SRC v)
+{
+    return Tmp2(t, I_MIN, v, Num(t, HUGE_NUM));
+}
+
 /* ---- reading Direct3D's program ---- */
 
 #define TYPE(tok)   (((tok) >> 28 & 7) | ((tok) >> 8 & 0x18))
 #define INDEX(tok)  ((tok) & 0x7FF)
 
-enum { R_TEMP, R_INPUT, R_CONST, R_ADDR, R_RAST, R_ATTR, R_TEXOUT, R_INTC, R_COLOUT, R_DEPTH, R_SAMPLER, R_BOOLC = 14, R_LOOP, R_PRED = 19 };
+enum { R_TEMP, R_INPUT, R_CONST, R_ADDR, R_RAST, R_ATTR, R_TEXOUT, R_INTC, R_COLOUT, R_DEPTH, R_SAMPLER, R_BOOLC = 14, R_LOOP, R_MISC = 17, R_PRED = 19 };
 
 typedef struct _ARG {                   /* a source with four components */
     SRC S[4];
@@ -411,8 +434,8 @@ static U32 Group(TR *t, unsigned short *Slot)
 static ARG Source(TR *t, U32 *At, U32 Need)
 {
     const U32 tok = t->T[(*At)++], type = TYPE(tok), mod = tok >> 24 & 15;
-    U32 k, n = INDEX(tok), base = 0, file = F_REG, rel = tok >> 13 & 1;
-    SRC idx = Reg(0);
+    U32 k, n = INDEX(tok), base = 0, file = F_REG, rel = tok >> 13 & 1, limited = NOWHERE;
+    SRC idx = Reg(0), limit = Reg(0);
     ARG a;
 
     Zero(&a, sizeof(a));
@@ -423,7 +446,7 @@ static ARG Source(TR *t, U32 *At, U32 Need)
     if (rel) {                          /* c[n + a0.x]: the next word names the index */
         const U32 r = t->T[(*At)++];
 
-        if (type == R_CONST && TYPE(r) == R_LOOP) {     /* aL is known: the loop is written out */
+        if ((type == R_CONST || type == R_INPUT) && TYPE(r) == R_LOOP) {        /* aL is known: the loop is written out */
             for (k = t->Deep; k > 0 && !(t->L[k - 1].Loop == 2); k--) {
             }
             if (k == 0) {
@@ -439,7 +462,24 @@ static ARG Source(TR *t, U32 *At, U32 Need)
             idx = Reg(t->Addr + (r >> 16 & 3));
         }
     }
+    if (type == R_MISC && n == 1 && t->New && t->Pixel) {       /* vFace: above 0 = the front */
+        for (k = 0; k < 4; k++) {
+            if (!(Need >> k & 1))
+                continue;
+            a.S[k] = Num(t, t->State && t->State->Back ? -1.0f : 1.0f);
+            a.S[k].Neg = mod == 1 || mod == 12;
+            a.S[k].Abs = mod == 11 || mod == 12;
+        }
+        return a;
+    }
     switch (type) {
+    case R_MISC:                        /* vPos: where on the screen */
+        if (n != 0 || t->Spot == NOWHERE) {
+            Fail(t, SH_BAD);
+            return a;
+        }
+        base = t->Spot;
+        break;
     case R_TEMP:
         if (n >= 32) {
             Fail(t, SH_BAD);
@@ -487,6 +527,13 @@ static ARG Source(TR *t, U32 *At, U32 Need)
             i = Put(t, I_MOVREL, d);
             i->Imm = c;
             s = Reg(d);
+        }
+        if (type == R_TEMP && t->Raw[s.Num] && !t->KeepRaw) {
+            if (limited != s.Num) {
+                limited = s.Num;
+                limit = Finite(t, s);
+            }
+            s = limit;
         }
         s.Neg = mod == 1 || mod == 12;
         s.Abs = mod == 11 || mod == 12;
@@ -541,24 +588,36 @@ static void Condition(TR *t, U32 *At, U32 Predicated)
 
 static DEST Dest(TR *t, U32 *At, U32 End, U32 Predicated)
 {
-    const U32 tok = t->T[(*At)++], type = TYPE(tok), n = INDEX(tok);
+    const U32 tok = t->T[(*At)++], type = TYPE(tok), rel = tok >> 13 & 1;
     DEST d;
-    U32 k;
+    U32 k, n = INDEX(tok);
 
     Zero(&d, sizeof(d));
+    if (rel) {                          /* o[aL + n] */
+        for (k = t->Deep; k > 0 && t->L[k - 1].Loop != 2; k--) {
+        }
+        if (!t->New || t->Pixel || type != R_TEXOUT || k == 0 || TYPE(t->T[*At]) != R_LOOP) {
+            Fail(t, SH_LATER);
+            return d;
+        }
+        (*At)++;
+        n += (U32)t->L[k - 1].Index;
+    }
     d.Mask = tok >> 16 & 15;
     d.Sat = tok >> 20 & 1;
-    if (!(tok & 0x80000000u) || (tok >> 13 & 1) || (tok >> 24 & 15) != 0 || d.Mask == 0) {
+    if (!(tok & 0x80000000u) || (tok >> 24 & 15) != 0 || d.Mask == 0) {
         Fail(t, SH_BAD);
         return d;
     }
     if (type == R_TEMP && n < 32) {
         d.Base = Group(t, &t->Temp[n]);
-    } else if (!t->Pixel && type == R_RAST && n < 3) {
+    } else if (t->New && !t->Pixel && type == R_TEXOUT && n < 12) {
+        d.Base = Group(t, &t->Out[n]);
+    } else if (!t->New && !t->Pixel && type == R_RAST && n < 3) {
         d.Base = Group(t, &t->Out[n]);              /* position, fog, point size */
-    } else if (!t->Pixel && type == R_ATTR && n < 2) {
+    } else if (!t->New && !t->Pixel && type == R_ATTR && n < 2) {
         d.Base = Group(t, &t->Out[4 + n]);
-    } else if (!t->Pixel && type == R_TEXOUT && n < 8) {
+    } else if (!t->New && !t->Pixel && type == R_TEXOUT && n < 8) {
         d.Base = Group(t, &t->Out[8 + n]);
     } else if (!t->Pixel && type == R_ADDR && n == 0) {
         d.Base = Group(t, &t->Addr);
@@ -584,6 +643,10 @@ static void Done(TR *t, const DEST *d)
 {
     U32 k;
 
+    for (k = 0; k < 4; k++) {
+        if (d->Mask >> k & 1)           /* with a condition the old number may stay */
+            t->Raw[d->Base + k] = t->Raw[d->Base + k] && t->Cond ? 2 : 0;
+    }
     if (!d->Move)
         return;
     for (k = 0; k < 4; k++) {
@@ -626,10 +689,27 @@ static SRC Dot(TR *t, const ARG *a, const ARG *b, U32 N)
     return r;
 }
 
-/* the exponent function of a clamped product: a to the power of b, a >= 0 */
-static SRC Power(TR *t, SRC a, SRC b)
+/* a to the power of b, a >= 0; 0 to the power of 0 is 1. Tame: nothing can become infinite: a is not 0, or b is above 0 */
+static SRC Power(TR *t, SRC a, SRC b, int Tame)
 {
-    return Tmp1(t, I_EXP2, Tmp2(t, I_MUL, Tmp1(t, I_LOG2, a), b));
+    SRC l = Tmp1(t, I_LOG2, a);
+
+    if (!Tame)
+        l = Tmp2(t, I_MAX, l, Num(t, -HUGE_NUM));
+    l = Tmp1(t, I_EXP2, Tmp2(t, I_MUL, l, b));
+    return Tame ? l : Finite(t, l);
+}
+
+/* is the first number of this source a fixed one above 0? */
+static int Above0(const TR *t, U32 Tok)
+{
+    union { U32 U; float F; } v;
+    const U32 n = INDEX(Tok), mod = Tok >> 24 & 15;
+
+    if (TYPE(Tok) != R_CONST || (Tok >> 13 & 1) || n >= 256 || !t->Defd[n] || mod > 1)
+        return 0;
+    v.U = t->DefVal[n][Tok >> 16 & 3];
+    return mod == 1 ? v.F < 0.0f : v.F > 0.0f;
 }
 
 /* ---- declarations: a first look through the whole program ---- */
@@ -698,6 +778,19 @@ static void Declare(TR *t)
             }
             if (TYPE(reg) == R_SAMPLER && t->Pixel && n < 16) {
                 p->SamplerKind[n] = (unsigned char)(what >> 27 & 15);
+            } else if (t->New && TYPE(reg) == (t->Pixel ? R_MISC : R_SAMPLER)) {
+                continue;               /* vPos, vFace; textures for corners */
+            } else if (t->New && !t->Pixel && TYPE(reg) == R_TEXOUT && n < 12) {
+                const U32 key = SH_KEY(what & 15, what >> 16 & 15);
+
+                if (t->OutKey[n] != NOWHERE && t->OutKey[n] != key) {   /* two values packed into one register */
+                    Fail(t, SH_LATER);
+                    return;
+                }
+                t->OutKey[n] = (unsigned short)key;
+            } else if (TYPE(reg) == R_INPUT && n < 16 && t->In[n] != NOWHERE && (usage[n] ^ what) & 0xF001F) {
+                Fail(t, SH_LATER);
+                return;
             } else if (TYPE(reg) == R_INPUT && n < 16) {
                 t->In[n] = 0;
                 usage[n] = what;
@@ -718,6 +811,8 @@ static void Declare(TR *t)
                     continue;
                 if (TYPE(s) == R_CONST && (s >> 13 & 1) && k < at + len && TYPE(t->T[k + 1]) != R_LOOP)
                     t->Relative = 1;    /* c[a0 + n]; with aL the place is known */
+                if (TYPE(s) == R_INPUT && (s >> 13 & 1))
+                    t->AnyIn = 1;
                 if (k == at + 1 && op != 65 && op != 41 && op != 45)        /* the target; only texkill, if_lt and break_lt read there */
                     continue;
                 {
@@ -725,16 +820,26 @@ static void Declare(TR *t)
 
                     if (op == 65) {
                         m = 7;
-                    } else if (op == 66) {          /* texld: two or three coordinates, and w if it is used */
-                        const U32 q = INDEX(t->T[at + len]);
+                    } else if (op == 66 || op == 93 || op == 95) {      /* texld, texldd, texldl: two or three coordinates, and w if it is used */
+                        U32 q, want;
 
-                        m = (q < 16 && p->SamplerKind[q] == 2 ? 3 : 7) | ((t->T[at] >> 16 & 0xFF) != 0 ? 8 : 0);
+                        for (q = at + 2; q < at + len && TYPE(t->T[q]) != R_SAMPLER; q++) {
+                        }
+                        q = INDEX(t->T[q]);
+                        want = (q < 16 && p->SamplerKind[q] == 2 ? 3 : 7) | ((t->T[at] >> 16 & 0xFF) != 0 || op == 95 ? 8 : 0);
+
+                        for (c = 0; c < 4; c++) {
+                            if (want >> c & 1)
+                                m |= 1u << (s >> (16 + 2 * c) & 3);
+                        }
                     } else {
                         for (c = 0; c < 4; c++)
                             m |= 1u << (s >> (16 + 2 * c) & 3);
                     }
                     if (TYPE(s) == R_INPUT && INDEX(s) < 16)
                         t->Read[INDEX(s)] |= (unsigned char)m;
+                    if (TYPE(s) == R_MISC && INDEX(s) == 0)
+                        t->ReadSpot |= (unsigned char)m;
                     if (TYPE(s) == R_ADDR && INDEX(s) < 8)
                         t->ReadT[INDEX(s)] |= (unsigned char)m;
                 }
@@ -761,9 +866,9 @@ static void Declare(TR *t)
     /* pixel program: r0.xy holds the place inside the triangle; everything that is read is worked out at the start */
     t->Next = 4;
     for (k = 0; k < 10; k++) {
-        const int tex = k < 8;
-        const U32 n = tex ? k : k - 8;
-        const U32 m = !((tex ? ps_t : ps_v) >> n & 1) ? 0 : tex ? t->ReadT[n] : t->Read[n];
+        const int tex = k < 8 && !t->New;
+        const U32 n = tex || t->New ? k : k - 8, link = t->New ? n : tex ? SH_LINK_TEX(n) : SH_LINK_COL(n);
+        const U32 m = !((tex ? ps_t : ps_v) >> n & 1) ? 0 : tex ? t->ReadT[n] : t->AnyIn ? 15 : t->Read[n];
         unsigned short *slot = tex ? &t->Tex[n] : &t->In[n];
         U32 c, r;
 
@@ -774,14 +879,34 @@ static void Declare(TR *t)
         r = Group(t, slot);
         if (m == 0)
             continue;
-        p->Link[tex ? SH_LINK_TEX(n) : SH_LINK_COL(n)] = (unsigned char)p->LinkSize;
-        p->LinkMask[tex ? SH_LINK_TEX(n) : SH_LINK_COL(n)] = (unsigned char)m;
+        p->Link[link] = (unsigned char)p->LinkSize;
+        p->LinkMask[link] = (unsigned char)m;
+        if (t->New)
+            p->Key[link] = (unsigned char)SH_KEY(usage[n] & 15, usage[n] >> 16 & 15);
         for (c = 0; c < 4; c++) {
             INS *i;
 
             if (!(m >> c & 1))
                 continue;
             i = Put(t, I_BARY, r + c);
+            i->N = 2;
+            i->S[0].File = F_INT;
+            i->S[0].Num = (unsigned short)p->LinkSize++;
+            i->S[1] = Reg(0);
+        }
+    }
+    if (t->Fog || t->ReadSpot) {        /* fog: its strength, or depth and distance; place on the screen: x, y and what they are divided by */
+        const U32 link = t->Fog == SH_FOG_CORNER ? SH_LINK_FOG : SH_LINK_PLACE, r = Group(t, &t->FogIn);
+        const U32 m = t->ReadSpot ? 11 : link == SH_LINK_FOG ? 1 : t->Fog & SH_FOG_W ? 8 : 12;
+
+        p->Link[link] = (unsigned char)p->LinkSize;
+        p->LinkMask[link] = (unsigned char)m;
+        for (k = 0; k < 4; k++) {
+            INS *i;
+
+            if (!(m >> k & 1))
+                continue;
+            i = Put(t, I_BARY, r + k);
             i->N = 2;
             i->S[0].File = F_INT;
             i->S[0].Num = (unsigned short)p->LinkSize++;
@@ -923,9 +1048,9 @@ static U32 Flow(TR *t, U32 At)
             Fail(t, SH_BAD);
             return end;
         }
-        if (!t->DefdI[n]) {             /* the number of rounds comes with the drawing */
-            Fail(t, SH_LATER);
-            return end;
+        if (!t->DefdI[n]) {             /* the number of rounds comes with the drawing: one program for each */
+            for (k = 0; k < 4; k++)
+                t->DefI[n][k] = t->State ? t->State->Int[n][k] : 0;
         }
         if (t->Deep >= LEVELS || t->DefI[n][0] > 255) {
             Fail(t, SH_BIG);
@@ -998,10 +1123,66 @@ static U32 Flow(TR *t, U32 At)
     }
 }
 
+/* a constant that the driver itself fills in */
+static SRC Own(TR *t, U32 N, U32 C)
+{
+    SRC s = {0, F_CONST, 0, 0};
+
+    s.Num = (unsigned short)(4 * ConstOf(t, N) + C);
+    return s;
+}
+
+/* half the binary logarithm of the larger one of two squared lengths */
+static SRC HalfLog(TR *t, SRC a, SRC b)
+{
+    return Tmp2(t, I_MUL, Tmp1(t, I_LOG2, Tmp2(t, I_MAX, a, b)), Num(t, 0.5f));
+}
+
+/* which level of texture N fits, if the coordinates change by X and Y to the neighbouring pixels? */
+static SRC Level(TR *t, const ARG *P, const ARG *X, const ARG *Y, U32 N, U32 Coords)
+{
+    SRC l[2], m;
+    U32 k, c;
+
+    for (k = 0; k < 2; k++) {
+        const ARG *g = k ? Y : X;
+
+        l[k] = Num(t, 0.0f);
+        for (c = 0; c < Coords; c++) {
+            SRC v = Coords == 2 ? Tmp2(t, I_MUL, g->S[c], Own(t, SH_TEX_SIZE + N, c)) : InReg(t, g->S[c]);
+
+            l[k] = c == 0 ? Tmp2(t, I_MUL, v, v) : TmpMad(t, v, v, l[k]);
+        }
+    }
+    m = HalfLog(t, l[0], l[1]);
+    if (Coords == 2)
+        return m;
+    /* a side of a cube is twice as wide as the longest coordinate */
+    l[0] = Tmp2(t, I_MAX, Tmp2(t, I_MAX, Abs(P->S[0]), Abs(P->S[1])), Abs(P->S[2]));
+    l[0] = Tmp2(t, I_MUL, Tmp1(t, I_RCP, l[0]), Num(t, 0.5f));
+    return Tmp2(t, I_ADD, m, Tmp1(t, I_LOG2, Tmp2(t, I_MUL, l[0], Own(t, SH_TEX_SIZE + N, 0))));
+}
+
+/* the place on the screen as whole numbers, from the position: the chip would have it, too, but only in a form of its own */
+static void Find(TR *t)
+{
+    U32 k;
+
+    t->Scratch = 0;
+    {
+        const SRC w = Tmp1(t, I_RCP, Reg(t->FogIn + 3));
+
+        for (k = 0; k < 2; k++)
+            One(t, I_RNDNE, t->Spot + k, TmpMad(t, Tmp2(t, I_MUL, Reg(t->FogIn + k), w), Own(t, SH_VIEW, 2 * k), Own(t, SH_VIEW, 2 * k + 1)));
+        One(t, I_MOV, t->Spot + 2, Num(t, 0.0f));
+        One(t, I_MOV, t->Spot + 3, Num(t, 0.0f));
+    }
+}
+
 static void Translate(TR *t, U32 At)
 {
     const U32 op = t->T[At] & 0xFFFF, len = Length(t, At), end = At + 1 + len, pred = t->T[At] >> 28 & 1;
-    U32 at = At + 1, k, need;
+    U32 at = At + 1, k, need, raw = 0;
     ARG a, b, c;
     DEST d;
     SRC v;
@@ -1033,32 +1214,56 @@ static void Translate(TR *t, U32 At)
         t->P->Kills = 1;
         return;
     }
-    if (op == 66) {                     /* texld dst, coordinates, sampler */
-        const U32 how = t->T[At] >> 16 & 0xFF, s = len >= 3 ? t->T[At + len] : 0, n = INDEX(s);
-        const U32 kind = n < 16 ? t->P->SamplerKind[n] : 0, coords = kind == 2 ? 2 : 3;
-        U32 r;
+    if (op == 66 || op == 93 || op == 95) {     /* texld dst, coordinates, sampler; texldl: w names the level; texldd: two gradients follow */
+        U32 how = t->T[At] >> 16 & 0xFF, s = 0, n, kind, coords, r;
         INS *i;
 
-        if (!t->Pixel || len != 3 + pred || TYPE(s) != R_SAMPLER || kind < 2 || kind > 4 || how > 2) {
+        if (!t->Pixel) {                /* textures for corners */
+            Fail(t, SH_LATER);
+            return;
+        }
+        for (k = At + 2; k < end && TYPE(s) != R_SAMPLER; k++)
+            s = t->T[k];
+        n = INDEX(s);
+        kind = n < 16 ? t->P->SamplerKind[n] : 0;
+        coords = kind == 2 ? 2 : 3;
+        if (TYPE(s) != R_SAMPLER || kind < 2 || kind > 4 || how > 2 || (op != 66 && how != 0)) {
             Fail(t, SH_BAD);
             return;
         }
+        if (op == 95)
+            how = 3;
         if ((s >> 16 & 0xFF) != 0xE4) {
             Fail(t, SH_LATER);
             return;
         }
-        d = Dest(t, &at, at + 1, pred); /* the chip reads everything before it writes */
-        if (d.Mask != 15) {
-            Fail(t, SH_LATER);
-            return;
+        d = Dest(t, &at, op == 93 ? end : at + 1, pred);        /* the chip reads everything before it writes */
+        if (d.Mask != 15 && !t->Err) {  /* it always writes four */
+            const U32 four = Some(t, 4);
+
+            d.Move = 1;
+            for (k = 0; k < 4; k++)
+                d.T[k] = four + k;
         }
         a = Source(t, &at, how ? 15 : coords == 3 ? 7 : 3);
-        if (at != end - 1) {            /* the sampler is the last word */
+        at++;                           /* the sampler */
+        if (op == 93) {                 /* the level that the gradients ask for */
+            const U32 need3 = coords == 3 ? 7 : 3;
+
+            b = Source(t, &at, need3);
+            c = Source(t, &at, need3);
+            if (!t->Err)
+                a.S[3] = Level(t, &a, &b, &c, n, coords);
+            how = 3;
+        }
+        if (at != end) {
             Fail(t, SH_BAD);
             return;
         }
+        if (t->Err)
+            return;
         if (how == 1) {                 /* divided by w */
-            v = Tmp1(t, I_RCP, a.S[3]);
+            v = Tmp1(t, I_RCP, Tmp2(t, I_ADD, a.S[3], Num(t, TINY_NUM)));
             r = Some(t, 4);
             for (k = 0; k < coords; k++)
                 Two(t, I_MUL, r + k, a.S[k], v);
@@ -1074,13 +1279,13 @@ static void Translate(TR *t, U32 At)
                     One(t, a.S[k].Neg || a.S[k].Abs ? I_ABSNEG : I_MOV, r + k, a.S[k]);
             }
         }
-        if (how == 2)
+        if (how >= 2)
             v = InReg(t, a.S[3]);
-        i = Put(t, how == 2 ? I_SAMB : I_SAM, d.T[0]);
+        i = Put(t, how == 2 ? I_SAMB : how == 3 ? I_SAML : I_SAM, d.T[0]);
         i->Mask = 15;
-        i->N = (unsigned char)(how == 2 ? 2 : 1);
+        i->N = (unsigned char)(how >= 2 ? 2 : 1);
         i->S[0] = Reg(r);
-        if (how == 2)
+        if (how >= 2)
             i->S[1] = v;
         i->Three = coords == 3;
         i->Samp = (unsigned char)n;
@@ -1160,8 +1365,10 @@ static void Translate(TR *t, U32 At)
     Zero(&a, sizeof(a));
     Zero(&b, sizeof(b));
     Zero(&c, sizeof(c));
+    t->KeepRaw = op == 6;
     if (g_Sources[op] > 1)
         a = Source(t, &at, need);
+    t->KeepRaw = 0;
     if (g_Sources[op] > 2)
         b = Source(t, &at, need);
     if (g_Sources[op] > 3)
@@ -1172,16 +1379,23 @@ static void Translate(TR *t, U32 At)
         return;
     switch (op) {
     case 6:                             /* rcp */
-        Spread(t, &d, Tmp1(t, I_RCP, a.S[0]));
+        v = a.S[0];
+        if (v.File != F_REG || t->Raw[v.Num] != 1)
+            v = Tmp2(t, I_ADD, v, Num(t, TINY_NUM));
+        Spread(t, &d, Tmp1(t, I_RCP, v));
         break;
     case 7:                             /* rsq, of the absolute value */
-        Spread(t, &d, Tmp1(t, I_RSQ, Abs(a.S[0])));
+        v = Tmp1(t, I_RSQ, Abs(a.S[0]));
+        raw = d.Sat || TYPE(t->T[At + 1]) != R_TEMP ? 0 : t->Cond ? 2 : 1;
+        Spread(t, &d, raw || d.Sat ? v : Finite(t, v));
         break;
     case 14: case 78:                   /* exp */
-        Spread(t, &d, Tmp1(t, I_EXP2, a.S[0]));
+        v = Tmp1(t, I_EXP2, a.S[0]);
+        Spread(t, &d, d.Sat ? v : Finite(t, v));
         break;
     case 15: case 79:                   /* log, of the absolute value */
-        Spread(t, &d, Tmp1(t, I_LOG2, Abs(a.S[0])));
+        v = Tmp1(t, I_LOG2, Abs(a.S[0]));
+        Spread(t, &d, d.Sat ? v : Tmp2(t, I_MAX, v, Num(t, -HUGE_NUM)));
         break;
     case 8:
         Spread(t, &d, Dot(t, &a, &b, 3));
@@ -1195,10 +1409,10 @@ static void Translate(TR *t, U32 At)
         Spread(t, &d, Tmp2(t, I_ADD, v, c.S[0]));
         break;
     case 32:                            /* pow, of the absolute value */
-        Spread(t, &d, Power(t, Abs(a.S[0]), b.S[0]));
+        Spread(t, &d, Power(t, Abs(a.S[0]), b.S[0], Above0(t, t->T[end - 1])));
         break;
     case 36:                            /* nrm */
-        v = Tmp1(t, I_RSQ, Dot(t, &a, &a, 3));
+        v = Finite(t, Tmp1(t, I_RSQ, Dot(t, &a, &a, 3)));
         for (k = 0; k < 4; k++) {
             if (d.Mask >> k & 1)
                 Two(t, I_MUL, d.T[k], a.S[k], v);
@@ -1225,7 +1439,7 @@ static void Translate(TR *t, U32 At)
         if (d.Mask & 4) {
             e = Tmp2(t, I_MIN, a.S[3], Num(t, 127.9961f));
             e = Tmp2(t, I_MAX, e, Num(t, -127.9961f));
-            e = Power(t, y, e);
+            e = Finite(t, Power(t, y, e, 1));   /* only taken for y above 0 */
             v = Reg(Some(t, 1));
             Sel(t, v.Num, Cmp(t, C_GT, y, Zero0()), e, Num(t, 0.0f));
             Sel(t, d.T[2], Cmp(t, C_GT, a.S[0], Zero0()), v, Num(t, 0.0f));
@@ -1317,6 +1531,10 @@ static void Translate(TR *t, U32 At)
         break;
     }
     Done(t, &d);
+    for (k = 0; k < 4 && raw; k++) {
+        if (d.Mask >> k & 1)
+            t->Raw[d.Base + k] = (unsigned char)raw;
+    }
 }
 
 /* ---- making it shorter: straight on, without jumps, so every number has one last writer at every place ---- */
@@ -2000,7 +2218,7 @@ static void Shorten(TR *t)
             t->I[n].Last = 0;
             k = n;
         }
-        if (KIND(t->I[n].Op) == 5)
+        if (KIND(t->I[n].Op) == 5 && !ALONE(t->I[n].Op))
             t->P->Samplers |= 1u << t->I[n].Samp;
     }
     if (k < t->N)
@@ -2189,36 +2407,88 @@ static unsigned char Final(U32 Num)     /* after Pack */
     return (unsigned char)(Num == NOWHERE ? SH_NONE : Num);
 }
 
-int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
+/* pixel programs before model 3: the chip has no fog of its own, so it is mixed in at the end */
+static void MixFog(TR *t)
+{
+    const U32 c = t->Out[0];
+    SRC f, d;
+    U32 k;
+
+    if (c == NOWHERE)
+        return;
+    t->Scratch = 0;
+    if (t->Fog == SH_FOG_CORNER) {
+        f = Reg(Some(t, 1));
+        Two(t, I_MAX, f.Num, Reg(t->FogIn), Reg(t->FogIn))->Sat = 1;
+    } else {
+        d = Reg(t->FogIn + 3);
+        if (!(t->Fog & SH_FOG_W))
+            d = Tmp2(t, I_MUL, Reg(t->FogIn + 2), Tmp1(t, I_RCP, d));
+        f = Reg(Some(t, 1));
+        if ((t->Fog & SH_FOG_KIND) == SH_FOG_LINEAR) {
+            Mad(t, f.Num, d, Own(t, SH_FOG_NUM, 0), Own(t, SH_FOG_NUM, 1))->Sat = 1;
+        } else {                        /* 2 to the power of -(d * n), or of -(d * n)^2 */
+            d = Tmp2(t, I_MUL, d, Own(t, SH_FOG_NUM, 0));
+            if ((t->Fog & SH_FOG_KIND) == SH_FOG_EXP2)
+                d = Tmp2(t, I_MUL, d, d);
+            d = Tmp1(t, I_EXP2, Tmp1(t, I_ABSNEG, Neg(d)));
+            Two(t, I_MAX, f.Num, d, d)->Sat = 1;
+        }
+    }
+    for (k = 0; k < 3; k++) {
+        const SRC own = Own(t, SH_FOG_COLOR, k);
+        const U32 v = Some(t, 1);
+
+        Two(t, I_MAX, v, Reg(c + k), Reg(c + k))->Sat = 1;
+        Mad(t, c + k, Tmp2(t, I_ADD, Reg(v), Neg(own)), f, own);
+    }
+}
+
+int ShTranslate(const unsigned int *Tokens, unsigned int Words, const SH_STATE *State, SH_PROGRAM *Out)
 {
     static TR work;                     /* big; callers take turns */
+    static U32 newer[6000];
     TR *t = &work;
-    U32 at, k, top, deep = 0;
+    U32 at, k, top, deep = 0, other;
 
     Zero(t, sizeof(*t));
     Zero(Out, sizeof(*Out));
     t->T = Tokens;
     t->Words = Words;
     t->P = Out;
-    if (Words < 2 || ((Tokens[0] & 0xFFFFFF00u) != 0xFFFE0200u && (Tokens[0] & 0xFFFFFF00u) != 0xFFFF0200u))
+    if (Words >= 2 && ((Tokens[0] & 0xFFFFFF00u) == 0xFFFE0100u || (Tokens[0] & 0xFFFFFF00u) == 0xFFFF0100u)) {
+        const int e = ShUpgrade(Tokens, Words, State, newer, sizeof(newer) / sizeof(newer[0]), &Words);
+
+        if (e != SH_OK)
+            return e;
+        t->T = Tokens = newer;
+        t->Words = Words;
+    }
+    if (Words < 2 || ((Tokens[0] & 0xFFFEFF00u) != 0xFFFE0200u && (Tokens[0] & 0xFFFEFFFFu) != 0xFFFE0300u))
         return SH_BAD;
     t->Pixel = Tokens[0] >> 16 == 0xFFFF;
+    t->New = (Tokens[0] & 0xFF00) == 0x300;
+    t->State = State;
     for (k = 0; k < 32; k++)
         t->Temp[k] = NOWHERE;
     for (k = 0; k < 16; k++)
-        t->In[k] = t->Out[k] = NOWHERE;
+        t->In[k] = t->Out[k] = t->OutKey[k] = NOWHERE;
     for (k = 0; k < 8; k++)
         t->Tex[k] = NOWHERE;
     for (k = 0; k < LEVELS; k++)
         t->Level[k] = NOWHERE;
     for (k = 0; k < 256; k++)
         t->Where[k] = 0xFFFF;
-    for (k = 0; k < SH_LINKS; k++)
+    for (k = 0; k < SH_LINKS; k++) {
         Out->Link[k] = SH_NONE;
+        Out->Key[k] = (unsigned char)(t->New ? 0 : k < 8 ? SH_KEY(5, k) : k < 10 ? SH_KEY(10, k - 8) : SH_KEY(11, 0));       /* texture coordinates, colours, fog */
+    }
+    Out->Key[SH_LINK_PLACE] = SH_KEY_PLACE;
     for (k = 0; k < 4; k++)
         Out->Color[k] = SH_NONE;
     Out->Position = Out->PointSize = Out->Depth = SH_NONE;
-    t->Addr = t->Pred = t->Act = NOWHERE;
+    t->Addr = t->Pred = t->Act = t->FogIn = t->Spot = NOWHERE;
+    t->Fog = State && t->Pixel && !t->New ? State->Fog : SH_FOG_NONE;
     Declare(t);
     if (t->Err)
         return t->Err;
@@ -2239,6 +2509,8 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
 
         if (op == 0xFFFE || op == 81 || op == 31 || op == 47 || op == 48)
             continue;
+        if ((op == 27 || op == 38) && len != 0 && INDEX(Tokens[at + len]) < 16 && !t->DefdI[INDEX(Tokens[at + len])])
+            Out->Ints |= 1u << INDEX(Tokens[at + len]);
         if (op == 27 || op == 38 || op == 40 || op == 41) {     /* one group for each level of if and loop */
             if (deep >= LEVELS) {
                 Fail(t, SH_BIG);
@@ -2258,8 +2530,21 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
                 (void)Group(t, &t->Temp[n]);
             if (TYPE(s) == R_PRED && n == 0)
                 (void)Group(t, &t->Pred);
+            if (TYPE(s) == R_MISC && n == 0)
+                (void)Group(t, &t->Spot);
+            if (TYPE(s) == R_MISC && n == 1)
+                Out->Faces = 1;
             if (k != at + 1 || op == 65)
                 continue;
+            if (t->New && !t->Pixel) {  /* o#; all of them if one is chosen by an index */
+                for (other = 0; other < 12 && TYPE(s) == R_TEXOUT; other++) {
+                    if (other == n || ((s >> 13 & 1) && t->OutKey[other] != NOWHERE))
+                        (void)Group(t, &t->Out[other]);
+                }
+                if (TYPE(s) == R_ADDR && n == 0)
+                    (void)Group(t, &t->Addr);
+                continue;
+            }
             if (!t->Pixel && TYPE(s) == R_RAST && n < 3)
                 (void)Group(t, &t->Out[n]);
             if (!t->Pixel && TYPE(s) == R_ATTR && n < 2)
@@ -2275,6 +2560,8 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
         }
     }
     t->ScratchBase = t->Next;
+    if (t->Spot != NOWHERE)
+        Find(t);
     for (at = 1; Tokens[at] != 0xFFFF && !t->Err;) {
         const U32 on = Flow(t, at);
 
@@ -2284,6 +2571,14 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
     }
     if (t->Deep != 0)
         Fail(t, SH_BAD);
+    if (t->Fog)
+        MixFog(t);
+    for (k = 4; k < 6 && !t->Pixel && !t->New; k++) {   /* colours reach the pixels only as 0..1; fog is limited there (MixFog) */
+        if (t->Out[k] != NOWHERE) {
+            for (at = 0; at < 4; at++)
+                Two(t, I_MAX, t->Out[k] + at, Reg(t->Out[k] + at), Reg(t->Out[k] + at))->Sat = 1;
+        }
+    }
     if (t->Err)
         return t->Err;
     Put(t, I_END, SH_NONE)->N = 0;
@@ -2294,6 +2589,18 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
         for (k = 0; k < 4; k++)
             Out->Color[k] = Final(t->Out[k]);
         Out->Depth = Final(t->Out[4]);
+    } else if (t->New) {
+        for (k = 0, top = 0; k < 12; k++) {
+            if (t->OutKey[k] == SH_KEY(0, 0)) {
+                Out->Position = Final(t->Out[k]);
+            } else if (t->OutKey[k] == SH_KEY(4, 0)) {
+                Out->PointSize = Final(t->Out[k]);
+            } else if (t->OutKey[k] != NOWHERE && top < SH_LINK_PLACE) {
+                Out->Key[top] = (unsigned char)t->OutKey[k];
+                Out->Link[top++] = Final(t->Out[k]);
+            }
+        }
+        Out->Link[SH_LINK_PLACE] = Out->Position;
     } else {
         Out->Position = Final(t->Out[0]);
         Out->PointSize = Final(t->Out[2]);
@@ -2302,6 +2609,7 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
         for (k = 0; k < 2; k++)
             Out->Link[SH_LINK_COL(k)] = Final(t->Out[4 + k]);
         Out->Link[SH_LINK_FOG] = Final(t->Out[1]);
+        Out->Link[SH_LINK_PLACE] = Out->Position;
     }
     Finish(t);
     /* results and inputs count as used registers too */

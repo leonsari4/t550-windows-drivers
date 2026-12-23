@@ -7,6 +7,7 @@
 typedef struct _UM_ADAPTER {
     HANDLE Runtime;
     UINT   Level;                       /* highest feature level that may be offered: 0x9100 or 0x9300 */
+    BOOL   Old;                         /* Direct3D 9 itself asks (or an older one), not the level 9 layer of Direct3D 11 */
 } UM_ADAPTER;
 
 typedef struct _UM_SURFACE {            /* one picture: a mip level or a side of a cube */
@@ -27,6 +28,8 @@ typedef struct _UM_RESOURCE {
     UCHAR        *Map;                  /* where, while it is */
     BOOL          Far;                  /* the processor cannot reach it (shared): the chip copies it to Near and back */
     BOOL          Changed;              /* Near has to go back */
+    BOOL          Auto;                 /* Direct3D 9 knows only the largest level, the others are made here (AUTOGENMIPMAP) */
+    BOOL          Stale;                /* ... and have to be made before the texture is read */
     struct _UM_RESOURCE *Near;
     UM_SURFACE    Surf[1];
 } UM_RESOURCE;
@@ -37,7 +40,9 @@ typedef struct _UM_SHADER {             /* a translated program (sm2.h without t
     UINT               Words, Consts;
     UCHAR              Position, PointSize, Kills;
     UCHAR              Color[4];        /* one for each picture */
-    UCHAR              Link[SH_LINKS], LinkMask[SH_LINKS];
+    UCHAR              Link[SH_LINKS], LinkMask[SH_LINKS], Key[SH_LINKS];
+    UCHAR              Faces;
+    UINT               Ints;
     UINT               Samplers;
     UCHAR              SamplerKind[16];
     UINT               Inputs;
@@ -45,12 +50,19 @@ typedef struct _UM_SHADER {             /* a translated program (sm2.h without t
     struct { USHORT From; UINT Num[4]; } *Const;
     unsigned long long *Code;
     SH_PLACE           Place;           /* vertex program: how the processor works out the position */
-    UINT              *Tokens;          /* the program as it came, for that */
+    UINT              *Tokens;          /* the program as it came, for that and for its variants */
+    UINT               Bytes, Model;    /* of Tokens; shader model 1, 2, 3 */
+    BOOL               Own;             /* reads constants that this driver fills in (SH_OWN_CONSTS) */
+    SH_STATE           State;           /* what it was translated for */
+    struct _UM_SHADER *Next;            /* the same for another state */
+    UINT               Route;           /* made by Direct: which coordinates go to which texture */
+    BOOL               Told;            /* a long one, already in the report (T550_LONG) */
     /* where it is in the buffer that is being filled, if Buffer says so */
     UINT               Buffer, Item, ConstBuffer, ConstItem, ConstSerial;
 } UM_SHADER;
 
 typedef struct _UM_DECL {               /* where the corners' values are */
+    UM_SHADER         *Direct;          /* programs for corners that lie on the screen already (POSITIONT), one for each Route */
     UINT               Count;
     D3DDDIVERTEXELEMENT E[1];
 } UM_DECL;
@@ -63,6 +75,7 @@ typedef struct _UM_STREAM {
 
 typedef struct _UM_DEVICE {
     HANDLE                    Runtime, Context;
+    BOOL                      Old;              /* as in UM_ADAPTER */
     D3DDDI_DEVICECALLBACKS    Cb;
     /* the buffer being filled */
     UCHAR                    *Cmd;
@@ -80,6 +93,8 @@ typedef struct _UM_DEVICE {
     UINT                      OtherSub[T550_TARGETS - 1];
     D3DDDIARG_VIEWPORTINFO    View;
     FLOAT                     MinZ, MaxZ;
+    BOOL                      Wide;             /* a perspective projection: fog goes by the distance (w) */
+    FLOAT                     Plane[T550_PLANES][4];
     RECT                      Scissor;
     UINT                      Rs[256];          /* D3DDDIRS_* */
     UINT                      Tss[16][36];      /* D3DDDITSS_* */
@@ -92,6 +107,10 @@ typedef struct _UM_DEVICE {
     UINT                      IndexBytes;
     FLOAT                     Vc[256][4], Pc[256][4];
     BOOL                      Vb[16], Pb[16];           /* on/off constants */
+    INT                       Vi[16][4], Pi[16][4];     /* whole-number constants */
+    BOOL                      Back;                     /* the back sides of the triangles are being drawn */
+    FLOAT                     Dc[2][4];                 /* constants of the programs made by Direct */
+    UINT                      DcSerial;
     UINT                      VcSerial, PcSerial;       /* count up with every change */
     UINT                      Freq[16];                 /* of each stream: D3DSTREAMSOURCE_* */
     UINT                      Instance;                 /* the copy that is being drawn */
@@ -115,7 +134,10 @@ PVOID   UmJob(UM_DEVICE *D, UINT Kind, UINT Bytes);
 UINT    UmListed(UM_DEVICE *D, const UM_RESOURCE *R, BOOL Write);
 VOID    UmTell(UM_DEVICE *D);           /* numbers for the report */
 VOID    UmTellBad(UM_DEVICE *D, const UINT *Code, UINT Words, UINT Error);     /* a program that could not be translated */
+HRESULT UmLevels(UM_DEVICE *D, UM_RESOURCE *R);        /* makes the smaller levels of a texture */
+VOID    UmEscape(UM_DEVICE *D, PVOID Data, UINT Bytes);  /* something for the report, to the kernel part */
 UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube);
+HRESULT UmSlow(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From);     /* like UmQuad, by the processor */
 #ifdef UM_TRACE
 VOID    UmTrace(PCSTR Format, ...);
 #define Trace UmTrace

@@ -127,6 +127,7 @@
 #define IDC_FULLSW      190     /* its GPU mode on / off */
 #define IDC_CUBE        191     /* 3D test: a turning cube, as an ARM64 program */
 #define IDC_CUBE32      192     /* the same as a normal PC program (x86) */
+#define IDC_CUBE9       193     /* ... and with Direct3D 9, like old games */
 #define IDC_BTNRESET    131
 #define IDC_HOLDMS      132
 #define IDC_LONGMS      133
@@ -235,6 +236,7 @@ static int    g_HistN, g_HistHead;
 static char    g_Report[NDRV * T550_STATUS_MAX + 8192];
 static wchar_t g_ReportW[NDRV * T550_STATUS_MAX + 8192];
 static size_t  g_RepLen;
+static BOOL    g_Testing;       /* the 3D tests run and add to the report */
 
 /* ------------------------------------------------------------------ */
 /* window state                                                       */
@@ -254,7 +256,7 @@ enum { C_CPU, C_BATT, C_USB, C_ROT, C_TOUCH, C_SYS, C_DRV, NCARD };
 static RECT g_CardRc[NCARD];
 
 static HWND g_Mode, g_MaxKhz, g_Bright, g_ScreenOff, g_Cover, g_PowerLock, g_Otg, g_Charge, g_Mount, g_BtnList[T550_BTN_COUNT], g_BtnHold, g_BtnLong, g_BtnReset, g_BtnNote, g_DispNow, g_DispSw, g_FullNow, g_FullSw,
-            g_Readme, g_GpuTest, g_Cube, g_Cube32, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset, g_MemFast, g_MemKhz;
+            g_Readme, g_GpuTest, g_Cube, g_Cube32, g_Cube9, g_Fixed, g_OcOn, g_OcKhz, g_OcUv, g_OcKhzVal, g_OcUvVal, g_OcWarn, g_UsbFs, g_GpuOc, g_GpuMode, g_SpeedNow, g_SdTest, g_CpuReset, g_GpuReset, g_MemFast, g_MemKhz;
 static char g_SdResult[256];         /* last SD card measurement, for the report */
 #define NLBL 22     /* 12..19 = the buttons, 20 and 21 = the hold times */
 static HWND g_Lbl[NLBL];
@@ -1746,6 +1748,40 @@ static void ApBadPrograms(void)
     }
 }
 
+/* the desktop's long pixel programs (blur), word by word with their numbers: to make them faster */
+static void ApLongPrograms(void)
+{
+    static T550_LONG l[T550_LONGS];
+    DWORD            size = sizeof(l), i, k, n;
+
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\Live", L"GpuLongProgram", RRF_RT_REG_BINARY, NULL, l, &size) != ERROR_SUCCESS || size != sizeof(l)) {
+        return;
+    }
+    for (i = 0; i < T550_LONGS; i++) {
+        if (l[i].Magic != T550_LONG_MAGIC) {
+            continue;
+        }
+        l[i].Name[sizeof(l[i].Name) - 1] = 0;
+        Ap("GPU long program: %s: %u instructions, %u words, drawn on %ux%u format %u blending %x, part %ux%u; textures", l[i].Name, l[i].Chip, l[i].Words, l[i].Target[0], l[i].Target[1],
+           l[i].Target[2], l[i].Target[3], l[i].Target[4], l[i].Target[5]);
+        for (k = 0; k < ARRAYSIZE(l[i].Tex) && l[i].Tex[k].Width != 0; k++) {
+            Ap(" %ux%u format %u levels %u address %x filter %x srgb %u;", l[i].Tex[k].Width, l[i].Tex[k].Height, l[i].Tex[k].Format, l[i].Tex[k].Levels, l[i].Tex[k].Address, l[i].Tex[k].Filter,
+               l[i].Tex[k].Linear);
+        }
+        Ap(" numbers");
+        for (n = ARRAYSIZE(l[i].Const); n > 0 && (l[i].Const[n - 1][0] | l[i].Const[n - 1][1] | l[i].Const[n - 1][2] | l[i].Const[n - 1][3]) == 0; n--) {
+        }
+        for (k = 0; k < n; k++) {
+            Ap(" %x %x %x %x,", l[i].Const[k][0], l[i].Const[k][1], l[i].Const[k][2], l[i].Const[k][3]);
+        }
+        Ap(" text:");
+        for (k = 0; k < min(l[i].Words, T550_LONG_WORDS); k++) {
+            Ap(" %x", l[i].Token[k]);
+        }
+        Ap("\r\n");
+    }
+}
+
 /* the GPU mode: this start, and the last start with it (also after a start with a black picture) */
 static void ApGpuMode(void)
 {
@@ -1753,7 +1789,7 @@ static void ApGpuMode(void)
                                    L"FullPreempts", L"FullResets", L"FullPagedKB", L"GpuOn", L"GpuWhy", L"GpuWhyValue",
                                    L"GpuVersion", L"GpuOps", L"CpuOps", L"GpuBatches", L"GpuMs", L"GpuLongestUs", L"GpuIrqs",
                                    L"GpuIrqErrors", L"GpuShows", L"GpuLongestShowUs", L"GpuShowMs", L"JobMs", L"JobLongestUs", L"CpuMs", L"CpuFills",
-                                   L"CpuCopies", L"CpuKB", L"Gap20", L"Gap37", L"Gap54", L"Gap100", L"Gap500", L"Directs", L"BeatsLate", L"FlipTimes", L"FlipMs", L"Job4", L"Job8", L"Job12", L"Job17", L"JobMore", L"GpuMHz", L"FastTimes", L"FastBad", L"FastWhy", L"GpuDegC", L"MPixels", L"PsWork",
+                                   L"CpuCopies", L"CpuKB", L"Gap20", L"Gap37", L"Gap54", L"Gap100", L"Gap500", L"Directs", L"BeatsLate", L"LeadUs", L"LeadSpread", L"LeadFixed", L"FlipTimes", L"FlipMs", L"Job4", L"Job8", L"Job12", L"Job17", L"JobMore", L"GpuMHz", L"FastTimes", L"FastBad", L"FastWhy", L"GpuDegC", L"MPixels", L"PsWork",
                                    L"LateTimes", L"LateMs", L"LateAskMs", L"LateDrawMs", L"HasTiles", L"HasDepth", L"TileRuns", L"TileBlend", L"TileJobs", L"Tiles", L"TileMs", L"TileLongestUs",
                                    L"TileSavedMs", L"TileKinds", L"TileHangs", L"CostTimes", L"CostOpaque", L"CostBlend", L"CostLayer", L"CostTile", L"CostJob", L"CostLoad", L"Unloaded"};
     static const wchar_t *more[] = {L"Boot", L"Seconds", L"Status", L"Active", L"Visible", L"Rotation", L"FlipOn", L"FlipWhy",
@@ -1775,6 +1811,7 @@ static void ApGpuMode(void)
         }
         Ap("\r\n");
         ApBadPrograms();
+        ApLongPrograms();
     }
     if (LastGet(L"Boot") != 0) {
         ApDrawing("last", HKEY_LOCAL_MACHINE, T550_DISP_REG L"\\" T550_DISP_LAST);
@@ -2074,7 +2111,7 @@ static void CopyReport(void)
 }
 
 /* the 3D test for three seconds: what does Direct3D give this kind of program, and how fast is it? */
-static void Ap3DTest(const wchar_t *Exe, const char *What)
+static void Ap3DTest(const wchar_t *Exe, const wchar_t *How, const char *What)
 {
     wchar_t             dir[MAX_PATH], log[MAX_PATH + 32], cmd[3 * MAX_PATH], *slash;
     char                b[400];
@@ -2083,14 +2120,15 @@ static void Ap3DTest(const wchar_t *Exe, const char *What)
     HANDLE              f;
     DWORD               n = GetModuleFileNameW(NULL, dir, MAX_PATH), got = 0, code = 0;
     ULONGLONG           end;
+    static int          round;
 
     if (n == 0 || n >= MAX_PATH || (slash = wcsrchr(dir, L'\\')) == NULL || GetTempPathW(MAX_PATH, log) == 0) {
         return;
     }
     *slash = 0;
-    wcscat_s(log, ARRAYSIZE(log), L"t550cube.txt");
+    swprintf(log + wcslen(log), 32, L"t550cube%d.txt", ++round);      /* each its own: a file that a virus scanner still looks at cannot be made again */
     (void)DeleteFileW(log);
-    swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\\%s\" /test 3 %s", dir, Exe, log);
+    swprintf(cmd, ARRAYSIZE(cmd), L"\"%s\\%s\" %s/test 3 %s", dir, Exe, How, log);
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
     if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
@@ -2128,7 +2166,7 @@ static void Ap3DTest(const wchar_t *Exe, const char *What)
         got--;
     }
     b[got] = 0;
-    Ap("3D test %s: %s%s", What, got ? b : code == 0x7550DEAD ? "did not end" : "no result", code != 0 ? "" : "\r\n");
+    Ap("3D test %s: %s%s", What, got ? b : code == 0x7550DEAD ? "did not end" : code == 4 ? "the window was closed" : code == 2 ? "its result could not be written" : "no result", code != 0 ? "" : "\r\n");
     if (code != 0) {
         Ap(", exit code %08lx\r\n", code);
     }
@@ -2146,9 +2184,12 @@ static void SaveReport(void)
     if (DispGet(L"FullOn", TRUE)) {     /* after everything else, so that the numbers above are the desktop's */
         HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
 
+        g_Testing = TRUE;
         EnableWindow(g_Wnd, FALSE);
-        Ap3DTest(L"t550cube.exe", "(ARM64)    ");
-        Ap3DTest(L"t550cube32.exe", "(PC program)");
+        Ap3DTest(L"t550cube.exe", L"", "(ARM64)     ");
+        Ap3DTest(L"t550cube32.exe", L"", "(PC program)");
+        Ap3DTest(L"t550cube32.exe", L"/9 ", "(old game)  ");
+        g_Testing = FALSE;
         EnableWindow(g_Wnd, TRUE);
         SetForegroundWindow(g_Wnd);
         SetCursor(old);
@@ -2946,6 +2987,7 @@ static void CreateSettings(HWND P)
     g_FullSw = Ctl(P, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, IDC_FULLSW);
     g_Cube = Ctl(P, L"BUTTON", L"3D test", BS_PUSHBUTTON | WS_TABSTOP, IDC_CUBE);
     g_Cube32 = Ctl(P, L"BUTTON", L"3D test as a PC program (x86)", BS_PUSHBUTTON | WS_TABSTOP, IDC_CUBE32);
+    g_Cube9 = Ctl(P, L"BUTTON", L"3D test like an old game (Direct3D 9, x86)", BS_PUSHBUTTON | WS_TABSTOP, IDC_CUBE9);
     g_Charge = Combo(P, IDC_CHARGE, g_ChargeNames, ARRAYSIZE(g_ChargeNames));
     g_Otg = Ctl(P, L"BUTTON", L"Power USB devices automatically when an OTG adapter is plugged in",
                 BS_AUTOCHECKBOX | WS_TABSTOP, IDC_OTG);
@@ -3161,6 +3203,8 @@ static void LayoutSettings(void)
     dw = Place(dw, g_Cube, cx + pad, y, S(130), ctlH);
     dw = Place(dw, g_Cube32, cx + pad + S(142), y, S(258), ctlH);
     y += rowH;
+    dw = Place(dw, g_Cube9, cx + pad, y, min(cardW - 2 * pad, S(400)), ctlH);
+    y += rowH;
     dw = Place(dw, g_Lbl[10], cx + pad, y, lblW, ctlH);
     dw = Place(dw, g_GpuMode, ctlX, y, ctlW, S(200));
     y += rowH;
@@ -3367,7 +3411,7 @@ static void LoadSettings(void)
 }
 
 /* opens a file that the installer has put next to this app */
-static void OpenNext(const wchar_t *Name, const wchar_t *Missing)
+static void OpenNext(const wchar_t *Name, const wchar_t *With, const wchar_t *Missing)
 {
     wchar_t path[MAX_PATH + 32], *slash;
     DWORD   n = GetModuleFileNameW(NULL, path, MAX_PATH);
@@ -3376,7 +3420,7 @@ static void OpenNext(const wchar_t *Name, const wchar_t *Missing)
         return;
     }
     wcscpy_s(slash + 1, ARRAYSIZE(path) - (size_t)(slash + 1 - path), Name);
-    if ((INT_PTR)ShellExecuteW(g_Wnd, L"open", path, NULL, NULL, SW_SHOWNORMAL) <= 32) {
+    if ((INT_PTR)ShellExecuteW(g_Wnd, L"open", path, With, NULL, SW_SHOWNORMAL) <= 32) {
         MessageBoxW(g_Wnd, Missing, L"T550 Drivers", MB_ICONWARNING);
     }
 }
@@ -4136,10 +4180,13 @@ static void OnCommand(int Id, int Code)
         SwitchFull();
         break;
     case IDC_CUBE:
-        OpenNext(L"t550cube.exe", L"The 3D test was not found next to this app.");
+        OpenNext(L"t550cube.exe", NULL, L"The 3D test was not found next to this app.");
         break;
     case IDC_CUBE32:
-        OpenNext(L"t550cube32.exe", L"The 3D test was not found next to this app.");
+        OpenNext(L"t550cube32.exe", NULL, L"The 3D test was not found next to this app.");
+        break;
+    case IDC_CUBE9:
+        OpenNext(L"t550cube32.exe", L"/9", L"The 3D test was not found next to this app.");
         break;
     case IDC_OTG:
         (void)SetValue(&GUID_T550_BATT, T550_KEY_BATT_OTG, SendMessageW(g_Otg, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -4179,7 +4226,7 @@ static void OnCommand(int Id, int Code)
         MeasureSd();
         break;
     case IDC_README:
-        OpenNext(L"README-T550-Drivers.txt", L"The README was not found next to this app.");
+        OpenNext(L"README-T550-Drivers.txt", NULL, L"The README was not found next to this app.");
         break;
     case IDC_COPY:
         PollDrivers();
@@ -4454,7 +4501,7 @@ static LRESULT CALLBACK MainProc(HWND W, UINT Msg, WPARAM Wp, LPARAM Lp)
     }
 
     case WM_TIMER:
-        if (Wp == IDT_REFRESH) {
+        if (Wp == IDT_REFRESH && !g_Testing) {      /* it would write the report anew, without the tests' results */
             RefreshAll(FALSE);
         }
         return 0;

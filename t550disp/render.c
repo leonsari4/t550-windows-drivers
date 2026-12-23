@@ -22,6 +22,7 @@
 #include "adreno.h"
 #include "draw.h"
 #include "trial.h"
+#include "../common/t550sig.h"
 #ifdef T550_SIM
 #include "sim.h"
 #endif
@@ -43,6 +44,7 @@
 #define CHUNK           0x10000         /* most bytes per paging order: 16 pages */
 #define VSYNC_100NS     166667
 #define EARLY_US        300             /* the beat looks this much before the next refresh is expected */
+#define TELL_US         150             /* Windows hears of a refresh so long after the display unit has taken the picture over */
 
 /* ---- the first and the last calls from Windows, for the search of faults (registry Live\Trace) ---- */
 
@@ -240,6 +242,10 @@ typedef struct _RENDER {
     /* pictures that came too late, 25 to 150 ms after the one before: what was it that took so long? */
     volatile LONGLONG DrawAsked, DrawDone;      /* the last job that drew something: given by Windows, done */
     ULONGLONG        CameUs, LateUs, LateAskUs, LateDrawUs;     /* LateUs = until Windows gave the job + drawing + the rest */
+    PCALLBACK_OBJECT BeatCb, BoostCb;   /* signals for t550touch and t550plat (t550sig.h) */
+    volatile LONG64  AskedUs;           /* when a picture's address was written into the display unit's registers */
+    LONG64           JudgedUs;
+    ULONG            TellEarly, LeadFixed;      /* told too early in a row; how often LeadUs was corrected */
     ULONG            LateTimes;
     ULONGLONG        KPixels, PsWork;   /* all jobs: 1024 pixels, and the same times the pixel program's length */
     BOOLEAN          MayFast;           /* t550plat has not taken its voltage back since the last question; ChipLock */
@@ -248,6 +254,7 @@ typedef struct _RENDER {
     LONG             DegC;
     T550_STAT        Stat[T550_STATS];  /* Spin protects it */
     T550_BAD         Untranslated[T550_BADS];   /* the same; written once */
+    T550_LONG        Long[T550_LONGS];  /* the same */
     ULONG            Items, Uploaded, WordCount, LastTarget;
     BOOLEAN          Broken;            /* a program or numbers of this job are missing: nothing more of it is drawn */
     ULONG            Borders, Border[DRAW_BORDER_BYTES / 4];    /* tables of colours around textures in this job; the last one */
@@ -1160,6 +1167,8 @@ static VOID CountShow(RENDER *R)
     if (R->LastShow != 0 && gap < 500000)
         R->Gap[gap < 20000 ? 0 : gap < 37000 ? 1 : gap < 54000 ? 2 : gap < 100000 ? 3 : 4]++;
     R->LastShow = now;
+    if (R->BoostCb)
+        ExNotifyCallback(R->BoostCb, (PVOID)(ULONG_PTR)T550_BOOST_PICTURE, NULL);
 }
 
 /* the primary -> the hidden buffer -> the screen; FALSE = the chip is out of use */
@@ -1248,6 +1257,10 @@ static VOID FullReport(RENDER *R, HANDLE k)
         if (R->Untranslated[0].Magic != 0 || R->Untranslated[1].Magic != 0) {
             RtlInitUnicodeString(&v, L"GpuBadProgram");
             (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, R->Untranslated, sizeof(R->Untranslated));
+        }
+        if (R->Long[0].Magic != 0) {
+            RtlInitUnicodeString(&v, L"GpuLongProgram");
+            (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, R->Long, sizeof(R->Long));
         }
         RtlInitUnicodeString(&v, L"GpuFormats");
         (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->FormatTrial, sizeof(R->FormatTrial));
@@ -1354,8 +1367,12 @@ static VOID SaveLast(SCREEN *s, NTSTATUS Status, ULONG Seconds)
     RegPut(k, L"FlipOn", s->Flip.On);
     RegPut(k, L"FlipWhy", s->Flip.Why);
     RegPut(k, L"Flips", s->Flip.Flips);
-    if (s->Render)
+    RegPut(k, L"LeadUs", s->Flip.LeadUs);
+    RegPut(k, L"LeadSpread", s->Flip.LeadSpread);
+    if (s->Render) {
+        RegPut(k, L"LeadFixed", s->Render->LeadFixed);
         FullReport(s->Render, k);
+    }
     (VOID)ZwFlushKey(k);
     ZwClose(k);
 }
@@ -1509,31 +1526,44 @@ static VOID ShowNew(SCREEN *s)
  * Once per refresh of the panel: the shown picture goes there, then Windows gets its beat. The display unit counts its
  * refreshes; without that (emulator, screen off) a timer gives 60 beats a second.
  */
+/* sleeps until When; FALSE = the driver stops */
+static BOOLEAN SleepUntil(RENDER *R, PEX_TIMER Timer, ULONGLONG When)
+{
+    const ULONGLONG now = TimeUs();
+    LARGE_INTEGER   t;
+    PVOID           w[2];
+
+    w[0] = &R->Quit;
+    w[1] = Timer;
+    t.QuadPart = When > now + 100 ? -(LONGLONG)(When - now) * 10 : -1000;
+    if (Timer)
+        (VOID)ExSetTimer(Timer, t.QuadPart, 0, NULL);
+    return KeWaitForMultipleObjects(Timer ? 2 : 1, w, WaitAny, Executive, KernelMode, FALSE, Timer ? NULL : &t, NULL) != STATUS_WAIT_0;
+}
+
+/*
+ * The counter tells when a refresh begins, the display unit takes the next picture over LeadUs before that. Windows hears
+ * of it right after the taking over: a picture then has the whole time until the next one, and the fingers' places
+ * (t550touch) come at the same moment, so that a dragged window has the whole time, too.
+ */
 static VOID Beat(PVOID Context)
 {
     SCREEN *s = Context;
     RENDER *R = s->Render;
     PEX_TIMER timer = ExAllocateTimer(NULL, NULL, EX_TIMER_HIGH_RESOLUTION);
-    ULONGLONG next = TimeUs() + VSYNC_100NS / 10;
-    ULONG     frame = 0;
+    ULONGLONG next = TimeUs() + VSYNC_100NS / 10, edge = 0;
+    ULONG     frame = 0, period = 0;    /* period: 1/16 us */
     BOOLEAN   counting = FALSE;
 
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 1);
     for (;;) {
-        PVOID w[2];
         LARGE_INTEGER t;
-        ULONGLONG now = TimeUs();
+        ULONGLONG now;
         ULONG shown;
-        BOOLEAN direct;
+        BOOLEAN direct, told = FALSE;
         NOTE n;
 
-        w[0] = &R->Quit;
-        w[1] = timer;
-        t.QuadPart = next > now + 100 ? -(LONGLONG)(next - now) * 10 : -1000;
-        if (timer)
-            (VOID)ExSetTimer(timer, t.QuadPart, 0, NULL);
-        if (KeWaitForMultipleObjects(timer ? 2 : 1, w, WaitAny, Executive, KernelMode, FALSE, timer ? NULL : &t, NULL) ==
-            STATUS_WAIT_0)
+        if (!SleepUntil(R, timer, next))
             break;
         LockScreen(s);
         now = TimeUs();
@@ -1558,9 +1588,22 @@ static VOID Beat(PVOID Context)
             } else if (counting && gone > 1 && gone < 1000) {
                 R->Late += gone - 1;
             }
+            if (period == 0)
+                period = s->Flip.RefreshUs * 16;
+            if (counting && gone == 1 && now - edge > 16000 && now - edge < 17500)      /* the panel's own pace, exactly */
+                period = (ULONG)((LONG)period + ((LONG)((now - edge) * 16) - (LONG)period) / 16);
+            edge = now;
             frame = s->Flip.On ? FlipFrame(&s->Flip) : 0;
             counting = s->Flip.On;
-            next = now + s->Flip.RefreshUs - EARLY_US;
+            next = now + period / 16 - EARLY_US;
+            if (s->Flip.LeadUs > EARLY_US + 100) {
+                UnlockScreen(s);
+                if (!SleepUntil(R, timer, edge + period / 16 - s->Flip.LeadUs + TELL_US))
+                    break;
+                LockScreen(s);
+                now = TimeUs();
+                told = TRUE;
+            }
         } else {
             counting = FALSE;
             next = next + VSYNC_100NS / 10 > now ? next + VSYNC_100NS / 10 : now + VSYNC_100NS / 10;
@@ -1569,6 +1612,17 @@ static VOID Beat(PVOID Context)
         shown = FlipTaken(&s->Flip);
         if (direct && s->Flip.Direct == 0)
             (VOID)InterlockedExchange(&R->Dirty, 1);    /* given up: the picture has to be copied */
+        /* one that was written in the middle between two beats says whether the moment is right; every picture once */
+        if (told && direct && s->Flip.Direct != 0 && R->AskedUs != R->JudgedUs && now - (ULONGLONG)R->AskedUs > 1500 && now - (ULONGLONG)R->AskedUs < 13000) {
+            R->JudgedUs = R->AskedUs;
+            if (shown == s->Flip.Direct) {
+                R->TellEarly = 0;
+            } else if (++R->TellEarly >= 6) {   /* written long ago and still not taken over: that happens later than measured */
+                s->Flip.LeadUs -= min(s->Flip.LeadUs, 250u);
+                R->LeadFixed++;
+                R->TellEarly = 0;
+            }
+        }
         if (shown != 0 && shown != R->LastTaken) {
             R->Directs++;
             CountShow(R);
@@ -1591,6 +1645,8 @@ static VOID Beat(PVOID Context)
             Notify(&n);
             R->Vsyncs++;
         }
+        if (R->BeatCb && s->Visible)
+            ExNotifyCallback(R->BeatCb, (PVOID)(ULONG_PTR)R->BeatUs, NULL);
     }
     if (timer)
         (VOID)ExDeleteTimer(timer, TRUE, TRUE, NULL);
@@ -1627,8 +1683,9 @@ static NTSTATUS APIENTRY RSetAddress(const HANDLE Adapter, const DXGKARG_SETVIDP
         (VOID)InterlockedExchange64(&R->Primary, SHOW(A->PrimaryAddress.QuadPart, pitch, turn) | direct);
         /* at once, so that it is on the panel with the next refresh; else the beat does it */
         if (direct && FlipQuick(&((SCREEN *)Adapter)->Flip, (ULONG)A->PrimaryAddress.QuadPart)) {
-            const ULONGLONG us = TimeUs() - (ULONGLONG)R->BeatUs;
+            const ULONGLONG at = TimeUs(), us = at - (ULONGLONG)R->BeatUs;
 
+            (VOID)InterlockedExchange64(&R->AskedUs, (LONGLONG)at);
             if (us < 100000) {
                 R->FlipUs += us;
                 R->FlipTimes++;
@@ -2509,6 +2566,25 @@ static NTSTATUS APIENTRY REscape(const HANDLE Adapter, const DXGKARG_ESCAPE *A)
     T550_STAT in;
     ULONG i, to = T550_STATS;
 
+    if (R && A->pPrivateDriverData && A->PrivateDriverDataSize == sizeof(T550_LONG)) {
+        const T550_LONG *l = A->pPrivateDriverData;
+
+        if (l->Magic != T550_LONG_MAGIC)
+            return STATUS_INVALID_PARAMETER;
+        KeAcquireInStackQueuedSpinLock(&R->Spin, &q);
+        for (to = 0; to < T550_LONGS && R->Long[to].Magic != 0 && R->Long[to].Key != l->Key; to++) {
+        }
+        if (to < T550_LONGS && R->Long[to].Magic == 0) {
+            RtlCopyMemory(&R->Long[to], l, sizeof(*l));
+            for (i = 0; i < sizeof(l->Name); i++) {
+                char *c = &R->Long[to].Name[i];
+
+                *c = i == sizeof(l->Name) - 1 ? 0 : *c != 0 && (*c < 33 || *c > 126) ? '?' : *c;
+            }
+        }
+        KeReleaseInStackQueuedSpinLock(&q);
+        return STATUS_SUCCESS;
+    }
     if (R && A->pPrivateDriverData && A->PrivateDriverDataSize == sizeof(T550_BAD)) {
         const T550_BAD *b = A->pPrivateDriverData;
 
@@ -2585,6 +2661,11 @@ static VOID RenderStop(SCREEN *s)
     s->Render = NULL;
     AdrenoStop(&R->Chip);
     KeFlushQueuedDpcs();                /* a late interrupt message may still be on its way (RDpc) */
+    if (R->BeatCb)
+        ObDereferenceObject(R->BeatCb);
+    if (R->BoostCb)
+        ObDereferenceObject(R->BoostCb);
+    R->BeatCb = R->BoostCb = NULL;
     if (R->Pm4)
         ExFreePoolWithTag(R->Pm4, R_TAG);
     if (R->Pfp)
@@ -2816,6 +2897,8 @@ static NTSTATUS RenderStart(SCREEN *s)
     KeInitializeEvent(&R->Quit, NotificationEvent, FALSE);
     KeInitializeEvent(&R->Idle, NotificationEvent, TRUE);
     KeInitializeEvent(&R->ChipLock, SynchronizationEvent, TRUE);
+    R->BeatCb = T550SigOpen(T550_SIG_BEAT);
+    R->BoostCb = T550SigOpen(T550_SIG_BOOST);
     s->Render = R;
     {
         HANDLE k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
