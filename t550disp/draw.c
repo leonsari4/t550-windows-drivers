@@ -340,7 +340,7 @@ ULONGLONG DrawTextureEnd(const T550_TEXTURE *T)
         const ULONG     rows = (max(T->Height >> i, 1u) + block - 1) / block;
         const ULONGLONG e = T->Offset[i] + (ULONGLONG)T550_LEVEL_PITCH(T->Pitch, i, unit) * rows * (T->Cube ? 6 : 1);
 
-        if ((T->Offset[i] & 255) != 0)
+        if ((T->Offset[i] & (T550_TEXTURE_UNIT - 1)) != 0)
             return 0;
         if (e > end)
             end = e;

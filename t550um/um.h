@@ -131,6 +131,7 @@ UINT    UmListed(UM_DEVICE *D, const UM_RESOURCE *R, BOOL Write);
 VOID    UmTell(UM_DEVICE *D);           /* numbers for the report */
 VOID    UmTellBad(UM_DEVICE *D, const UINT *Code, UINT Words, UINT Error);     /* a program that could not be translated */
 UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube);
+HRESULT UmSlow(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From);     /* like UmQuad, by the processor */
 #ifdef UM_TRACE
 VOID    UmTrace(PCSTR Format, ...);
 #define Trace UmTrace

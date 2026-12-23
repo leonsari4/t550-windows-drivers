@@ -635,6 +635,10 @@ static BOOL AddTexture(PLAN *P, UINT Unit, UM_RESOURCE *R, UINT First, UINT Leve
 
     if (P->D.Textures >= T550_TEXTURES || !R->Alloc)
         return FALSE;
+    for (i = 0; i < min(Levels, T550_LEVELS); i++) {
+        if (R->Surf[First + i].Offset & (T550_TEXTURE_UNIT - 1))
+            return FALSE;               /* a small side of a cube with an odd size: the chip cannot begin there */
+    }
     P->Tex[P->D.Textures++] = R;
     ZeroMemory(t, sizeof(*t));
     t->Unit = Unit;
@@ -1699,7 +1703,10 @@ static HRESULT APIENTRY GenerateMips(HANDLE Device, CONST D3DDDIARG_GENERATEMIPS
             from.bottom = (LONG)r->Surf[s].Height;
             to.right = (LONG)r->Surf[s + 1].Width;
             to.bottom = (LONG)r->Surf[s + 1].Height;
-            hr = UmQuad(Device, r, s + 1, &to, r, s, &from, TRUE, NULL);
+            if (r->Surf[s].Offset & (T550_TEXTURE_UNIT - 1))
+                hr = UmSlow(Device, r, s + 1, &to, r, s, &from);
+            else
+                hr = UmQuad(Device, r, s + 1, &to, r, s, &from, TRUE, NULL);
         }
     }
     Trace("GenerateMips %u levels -> %08lx\r\n", r->Levels, hr);

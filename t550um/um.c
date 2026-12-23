@@ -833,6 +833,56 @@ static HRESULT CopyArea(UM_DEVICE *Dev, UM_RESOURCE *D, UINT Ds, LONG X, LONG Y,
     return S_OK;
 }
 
+/*
+ * A picture into one of another size, by the processor: only for what the chip cannot do. Formats with 8 bits per colour
+ * get the average of the pixels, others the nearest one.
+ */
+HRESULT UmSlow(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From)
+{
+    const UM_SURFACE *t = &T->Surf[Ts], *s = &S->Surf[Ss];
+    const LONG w = From->right - From->left, h = From->bottom - From->top, W = To->right - To->left, H = To->bottom - To->top, unit = (LONG)T->Bits / 8;
+    const BOOL mix = T->Bits == 32 && T->Format <= D3DDDIFMT_X8B8G8R8;
+    D3DDDI_LOCKFLAGS f;
+    HRESULT hr;
+    LONG x, y, i;
+
+    if (T->Bits != S->Bits || T->Block != 1 || S->Block != 1 || unit == 0 || w <= 0 || h <= 0 || W <= 0 || H <= 0 || From->left < 0 || From->top < 0 || To->left < 0 || To->top < 0 ||
+        From->right > (LONG)s->Width || From->bottom > (LONG)s->Height || To->right > (LONG)t->Width || To->bottom > (LONG)t->Height)
+        return S_OK;
+    f.Value = 0;
+    f.ReadOnly = S != T;
+    hr = Map(D, S, f);
+    if (FAILED(hr))
+        return hr;
+    f.Value = 0;
+    hr = Map(D, T, f);
+    if (SUCCEEDED(hr)) {
+        for (y = 0; y < H; y++) {
+            for (x = 0; x < W; x++) {
+                const LONG x0 = From->left + x * w / W, y0 = From->top + y * h / H, x1 = max(From->left + (x + 1) * w / W, x0 + 1), y1 = max(From->top + (y + 1) * h / H, y0 + 1);
+                UCHAR *to = At(T, Ts) + (SIZE_T)(To->top + y) * t->Pitch + (SIZE_T)(To->left + x) * unit;
+                LONG a, b;
+
+                for (i = 0; i < unit; i++) {
+                    UINT sum = 0;
+
+                    if (!mix) {
+                        to[i] = At(S, Ss)[(SIZE_T)((y0 + y1) / 2) * s->Pitch + (SIZE_T)((x0 + x1) / 2) * unit + i];
+                        continue;
+                    }
+                    for (b = y0; b < y1; b++)
+                        for (a = x0; a < x1; a++)
+                            sum += At(S, Ss)[(SIZE_T)b * s->Pitch + (SIZE_T)a * unit + i];
+                    to[i] = (UCHAR)((sum + (UINT)((x1 - x0) * (y1 - y0)) / 2) / (UINT)((x1 - x0) * (y1 - y0)));
+                }
+            }
+        }
+        Unmap(D, T);
+    }
+    Unmap(D, S);
+    return hr;
+}
+
 static BOOL Turned(UINT A, UINT B)      /* the same but for the place of red and blue */
 {
     const BOOL a = A == D3DDDIFMT_A8B8G8R8 || A == D3DDDIFMT_X8B8G8R8, b = B == D3DDDIFMT_A8B8G8R8 || B == D3DDDIFMT_X8B8G8R8;
@@ -849,6 +899,10 @@ static HRESULT APIENTRY Blt(HANDLE Device, CONST D3DDDIARG_BLT *A)
 
     if (A->SrcSubResourceIndex >= s->Count || A->DstSubResourceIndex >= t->Count)
         return E_INVALIDARG;
+    if (s->Surf[A->SrcSubResourceIndex].Offset & (T550_TEXTURE_UNIT - 1)) {
+        if (a->right - a->left != b->right - b->left || a->bottom - a->top != b->bottom - b->top || s->Format != t->Format)
+            return UmSlow(d, t, A->DstSubResourceIndex, b, s, A->SrcSubResourceIndex, a);
+    }
     if (a->right - a->left == b->right - b->left && a->bottom - a->top == b->bottom - b->top) {
         if (s->Format == t->Format || (s->Bits == 32 && t->Bits == 32 && s->Block == 1 && t->Block == 1 && !Turned(s->Format, t->Format)))
             hr = CopyArea(d, t, A->DstSubResourceIndex, b->left, b->top, s, A->SrcSubResourceIndex, a);

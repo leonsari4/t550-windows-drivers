@@ -72,6 +72,7 @@ typedef struct _T550_CMD_FILL_DATA {
  * buffer; a DRAW job names them by that number.
  */
 #define T550_NO_ITEM        0xFFFFu
+#define T550_TEXTURE_UNIT   256u        /* every level of a texture begins at a multiple of this */
 
 typedef struct _T550_CMD_ITEM_DATA {    /* DATA and CODE; followed by Bytes bytes, filled up to a multiple of 8 */
     T550_CMD Head;
