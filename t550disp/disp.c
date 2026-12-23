@@ -249,6 +249,7 @@ static VOID Black(SCREEN *s)
     }
     RtlZeroMemory(s->Fb, s->FbSize);
     s->Stale.N = 0;
+    FlipLeave(&s->Flip, TRUE);          /* Windows' own picture may be gone as soon as this returns */
 }
 
 static VOID AddPart(SCREEN *s, PARTS *p, const RECT *r)
@@ -303,6 +304,14 @@ static VOID ShowFirst(SCREEN *s)
 {
     PARTS all;
 
+    if (s->Flip.On && s->Flip.Direct != 0) {    /* the picture stays in Windows' memory: dark until it is shown again */
+        Black(s);
+        if (s->Flip.Front != 0) {
+            FlipShow(&s->Flip);
+            (VOID)FlipWait(&s->Flip);
+        }
+        return;
+    }
     if (!s->Flip.On || s->Flip.Front == 0)
         return;
     if (!s->Shadow) {                   /* the full mode: the picture is only in the buffer that is shown */
@@ -1025,6 +1034,10 @@ static NTSTATUS APIENTRY DispSystemEnable(PVOID Context, D3DDDI_VIDEO_PRESENT_TA
     UNREFERENCED_PARAMETER(Target); UNREFERENCED_PARAMETER(Flags);
     if (!s->Fb)
         return STATUS_UNSUCCESSFUL;
+    if (s->Flip.On && s->Flip.Direct != 0) {
+        RtlZeroMemory(s->Flip.Buf[s->Flip.Front], s->FbSize);
+        FlipLeave(&s->Flip, FALSE);
+    }
     *Width = Sideways(s->Rotation) ? s->Info.Height : s->Info.Width;
     *Height = Sideways(s->Rotation) ? s->Info.Width : s->Info.Height;
     *Format = D3DDDIFMT_X8R8G8B8;

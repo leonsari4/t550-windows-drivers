@@ -35,6 +35,8 @@
 #define RGB0_FORMAT     0x14030
 #define RGB0_CURRENT    0x140A4         /* address the pipe reads right now */
 #define INTF1_EN        0x6A800         /* bit 0: refreshes the panel */
+#define INTF1_COUNT_EN  0x6A8A8         /* 3 = count refreshes and lines (as Linux sets it) */
+#define INTF1_FRAMES    0x6A8AC
 
 #define WAIT_MAX_US     100000          /* six refreshes */
 #define TRIALS          10
@@ -106,15 +108,30 @@ static BOOLEAN WaitTaken(FLIP *F)
     return done;
 }
 
-static VOID Show(FLIP *F, ULONG Which)
+static VOID Point(FLIP *F, ULONG Pa)
 {
     /* the picture has to be in memory before the display unit is told about it */
 #if defined(_M_ARM64) || defined(_ARM64_)
     __dsb(_ARM64_BARRIER_SY);
 #endif
     KeMemoryBarrier();
-    Wr(F, RGB0_SRC0_ADDR, F->Pa[Which]);
+    Wr(F, RGB0_SRC0_ADDR, Pa);
     Wr(F, CTL0_FLUSH, FLUSH_RGB0);
+}
+
+/* from here on FlipQuick leaves the registers alone. Its owner holds the gate at DISPATCH_LEVEL or above and only for
+   two register writes, so this never waits long. */
+static VOID Shut(FLIP *F)
+{
+    while (InterlockedCompareExchange(&F->Gate, GATE_SHUT, GATE_OPEN) == GATE_BUSY)
+        YieldProcessor();
+}
+
+static VOID Show(FLIP *F, ULONG Which)
+{
+    Shut(F);
+    F->Direct = F->Taken = 0;
+    Point(F, F->Pa[Which]);
     F->Front = Which;
 }
 
@@ -146,19 +163,27 @@ static BOOLEAN ClocksOn(FLIP *F)
 static BOOLEAN Trial(FLIP *F)
 {
     ULONGLONG t0 = 0;
-    ULONG     i;
+    ULONG     i, n = 0;
 
     RtlCopyMemory(F->Buf[1], F->Buf[0], F->Size);
+    Wr(F, INTF1_COUNT_EN, 3);
     for (i = 0; i < TRIALS; i++) {
         Show(F, F->Front ^ 1);
         if (!WaitTaken(F))
             break;
-        if (i == 1)
+        if (i == 1) {
             t0 = NowUs();           /* from here on every swap takes one refresh */
+            n = Rd(F, INTF1_FRAMES);
+        }
     }
+    n = Rd(F, INTF1_FRAMES) - n;
     F->Reg[11] = Rd(F, RGB0_CURRENT);
-    if (i == TRIALS)
-        F->RefreshUs = (ULONG)((NowUs() - t0) / (TRIALS - 2));
+    if (i == TRIALS) {
+        const ULONG us = (ULONG)(NowUs() - t0);
+
+        F->RefreshUs = us / (TRIALS - 2);
+        F->Counts = n + 1 >= us / 16787 && n <= us / 16787 + 2;     /* a pause of this thread makes both larger */
+    }
     if (F->Front != 0) {
         Show(F, 0);
         (VOID)WaitTaken(F);
@@ -169,6 +194,7 @@ static BOOLEAN Trial(FLIP *F)
 
 static VOID Release(FLIP *F)
 {
+    Shut(F);
     F->On = FALSE;
     F->Front = 0;
     if (F->Buf[1])
@@ -233,12 +259,76 @@ VOID FlipStart(FLIP *F, UCHAR *Fb, ULONGLONG Pa, ULONG Width, ULONG Height, ULON
 
 VOID FlipStop(FLIP *F)
 {
-    if (F->On && F->Front != 0) {
+    if (F->On && (F->Front != 0 || F->Direct != 0)) {
         (VOID)WaitTaken(F);
         Show(F, 0);
         (VOID)WaitTaken(F);         /* the next driver, or Windows itself, goes on with buffer 0 */
     }
     Release(F);
+}
+
+VOID FlipDirect(FLIP *F, ULONG Pa)
+{
+    Shut(F);
+    F->Direct = Pa;
+    Point(F, Pa);
+    F->Flips++;
+    (VOID)InterlockedExchange(&F->Gate, GATE_OPEN);
+}
+
+BOOLEAN FlipQuick(FLIP *F, ULONG Pa)
+{
+    KIRQL   old = KeGetCurrentIrql();
+    BOOLEAN ok;
+
+    if (old < DISPATCH_LEVEL)
+        KeRaiseIrql(DISPATCH_LEVEL, &old);
+    ok = InterlockedCompareExchange(&F->Gate, GATE_BUSY, GATE_OPEN) == GATE_OPEN;
+    if (ok) {
+        if (F->Direct != Pa) {
+            F->Direct = Pa;
+            Point(F, Pa);
+            F->Flips++;
+        }
+        (VOID)InterlockedExchange(&F->Gate, GATE_OPEN);
+    }
+    if (old < DISPATCH_LEVEL)
+        KeLowerIrql(old);
+    return ok;
+}
+
+/* with the screen's lock: only FlipQuick can come in between, and not while the gate is shut */
+ULONG FlipTaken(FLIP *F)
+{
+    if (F->Direct == 0)
+        return 0;
+    Shut(F);
+    if ((Rd(F, CTL0_FLUSH) & FLUSH_RGB0) == 0) {
+        F->Taken = F->Direct;
+        F->Open = 0;
+    } else if (++F->Open > 30) {    /* half a second: the display unit does not follow any more */
+        F->Open = 0;
+        F->Why = FLIP_TIMEOUT;
+        Show(F, 0);
+        F->On = FALSE;              /* one buffer and copies from now on */
+        return 0;
+    }
+    (VOID)InterlockedExchange(&F->Gate, GATE_OPEN);
+    return F->Taken;
+}
+
+VOID FlipLeave(FLIP *F, BOOLEAN Wait)
+{
+    if (!F->On || F->Direct == 0)
+        return;
+    Show(F, F->Front);
+    if (Wait)
+        (VOID)WaitTaken(F);
+}
+
+ULONG FlipFrame(FLIP *F)
+{
+    return Rd(F, INTF1_FRAMES);
 }
 
 BOOLEAN FlipWait(FLIP *F)
