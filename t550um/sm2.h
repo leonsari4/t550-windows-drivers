@@ -78,6 +78,7 @@ typedef struct _SH_STATE {
     unsigned int Cube;                  /* bit per texture: pixel programs of model 1 do not say which kind it is */
     unsigned int Fog;                   /* pixel programs before model 3: SH_FOG_* */
     unsigned int Back;                  /* not 0: the back side of the triangles */
+    unsigned int Divide;                /* bit per texture: pixel programs before 1.4 divide its coordinates by the fourth one */
     int          Int[16][4];            /* whole-number constants i#, as far as Ints names them */
 } SH_STATE;
 

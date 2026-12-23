@@ -167,6 +167,8 @@ static UM_SHADER *Fitting(const UM_DEVICE *D, const UM_SHADER *Vs, UM_SHADER *S)
 
         if (t && t->Count == 6 * t->Levels)
             st.Cube |= 1u << i;
+        else if (t && (S->Tokens[0] & 0xFF) < 4 && (D->Tss[i][D3DDDITSS_TEXTURETRANSFORMFLAGS] & D3DTTFF_PROJECTED))
+            st.Divide |= 1u << i;
     }
     st.Back = S->Faces && D->Back;
     for (i = 0; i < 16 && S->Ints != 0; i++) {

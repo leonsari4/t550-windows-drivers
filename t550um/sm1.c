@@ -33,6 +33,7 @@ typedef struct _UP {
     U32        Words, *Out, N, Max;
     U32        Version;                 /* minor number of pixel programs, 0 = corners */
     U32        Work;                    /* next free WORK register */
+    U32        Divide;                  /* SH_STATE.Divide, without cube textures */
     int        Err;
 } UP;
 
@@ -218,7 +219,7 @@ static void Pixel(UP *u, U32 At, U32 Op, U32 Side)
         /* fall through */
     case 66:                            /* tex, texld */
         if (u->Version != 4) {
-            Sample(u, TX(n), Coord(u, n), n, 0);
+            Sample(u, TX(n), Coord(u, n), n, u->Divide >> n & 1);
             return;
         }
         a = t[1];
@@ -248,7 +249,15 @@ static void Pixel(UP *u, U32 At, U32 Op, U32 Side)
             W(u, KILL | 1u << 24), W(u, REG(TEMP, n) | MASK(7));
         return;
     case 67: case 68:                   /* texbem, texbeml */
-        Bump(u, WORK, Coord(u, n), Name(u, t[1]) | XYZW, n);
+        a = Coord(u, n);
+        if (u->Divide >> n & 1) {       /* what the bumps add is not divided */
+            const U32 w = REG(TEMP, WORK + 1);
+
+            Op1(u, RCP, w | MASK(8), (a & ~0xFF0000u) | ONLY(3));
+            Op2(u, MUL, w | MASK(3), a, w | ONLY(3));
+            a = w | XYZW;
+        }
+        Bump(u, WORK, a, Name(u, t[1]) | XYZW, n);
         Op1(u, MOV, REG(TEMP, WORK) | MASK(4), ZERO);           /* only a cube would look at it */
         Sample(u, TX(n), REG(TEMP, WORK) | XYZW, n, 0);
         if (Op == 68) {                 /* and brighter or darker by the third number */
@@ -567,6 +576,7 @@ int ShUpgrade(const unsigned int *Tokens, unsigned int Words, const SH_STATE *S,
     u.Out = Out;
     u.Max = Max;
     u.Version = Tokens[0] & 0xFF;
+    u.Divide = S ? S->Divide & ~S->Cube : 0;
     if (Words < 2)
         return SH_BAD;
     if (Tokens[0] >> 16 == 0xFFFE && (Tokens[0] & 0xFFFF) <= 0x0101 && (Tokens[0] & 0xFFFF) >= 0x0100)
