@@ -234,6 +234,7 @@ typedef struct _T550_STAT {
     unsigned int Devices, Shows, Draws, Skipped;        /* Skipped: drawing calls without a picture */
     unsigned int Programs, BadPrograms, LastProgram;    /* LastProgram: SH_* of the last one that could not be translated */
     unsigned int SendErrors, LastError, Depth;          /* Depth: drawings with the depth test on */
+    unsigned int Straight, Past, Waited, WaitedUs;      /* pictures out of ordinary memory: written into their surface, handed to the chip because it still used the surface, waited for */
 } T550_STAT;
 
 #endif

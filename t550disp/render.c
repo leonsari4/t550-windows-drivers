@@ -38,7 +38,8 @@
 #define ITEMS_BYTES     (UPLOAD_BYTES - BORDER_TABLES * DRAW_BORDER_BYTES)     /* before them: programs and numbers */
 #define LISTS_BYTES     0x60000         /* behind it: lists of the chip for drawing with the depth test (draw.h, tiles), before them our own programs */
 #define LISTS_AT        TILE_OWN_BYTES
-#define LIST_WORDS      ((LISTS_BYTES - LISTS_AT - TILE_LIST_DRAW) / 4)         /* room for the drawing list */
+#define BLANK_AT        (LISTS_BYTES - 0x1000)          /* at their end a page of zeros, for clearing by the chip */
+#define LIST_WORDS      ((BLANK_AT - LISTS_AT - TILE_LIST_DRAW) / 4)            /* room for the drawing list */
 #define QUEUE           64
 #define THREADS         3
 #define CHUNK           0x10000         /* most bytes per paging order: 16 pages */
@@ -214,6 +215,8 @@ typedef struct _RENDER {
     TRIAL_RESULT     Trial;
     /* drawing tile by tile through the chip's own memory: with the depth test, and where it is faster; only for the worker thread */
     BOOLEAN          HasTiles, NoTiles; /* its trial was right; registry: only for the depth test */
+    BOOLEAN          CanBlank;          /* the chip clears memory, tried at the start */
+    ULONG            Blanks, BlankKB;
     BOOLEAN          HasDepth, NoDepth; /* the same for the depth test; registry: never */
     volatile LONG    BenchWanted;       /* measure Cost before the next job: the speed of the chip has changed */
     DRAW_COST        Cost;
@@ -461,9 +464,37 @@ static VOID UnlockChip(RENDER *R)
     KeLeaveCriticalRegion();
 }
 
+/* clearing as a copy: the empty line, stretched downwards; Pa and the length are multiples of a page */
+static BOOLEAN Blank(RENDER *R, ULONG Pa, ULONG Rows, AD_COPY *c)
+{
+    RtlZeroMemory(c, sizeof(*c));
+    c->Dst = Pa;
+    c->Src = R->ListsPa + BLANK_AT;
+    c->DstPitch = c->SrcPitch = PAGE_SIZE;
+    c->DstW = c->SrcW = PAGE_SIZE / 4;
+    c->DstH = Rows;
+    c->SrcH = 1;
+    c->DstRect.right = c->SrcRect.right = PAGE_SIZE / 4;
+    c->DstRect.bottom = (LONG)Rows;
+    c->SrcRect.bottom = 1;
+    c->Clip = c->DstRect;
+    c->Turn = D3DKMDT_VPPR_IDENTITY;
+    return AdrenoCan(c);
+}
+
 /* an order in the chip's terms; FALSE = the processor has to do it */
 static BOOLEAN ForChip(RENDER *R, const OP *o, AD_COPY *c)
 {
+    if (o->Kind == OP_SET) {            /* new surfaces start empty: 6 MB when a window opens, and all drawing waits for it */
+        const ULONGLONG rows = o->Page.Bytes / PAGE_SIZE;
+
+        if (!R->CanBlank || !R->Chip.On || o->Page.Pattern != 0 || rows < 4 || rows > 4096 || (o->Page.Bytes & (PAGE_SIZE - 1)) != 0 ||
+            !Seg(R, o->Dst, o->Page.Bytes) || !Blank(R, (ULONG)o->Dst, (ULONG)rows, c))
+            return FALSE;
+        R->Blanks++;
+        R->BlankKB += (ULONG)(rows * (PAGE_SIZE / 1024));
+        return TRUE;
+    }
     if (o->Kind != OP_COPY || !R->Chip.On || o->Rect.Rotation < 1 || o->Rect.Rotation > 4 ||
         o->Src == o->Dst ||             /* the chip has no order of pixels: a move over itself is the processor's */
         !Seg(R, o->Dst, (ULONGLONG)o->Rect.DstPitch * o->Rect.DstH) || !Seg(R, o->Src, (ULONGLONG)o->Rect.SrcPitch * o->Rect.SrcH))
@@ -1279,6 +1310,9 @@ static VOID FullReport(RENDER *R, HANDLE k)
     RegPut(k, L"GpuWhyValue", R->Chip.WhyValue);
     RegPut(k, L"GpuVersion", R->Chip.Version);
     RegPut(k, L"GpuOps", R->ChipOps);
+    RegPut(k, L"CanBlank", R->CanBlank);
+    RegPut(k, L"Blanks", R->Blanks);
+    RegPut(k, L"BlankKB", R->BlankKB);
     RegPut(k, L"CpuOps", R->CpuOps);
     RegPut(k, L"GpuBatches", R->Chip.Batches);
     RegPut(k, L"GpuMs", (ULONG)(R->Chip.SumUs / 1000));
@@ -2885,6 +2919,29 @@ static BOOLEAN StartDepth(RENDER *R)
     return TRUE;
 }
 
+/* clearing by the chip, tried before it is used: every byte of an area, and a page on each side of it. FALSE = the chip is gone */
+static BOOLEAN BlankTrial(RENDER *R)
+{
+    volatile ULONG *m = (volatile ULONG *)R->Upload;
+    const ULONG     line = PAGE_SIZE / 4, rows = 30, words = (rows + 2) * line;
+    AD_COPY         c;
+    ULONG           i, bad = 0;
+
+    C_ASSERT(32 * PAGE_SIZE <= UPLOAD_BYTES);
+    RtlZeroMemory(R->Lists + BLANK_AT, PAGE_SIZE);
+    for (i = 0; i < words; i++)
+        m[i] = i ^ 0xA5C3F00D;
+    KeMemoryBarrier();
+    if (!Blank(R, R->UploadPa + PAGE_SIZE, rows, &c))
+        return TRUE;
+    if (!AdrenoCopy(&R->Chip, &c, 1))
+        return StartChip(R);
+    for (i = 0; i < words; i++)
+        bad += m[i] != (i >= line && i < (rows + 1) * line ? 0 : i ^ 0xA5C3F00D);
+    R->CanBlank = bad == 0;
+    return TRUE;
+}
+
 static NTSTATUS RenderStart(SCREEN *s)
 {
     static const ULONG mb[] = {64, 48, 32, 24, 16};
@@ -2954,6 +3011,8 @@ static NTSTATUS RenderStart(SCREEN *s)
             R->HasChip = FALSE;
         }
         if (R->HasChip && !StartDepth(R))
+            R->HasChip = FALSE;
+        if (R->HasChip && !BlankTrial(R))
             R->HasChip = FALSE;
         if (!R->HasChip) {
             HANDLE k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
