@@ -17,9 +17,9 @@
  * refresh of the panel.
  *
  * Way back (T550_DISP_REG): every start is marked in the registry until it is known to be good.
- * If a mark of an earlier start is still there, this driver refuses to start and Windows shows
- * the picture with its basic display driver. Before the user has confirmed that the picture is
- * there, only the user's answer (asked by the T550 service) removes the mark.
+ * A start is good after one minute, or when Windows shuts down properly (the T550 service). If the
+ * mark of an earlier start is still there, first the GPU mode stays off (WantFull), and if that did
+ * not help this driver does not start at all: Windows then shows the picture with its basic driver.
  */
 #include "disp.h"
 
@@ -85,10 +85,10 @@ static BOOLEAN GuardStart(SCREEN *s)
         ZwClose(k);
         return FALSE;
     }
-    if (g_Full) {                       /* has its own confirmation; a bad start only ends this mode (WantFull) */
+    if (g_Full) {                       /* a start that ends within a minute only ends this mode (WantFull); nobody is asked */
         RegPut(k, L"ArmedBoot", boot);
         (VOID)ZwFlushKey(k);
-        s->Armed = RegGet(k, L"FullConfirmed") != 0;
+        s->Armed = TRUE;
     /* right after the installation the change is live: the real test is the next start of Windows */
     } else if (RegGet(k, L"InstallBoot") != boot || RegGet(k, L"Confirmed") != 0) {
         RegPut(k, L"ArmedBoot", boot);
@@ -1071,9 +1071,10 @@ static BOOLEAN WantFull(VOID)
 
     full = RegGet(k, L"Full") == T550_FULL_ON;
     armed = RegGet(k, L"ArmedBoot");
-    if (full && armed != 0 && armed != SharedUserData->BootId) {
+    if (RegGet(k, L"InstallBoot") == SharedUserData->BootId) {
+        full = FALSE;                   /* only just installed: this mode begins with the next start of Windows */
+    } else if (full && armed != 0 && armed != SharedUserData->BootId) {
         RegPut(k, L"Full", T550_FULL_BADSTART);
-        RegPut(k, L"FullConfirmed", 0);
         RegPut(k, L"FullTold", 0);
         RegPut(k, L"ArmedBoot", 0);
         (VOID)ZwFlushKey(k);

@@ -195,7 +195,7 @@ typedef struct _RENDER {
     ULONGLONG        KPixels, PsWork;   /* all jobs: 1024 pixels, and the same times the pixel program's length */
     BOOLEAN          MayFast;           /* t550plat has not taken its voltage back since the last question; ChipLock */
     BOOLEAN          NoFast, FastBad;   /* registry: always 266 MHz; it did not work at 400 */
-    ULONG            FastTimes;
+    ULONG            FastTimes, FastWhy;
     LONG             DegC;
     T550_STAT        Stat[T550_STATS];  /* Spin protects it */
     ULONG            Items, Uploaded, WordCount, LastTarget;
@@ -937,6 +937,7 @@ static VOID FullReport(RENDER *R, HANDLE k)
     RegPut(k, L"GpuMHz", R->Chip.On ? (R->Chip.Fast ? 400 : 266) : 0);
     RegPut(k, L"FastTimes", R->FastTimes);
     RegPut(k, L"FastBad", R->FastBad);
+    RegPut(k, L"FastWhy", R->FastWhy);
     RegPut(k, L"GpuDegC", (ULONG)max(R->DegC, 0));
     RegPut(k, L"MPixels", (ULONG)(R->KPixels >> 10));
     RegPut(k, L"PsWork", (ULONG)(R->PsWork >> 10));
@@ -989,10 +990,19 @@ static VOID SlowDown(PVOID Context)
 {
     RENDER *R = Context;
 
+    LARGE_INTEGER t;
+    ULONG i;
+
+    t.QuadPart = -10000;
     LockChip(R);
     R->MayFast = FALSE;
-    if (!AdrenoFast(&R->Chip, FALSE) && R->Chip.On)
-        AdrenoStop(&R->Chip);           /* never fast without the voltage; the processor goes on */
+    for (i = 0; !AdrenoFast(&R->Chip, FALSE) && R->Chip.On; i++) {
+        if (i == 20) {
+            AdrenoStop(&R->Chip);       /* never fast without the voltage; the processor goes on */
+            break;
+        }
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &t);
+    }
     UnlockChip(R);
 }
 
@@ -1033,9 +1043,10 @@ static VOID SpeedTick(RENDER *R)
         ok = !R->Chip.On || R->Chip.Fast || !R->MayFast;    /* taken back meanwhile: asked again next time */
         if (!ok) {
             ok = AdrenoFast(&R->Chip, TRUE);
+            R->FastWhy = R->Chip.FastWhy;
             if (ok)
                 R->FastTimes++;
-            else
+            else if (R->FastWhy != AD_FAST_BUSY)
                 R->FastBad = TRUE;
             if (!R->Chip.On && R->Chip.Why == AD_HANG)
                 Restart(R);
@@ -2267,6 +2278,57 @@ static BOOLEAN BootMemory(RENDER *R)
     return TRUE;
 }
 
+#ifdef T550_SIM
+/*
+ * Emulator: the question for 400 MHz needs no chip. This driver answers it itself, once with a name as 1.0.48 made it
+ * and once with one that stays (t550plat since 1.0.49). Registry Live\SimSpeed: bit 0 / bit 1 = the answer came.
+ */
+static CALLBACK_FUNCTION SimAnswer;
+static VOID SimAnswer(PVOID Context, PVOID Argument1, PVOID Argument2)
+{
+    T550_GPU_SPEED *m = Argument1;
+
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(Argument2);
+    if (m && m->Size == sizeof(*m) && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        m->Ok = m->Want;
+        m->DegC = 42;
+    }
+}
+
+static VOID SimSpeed(RENDER *R)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(T550_GPU_SPEED_CALLBACK);
+    OBJECT_ATTRIBUTES oa;
+    PCALLBACK_OBJECT cb;
+    ULONG i, got = 0;
+    HANDLE k;
+
+    for (i = 0; i < 2; i++) {
+        PVOID reg;
+
+        InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | (i ? OBJ_PERMANENT : 0), NULL, NULL);
+        if (!NT_SUCCESS(ExCreateCallback(&cb, &oa, TRUE, TRUE))) {
+            got |= 0x100u << i;
+            continue;
+        }
+        reg = ExRegisterCallback(cb, SimAnswer, R);
+        if (!reg)
+            got |= 0x1000u << i;
+        if (AskSpeed(R, 1) && R->DegC == 42)
+            got |= 1u << i;
+        if (reg)
+            ExUnregisterCallback(reg);
+        ObDereferenceObject(cb);
+    }
+    k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
+    if (k) {
+        RegPut(k, L"SimSpeed", got);
+        ZwClose(k);
+    }
+}
+#endif
+
 static NTSTATUS RenderStart(SCREEN *s)
 {
     static const ULONG mb[] = {64, 48, 32, 24, 16};
@@ -2344,6 +2406,7 @@ static NTSTATUS RenderStart(SCREEN *s)
         }
     }
 #ifdef T550_SIM
+    SimSpeed(R);
     if (!R->HasChip)
         (VOID)DrawTrial(R->Upload, R->UploadPa, R->Words, TrialRun, R, &R->Trial);
 #endif
@@ -2391,7 +2454,6 @@ static NTSTATUS RStartDevice(const PVOID Context, PDXGK_START_INFO Info, PDXGKRN
 
         if (k) {
             RegPut(k, L"Full", T550_FULL_NOSTART);
-            RegPut(k, L"FullConfirmed", 0);
             RegPut(k, L"FullTold", 0);
             RegPut(k, L"ArmedBoot", 0);
             (VOID)ZwFlushKey(k);

@@ -170,16 +170,16 @@ static __inline int T550ActValid(unsigned long A)
 #define T550_DISP_REG           L"SYSTEM\\CurrentControlSet\\Control\\T550Disp"
 #define T550_DISP_LIVE          L"Live"         /* volatile subkey: what the driver reports, never on the SD card */
 /* values: InstallBoot = boot the installer ran in; ArmedBoot = boot in which a start is not yet known to be good
-   (0 = none); Confirmed = the user saw the picture; Blocked = T550_DISP_BLK_*, the driver does not start */
+   (0 = none); Confirmed = installed for good (up to 1.0.48: the user saw the picture); Blocked = T550_DISP_BLK_*, the driver does not start */
 #define T550_DISP_BLK_NO        0
-#define T550_DISP_BLK_GUARD     1   /* the last start was never confirmed or did not last */
+#define T550_DISP_BLK_GUARD     1   /* the last start ended within its first minute */
 #define T550_DISP_BLK_USER      2   /* switched off by the user */
-/* the GPU mode of the same driver (render.c).  Full = T550_FULL_*; FullConfirmed = the user saw its picture; the
-   display-only mode keeps its own Confirmed.  FullTold = the user knows why it went off */
+/* the GPU mode of the same driver (render.c), on after every installation.  Full = T550_FULL_*; a start that ends in
+   its first minute switches it off (ArmedBoot).  FullTold = the user knows why it went off */
 #define T550_DISP_LAST          L"FullLast"     /* stays on the SD card: the last numbers of the GPU mode */
 #define T550_FULL_OFF           0
 #define T550_FULL_ON            1
-#define T550_FULL_BADSTART      2   /* the last start with it was not confirmed or ended early */
+#define T550_FULL_BADSTART      2   /* the last start with it ended early */
 #define T550_FULL_NOSTART       3   /* the driver itself could not start it */
 /*
  * Graphics memory for the GPU mode: one contiguous block, which Windows only has free right after its start.  The

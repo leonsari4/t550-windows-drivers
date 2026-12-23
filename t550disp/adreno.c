@@ -645,18 +645,24 @@ BOOLEAN AdrenoFast(ADRENO *A, BOOLEAN Fast)
         return !Fast;                                           /* off: it starts with 266 MHz */
     if (A->Fast == Fast)
         return TRUE;
-    if (!WaitBit(&A->Gpu, RBBM_STATUS, 0x80000000, 0, 2000))    /* the last job's end came before the last block is idle */
+    if (!WaitBit(&A->Gpu, RBBM_STATUS, 0x80000000, 0, 2000)) {  /* the last job's end came before the last block is idle */
+        A->FastWhy = AD_FAST_BUSY;
         return FALSE;
+    }
     if (!Fast) {
         if (!SetClock(A, rest | CFG_266MHZ))
             return FALSE;
         A->Fast = FALSE;
         return TRUE;
     }
+    A->FastWhy = AD_FAST_CLOCK;
     if (SetClock(A, rest | CFG_400MHZ)) {
         A->Fast = TRUE;
-        if (Trial(A))
+        A->FastWhy = AD_FAST_WRONG;
+        if (Trial(A)) {
+            A->FastWhy = 0;
             return TRUE;
+        }
         if (!A->On)
             return FALSE;                                       /* it hung and is off */
         A->Why = A->WhyValue = 0;                               /* wrong only at this speed */

@@ -51,7 +51,7 @@ t550accel  Rotation sensor: the screen turns with the tablet, unless the
            does not change the brightness by itself yet.
 t550disp   GPU driver, WORK IN PROGRESS. Replaces Microsoft's
            basic screen driver; without it the screen does not turn with
-           the tablet. The GPU mode can be tried; see "GPU mode".
+           the tablet. After the installation the GPU mode is on.
 t550pep    New, not yet tested on the tablet: tells Windows the real CPU
            speed, so that Task Manager can show it. It only reads the
            clock; t550plat still sets it. Needs firmware v0.59. If a
@@ -111,17 +111,14 @@ page..." opens what you enter, without administrator rights.
 GPU driver (work in progress)
 -----------------------------
 The first part of the graphics driver: it shows the Windows picture in
-place of Microsoft's basic screen driver. The processor still copies the
-picture, so do not expect more speed yet. New: tear-free pictures. The
-driver prepares every new picture out of sight, and the display unit
-swaps it in between two refreshes. If a check at the start finds anything
-unexpected, the driver goes on without this. It is only installed when you
-tick it. The GPU test in Settings > Help needs Microsoft's screen driver.
-  - At the first start with it, a window asks if the picture looks right.
-    Yes keeps it. No, or no answer, and the next start uses Microsoft's
-    screen driver again.
-  - If the screen stays black: hold Power and Volume Down together until
-    the tablet restarts. That start uses Microsoft's driver.
+place of Microsoft's basic screen driver, without tearing. After the
+restart the graphics chip draws the desktop (see "GPU mode"). It is only
+installed when you tick it. The GPU test in Settings > Help needs
+Microsoft's screen driver.
+  - If the screen stays black: hold Power and Volume Down together within
+    the first minute, until the tablet restarts. That start does without
+    the GPU mode; if it stays black again, do the same once more, and
+    Windows uses Microsoft's driver.
   - If even that does not help: hold Volume Up while Windows starts (from
     the Windows logo on); then no T550 driver loads.
   - While it is switched off this way, Windows may not turn the screen
@@ -130,19 +127,17 @@ tick it. The GPU test in Settings > Help needs Microsoft's screen driver.
   - T550 Drivers > Settings > Graphics shows which driver is in use and
     switches between them (from the next start on).
 
-GPU mode (experimental, off at first; needs firmware v0.61)
+GPU mode (work in progress, on after the installation; needs firmware v0.61)
   In the normal mode of the GPU driver the processor copies the picture.
   In the GPU mode the graphics chip (Adreno 306) does it, and Windows sees
   a full graphics driver with Direct3D (level 9.1, no depth test yet; the
-  OpenGL part comes later). At every start the driver first tries seven
+  OpenGL part comes later). At every start the driver first tries eight
   small drawings; if one is wrong, the GPU mode stays off by itself.
-  - Switch it on with T550 Drivers > Settings > Graphics > "Try the GPU
-    mode at the next start", then restart.
-  - After the start a window asks if the picture looks right. Yes keeps
-    the mode, No switches it off.
-  - Black screen? Just wait. Without your answer the tablet restarts by
-    itself after about 5 minutes and uses the normal mode again. Holding
-    Power and Volume Down until it restarts does the same.
+  - Nothing has to be switched on or confirmed.
+  - Black screen? Hold Power and Volume Down within the first minute until
+    the tablet restarts: a start that ends this early switches the GPU
+    mode off by itself.
+  - Off and on again: T550 Drivers > Settings > Graphics.
   - Way out at any time, without Windows' question for administrator
     rights: the shortcut "Switch GPU mode off" on the desktop.
   - Then please save a report: it also contains the numbers of the last

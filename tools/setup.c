@@ -87,7 +87,7 @@ static const COMP g_Comp[] = {
     {L"t550accel", L"Rotation and light sensor", L"Turns the screen with the tablet; measures the light around it",
      L"ACPI\\T5500005", L"v0.57", L"t550plat"},
     {L"t550disp", L"GPU driver (work in progress)",
-     L"Replaces Microsoft's screen driver; GPU mode with Direct3D 9 to try. Asks if you see the picture",
+     L"Replaces Microsoft's screen driver; the graphics chip draws the desktop (Direct3D 9)",
      L"ACPI\\T5500006", L"v0.58", NULL},
     {L"t550pep", L"CPU speed in Task Manager", L"Tells Windows the real CPU speed",
      L"ACPI\\T5500011", L"v0.59", NULL},
@@ -910,7 +910,7 @@ static void RemoveDumps(void)
 static DWORD InstallDisp(const wchar_t *Inf)
 {
     typedef BOOL (WINAPI *PFN_UPDATE)(HWND, LPCWSTR, LPCWSTR, DWORD, PBOOL);
-    static const wchar_t *zero[] = {L"ArmedBoot", L"Confirmed", L"Blocked", L"Full", L"FullConfirmed"};
+    static const wchar_t *zero[] = {L"ArmedBoot", L"Confirmed", L"Blocked", L"Full"};
     HMODULE    nd = LoadLibraryExW(L"newdev.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     PFN_UPDATE update = nd != NULL ? (PFN_UPDATE)(void *)GetProcAddress(nd, "UpdateDriverForPlugAndPlayDevicesW") : NULL;
     DWORD      boot = *(volatile const DWORD *)(ULONG_PTR)0x7FFE02C4;     /* KUSER_SHARED_DATA.BootId */
@@ -938,6 +938,19 @@ static DWORD InstallDisp(const wchar_t *Inf)
     /* 1 = INSTALLFLAG_FORCE, 4 = INSTALLFLAG_NONINTERACTIVE */
     if (!update(NULL, L"ACPI\\T5500006", Inf, 1 | 4, &restart)) {
         code = GetLastError();
+    }
+    /* the driver that has just started works in its plain mode; the GPU mode begins with the next start of Windows */
+    if (code == ERROR_SUCCESS || code == ERROR_NO_MORE_ITEMS) {
+        static const wchar_t *on[] = {L"Confirmed", L"FullTold", L"Full"};
+        DWORD one = 1;
+
+        for (i = 0; i < ARRAYSIZE(on); i++) {
+            LSTATUS e = RegSetKeyValueW(HKEY_LOCAL_MACHINE, DISP_REG, on[i], REG_DWORD, &one, sizeof(one));
+
+            if (e != ERROR_SUCCESS) {
+                Log(L"screen driver: %s not stored (error %ld)", on[i], (long)e);
+            }
+        }
     }
     Log(L"screen driver put over Microsoft's: error 0x%08lx, restart %s, boot %lu", code, restart ? L"yes" : L"no", boot);
     return code;
@@ -1225,8 +1238,8 @@ static DWORD WINAPI InstallWorker(LPVOID Param)
              g_Sel[COMP_APP] ? L" Then open \"T550 Drivers\" from the Start menu or the desktop: it shows what every "
                                L"driver is doing and has their settings." : L"",
              (i >= 0 && g_Sel[i] && g_Dev[i])
-                 ? L"\n\nGPU driver: after the restart Windows asks if you see the picture. If the screen stays "
-                   L"black, hold Power and Volume Down together until the tablet restarts; that start uses Microsoft's driver again."
+                 ? L"\n\nGPU driver: after the restart the graphics chip draws the desktop. If the screen stays "
+                   L"black, hold Power and Volume Down together within the first minute, until the tablet restarts: that start does without it."
                  : L"",
              g_LogPath);
     swprintf(inf, MAX_PATH, L"%s\\t550info.exe", g_Dir);

@@ -302,6 +302,7 @@ typedef struct _PLAT {
     PVOID            GpuCallback, GpuReg;
     LONG             GpuDegC;
     BOOLEAN          GpuStopping;
+    ULONG            GpuAsked;
     ULONGLONG        TurboLeftUs;   /* time the CPU left TURBO (for MX hysteresis) */
     ULONG            MaxIdxAllowed; /* hardware/fuse limit (overclock indices only when switched on) */
 

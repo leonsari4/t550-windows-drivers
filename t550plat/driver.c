@@ -331,6 +331,7 @@ static VOID GpuSpeedAnswer(PVOID Context, PVOID Argument1, PVOID Argument2)
         }
     }
     P->GpuDegC = m->DegC = t;
+    P->GpuAsked++;
     m->Ok = 0;
     if (m->Want == 0) {
         if (P->GpuDrop != NULL) {
@@ -375,7 +376,8 @@ static VOID GpuSpeedStart(PPLAT P)
     if (P->GpuCallback != NULL) {
         return;
     }
-    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    /* permanent: without that the name is gone as soon as ExCreateCallback returns, and t550disp never finds it (1.0.48) */
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_PERMANENT, NULL, NULL);
     if (!NT_SUCCESS(ExCreateCallback(&cb, &oa, TRUE, TRUE))) {
         return;
     }
