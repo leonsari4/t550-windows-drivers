@@ -1516,7 +1516,8 @@ static void ApDrawing(const char *What, HKEY Root, const wchar_t *Key)
     T550_STAT    s[T550_STATS];
     T550_SLOW    slow;
     DEPTH_RESULT d;
-    DWORD        size = sizeof(r), i;
+    T550_KIND    kind[T550_KINDS];
+    DWORD        size = sizeof(r), i, n;
 
     if (RegGetValueW(Root, Key, L"GpuTrial", RRF_RT_REG_BINARY, NULL, &r, &size) == ERROR_SUCCESS && size == sizeof(r) && r.Count != 0) {
         Ap("GPU drawing %s: ", What);
@@ -1559,6 +1560,30 @@ static void ApDrawing(const char *What, HKEY Root, const wchar_t *Key)
                slow.Draw[i].Count, slow.Draw[i].Textures, slow.Draw[i].TexW, slow.Draw[i].TexH, slow.Draw[i].VsUnits * 4, slow.Draw[i].PsUnits * 4, slow.Draw[i].Blend);
         }
         Ap("\r\n");
+    }
+    size = sizeof(kind);
+    if (RegGetValueW(Root, Key, L"GpuKinds", RRF_RT_REG_BINARY, NULL, kind, &size) == ERROR_SUCCESS && size == sizeof(kind)) {
+        BOOL any = FALSE;
+
+        for (n = 0; n < 12; n++) {      /* the most frequent ones */
+            DWORD best = 0;
+
+            for (i = 1; i < T550_KINDS; i++) {
+                if (kind[i].Seen > kind[best].Seen) {
+                    best = i;
+                }
+            }
+            if (kind[best].Seen == 0) {
+                break;
+            }
+            Ap(any ? " %lux up to %lu K pixels, part %lu %%, %lu / %lu us;" : "GPU ways: pictures straight / through its own memory: %lux up to %lu K pixels, part %lu %%, %lu / %lu us;",
+               kind[best].Seen, kind[best].KPixels, kind[best].Part * 100 / 256, kind[best].Us[0], kind[best].Us[1]);
+            any = TRUE;
+            kind[best].Seen = 0;
+        }
+        if (any) {
+            Ap("\r\n");
+        }
     }
     size = sizeof(s);
     if (RegGetValueW(Root, Key, L"GpuPrograms", RRF_RT_REG_BINARY, NULL, s, &size) == ERROR_SUCCESS && size == sizeof(s)) {

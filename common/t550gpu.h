@@ -107,7 +107,14 @@ typedef struct _T550_TEXTURE {
     unsigned int Offset[T550_LEVELS];
 } T550_TEXTURE;
 
-typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTURE */
+typedef struct _T550_TARGET {           /* another picture that the same job draws; as large as the first one */
+    unsigned int Index, Format, Offset, Pitch;
+    unsigned int Blend;                 /* like Blend of the job: which parts of it are written */
+    unsigned int Reg;                   /* of its colour in the pixel program */
+} T550_TARGET;
+#define T550_TARGETS        4           /* most pictures of a job, with the first one */
+
+typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTURE, then More times T550_TARGET */
     T550_CMD Head;
     unsigned int   Prim;                /* D3DPRIMITIVETYPE */
     unsigned int   Count;               /* corners or indices */
@@ -129,7 +136,8 @@ typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTU
     unsigned int   ZIndex, ZFormat, ZOffset, ZPitch;
     unsigned int   DepthControl, StencilControl, StencilMask[2];        /* StencilMask: front and back */
     /* the programs */
-    unsigned char  Position, PointReg, Color, Pad1;
+    unsigned char  Position, PointReg, Color;
+    unsigned char  More;                /* pictures after the first one */
     unsigned char  Streams, Links, Textures, Pad;
     T550_STREAM    Stream[T550_STREAMS];
     T550_LINK      Link[T550_LINKS];
@@ -139,7 +147,7 @@ typedef struct _T550_CMD_DRAW_DATA {    /* followed by Textures times T550_TEXTU
 
 typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T550_CMD_FILL_DATA) & 7) == 0 &&
                             (sizeof(T550_CMD_ITEM_DATA) & 7) == 0 && (sizeof(T550_CMD_DRAW_DATA) & 7) == 0 &&
-                            (sizeof(T550_TEXTURE) & 7) == 0 ? 1 : -1];
+                            (sizeof(T550_TEXTURE) & 7) == 0 && (sizeof(T550_TARGET) & 7) == 0 ? 1 : -1];
 
 #define T550_CMDS_MAX       200         /* most jobs in one buffer */
 #define T550_ITEMS_MAX      200
@@ -147,6 +155,16 @@ typedef char T550_CMD_SIZES[(sizeof(T550_CMD_COPY_DATA) & 7) == 0 && (sizeof(T55
 /* what the Direct3D part tells the driver about itself now and then, for the report (escape call) */
 #define T550_STAT_MAGIC     0x35355453u
 #define T550_STATS          6           /* programs that are remembered */
+
+/* a kind of picture and what the driver has found out about it (t550disp/render.c, WantTiles); for the report (registry GpuKinds) */
+#define T550_KINDS          64
+typedef struct _T550_KIND {
+    unsigned int Key, Used;                             /* Used: when it was last seen, 0 = free */
+    unsigned int Seen, Known;                           /* pictures; of them timed */
+    unsigned int Part;                                  /* the part of its areas that is really drawn, in 1/256 */
+    unsigned int Us[2];                                 /* straight into memory, through the chip's own memory; 0 = not measured */
+    unsigned int KPixels;                               /* 1024 pixels that its drawings may touch at most */
+} T550_KIND;
 
 /* the job that took the chip longest, for the report (registry GpuSlow) */
 #define T550_SLOW_DRAWS     28

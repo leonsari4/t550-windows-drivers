@@ -68,7 +68,7 @@ static BOOLEAN One(ULONG N, volatile UCHAR *Mem, ULONG Pa, ULONG *Words, TRIAL_R
         for (x = 0; x < 8; x++)
             tex[y * PITCH / 4 + x] = s_TrialTex[y * 8 + x];
     n = DrawBegin(Words);
-    n += DrawWords(Words + n, d, item, Pa + TARGET_AT, &place);
+    n += DrawWords(Words + n, d, item, Pa + TARGET_AT, &place, NULL);
     if (!Run(Context, Words, n))
         return FALSE;
     Out->Done |= 1u << N;
@@ -247,7 +247,7 @@ static BOOLEAN LayerTrial(volatile UCHAR *Mem, ULONG Pa, UCHAR *Lists, ULONG Lis
             DrawTilesHead((ULONG *)(Lists + TILE_LIST_DRAW), &tiles);
         }
         DrawTilesJob((ULONG *)(Lists + TILE_LIST_DRAW), &tiles, &q.D, item, &texture);
-        n += DrawWords(Words + n, &q.D, item, Pa + STRAIGHT_AT, &texture);
+        n += DrawWords(Words + n, &q.D, item, Pa + STRAIGHT_AT, &texture, NULL);
     }
     if (!Run(Context, Words, n) || !AllTiles(Lists, ListsPa, &tiles, Words, Room, Run, Context)) {
         Out->Hang = DEPTH_LAYERS;
@@ -392,7 +392,7 @@ BOOLEAN DrawBench(ULONG Pa, UCHAR *Lists, ULONG ListsPa, const DRAW_ITEM *Own, U
             if (kind < 2) {
                 n = DrawBegin(Words);
                 for (i = 0; i < layers; i++)
-                    n += DrawWords(Words + n, &q.D, Own, Pa, &texture);
+                    n += DrawWords(Words + n, &q.D, Own, Pa, &texture, NULL);
                 t0 = Clock();
                 if (!Run(Context, Words, n))
                     return FALSE;

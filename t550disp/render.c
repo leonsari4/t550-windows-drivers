@@ -137,8 +137,9 @@ typedef struct _DRAW_OP {
     ULONG              Kind, Size;
     ULONGLONG          Src, Dst;        /* Dst: start of the target's allocation */
     ULONG              Tex[T550_TEXTURES];      /* of the textures' allocations */
-    ULONG              Z, Pad;          /* start of the depth buffer's allocation */
-    T550_CMD_DRAW_DATA D;               /* and its textures */
+    ULONG              Z;               /* start of the depth buffer's allocation */
+    ULONG              Other[T550_TARGETS - 1];         /* of the further pictures' */
+    T550_CMD_DRAW_DATA D;               /* and its textures and further pictures */
 } DRAW_OP;
 
 C_ASSERT(TRIAL_BYTES <= UPLOAD_BYTES && DEPTH_BYTES <= UPLOAD_BYTES && BENCH_BYTES <= UPLOAD_BYTES && DRAW_BEGIN_MAX + DRAW_WORDS_MAX <= AD_WORDS && LIST_WORDS > TILE_HEAD_MAX + 40 * DRAW_WORDS_MAX);
@@ -152,13 +153,9 @@ typedef struct _JOB {
     ULONGLONG AskedUs;                  /* when Windows gave it */
 } JOB;
 
-typedef struct _KIND {                  /* a kind of picture: see WantTiles */
-    ULONG Key, Used;                    /* Used: when it was last seen, 0 = free */
-    ULONG Part, Known, Rests;           /* the part of its areas that is really drawn, in 1/256; how often that was found out; pictures not timed */
-} KIND;
-
 typedef struct _PLAN {                  /* the picture that is being timed */
-    KIND     *Kind;                     /* NULL = none */
+    T550_KIND *Kind;                    /* NULL = none */
+    ULONG     Way;                      /* 0 straight, 1 tiles */
     ULONGLONG Fixed, Areas, FromUs;     /* what it should take, in ns: whatever is drawn, for the whole areas; when it began */
 } PLAN;
 
@@ -212,10 +209,10 @@ typedef struct _RENDER {
     volatile LONG    BenchWanted;       /* measure Cost before the next job: the speed of the chip has changed */
     DRAW_COST        Cost;
     ULONG            Straight;          /* the picture that goes straight into memory in this job, 0 = not decided yet */
-    KIND             Kind[64];
+    T550_KIND        Kind[T550_KINDS];
     ULONG            Kinds, KindClock;
     PLAN             Plan;
-    ULONGLONG        TileSavedUs;       /* what the tiles should have saved */
+    LONGLONG         TileSavedUs;       /* what the tiles have saved, as far as it is known */
     ULONG            TileBlend;         /* pictures that went through the tiles only because of their transparent layers */
     BOOLEAN          TileOpen;          /* jobs are being collected for Tile */
     BOOLEAN          InTiles;           /* they are being drawn */
@@ -595,16 +592,17 @@ static VOID TileRun(RENDER *R)
 
 /*
  * Which way is faster for the picture that o begins? The clip rectangles of its jobs are only an upper limit of what they
- * draw: Windows often gives the whole screen for a narrow strip. But pictures of the same kind come again and again, so the
- * time that one takes tells which part of these areas is really drawn (KIND.Part), and that decides for the next one.
+ * draw: Windows often gives the whole screen for a narrow strip. But pictures of the same kind come again and again (60
+ * times a second). The time that one takes tells which part of these areas is really drawn (Part), and with that what the
+ * other way would take. If this may be of use, the other way is tried once, and then the measured times decide.
  */
 #define CORNER_NS   25                  /* per corner: about ten steps of the chip */
 #define WHOLE       256
 
-static KIND *KindOf(RENDER *R, ULONG Key)
+static T550_KIND *KindOf(RENDER *R, ULONG Key)
 {
-    KIND *k = &R->Kind[0];
-    ULONG i;
+    T550_KIND *k = &R->Kind[0];
+    ULONG      i;
 
     for (i = 0; i < ARRAYSIZE(R->Kind); i++) {
         if (R->Kind[i].Key == Key && R->Kind[i].Used != 0) {
@@ -615,9 +613,9 @@ static KIND *KindOf(RENDER *R, ULONG Key)
             k = &R->Kind[i];            /* else the one that was not needed for the longest time */
     }
     if (i == ARRAYSIZE(R->Kind)) {
+        RtlZeroMemory(k, sizeof(*k));
         k->Key = Key;
         k->Part = WHOLE;
-        k->Known = 0;
         R->Kinds++;
     }
     k->Used = ++R->KindClock;
@@ -627,15 +625,19 @@ static KIND *KindOf(RENDER *R, ULONG Key)
 /* the picture that is being timed is complete, or something else follows: what does its time say? */
 static VOID Learn(RENDER *R)
 {
-    PLAN     *p = &R->Plan;
-    KIND     *k = p->Kind;
-    ULONGLONG ns, part;
+    PLAN      *p = &R->Plan;
+    T550_KIND *k = p->Kind;
+    ULONGLONG  ns, part;
+    unsigned int *us;
 
     if (!k)
         return;
     p->Kind = NULL;
     DrawRun(R);
-    ns = (TimeUs() - p->FromUs) * 1000;
+    ns = (TimeUs() - p->FromUs) * 1000 + 1;
+    us = &k->Us[p->Way];
+    *us = *us != 0 ? (3 * *us + (ULONG)(ns / 1000)) / 4 : (ULONG)(ns / 1000);
+    *us = max(*us, 1);
     part = ns <= p->Fixed ? 0 : (ns - p->Fixed) * WHOLE / max(p->Areas, 1);
     part = min(part, WHOLE);
     k->Part = k->Known ? (3 * k->Part + (ULONG)part) / 4 : (ULONG)part;
@@ -650,8 +652,8 @@ static BOOLEAN WantTiles(RENDER *R, const DRAW_OP *o, const UCHAR *End, BOOLEAN 
     ULONG         key = 0, i;
     T550_BOX      box = o->D.Clip;
     DRAW_TILES    t;
-    KIND         *kind;
-    BOOLEAN       want;
+    T550_KIND    *kind;
+    ULONG         way, kpixels = 0;
     const BOOLEAN can = !R->NoTiles && DrawTilesFor(&t, &o->D, (ULONG)o->Dst, 0, FALSE, R->Own, NULL);
 
     *Deep = FALSE;
@@ -667,7 +669,7 @@ static BOOLEAN WantTiles(RENDER *R, const DRAW_OP *o, const UCHAR *End, BOOLEAN 
         p += q->Size;
         if (q->Kind == OP_ITEM)
             continue;
-        if (q->Kind != OP_DRAW || q->Dst + d->Offset != o->Dst + o->D.Offset || d->Width != o->D.Width || d->Height != o->D.Height || d->Format != o->D.Format)
+        if (q->Kind != OP_DRAW || d->More != 0 || q->Dst + d->Offset != o->Dst + o->D.Offset || d->Width != o->D.Width || d->Height != o->D.Height || d->Format != o->D.Format)
             break;
         if (R->HasDepth && DrawDepth(d)) {
             *Deep = TRUE;
@@ -678,6 +680,7 @@ static BOOLEAN WantTiles(RENDER *R, const DRAW_OP *o, const UCHAR *End, BOOLEAN 
         w = (ULONG)(d->Clip.Right - d->Clip.Left);
         h = (ULONG)(d->Clip.Bottom - d->Clip.Top);
         job = R->Cost.Job + (ULONGLONG)d->Count * CORNER_NS;    /* once more in every tile */
+        kpixels += w * h / 1024;
         fixed[0] += job;
         fixed[1] += job * DrawTilesCount(&t, &d->Clip);
         areas[0] += (ULONGLONG)w * h * (DrawBlends(d) ? R->Cost.Blend : R->Cost.Opaque) / 1024;
@@ -692,19 +695,26 @@ static BOOLEAN WantTiles(RENDER *R, const DRAW_OP *o, const UCHAR *End, BOOLEAN 
         return FALSE;
     fixed[1] += (ULONGLONG)DrawTilesCount(&t, &box) * R->Cost.Tile;
     kind = KindOf(R, key);
+    kind->Seen++;
+    kind->KPixels = kpixels;
     for (i = 0; i < 2; i++)
-        ns[i] = fixed[i] + areas[i] * kind->Part / WHOLE;
-    want = ns[1] + ns[1] / 8 < ns[0];
-    if (want)
-        R->TileSavedUs += (ns[0] - ns[1]) / 1000;
-    else if (kind->Known != 0 && ++kind->Rests % 32 != 0)
+        ns[i] = kind->Us[i] != 0 ? (ULONGLONG)kind->Us[i] * 1000 : fixed[i] + areas[i] * kind->Part / WHOLE;
+    way = ns[1] + (kind->Us[1] == 0 ? ns[1] / 8 : 0) < ns[0];
+    if (kind->Seen % 1024 == 0)
+        kind->Us[!way] = 0;             /* too old by now */
+    else if (kind->Seen % 16 == 0 && kind->Us[!way] == 0 && kind->Us[way] != 0 && ns[!way] < 3 * ns[way])
+        way = !way;                     /* once, to be sure */
+    if (way)
+        R->TileSavedUs += (LONGLONG)(ns[0] - ns[1]) / 1000;
+    else if (kind->Us[0] != 0 && kind->Seen % 32 != 0)
         return FALSE;                   /* timing it costs a little, too: only now and then */
     DrawRun(R);                         /* what came before it */
     R->Plan.Kind = kind;
-    R->Plan.Fixed = fixed[want];
-    R->Plan.Areas = areas[want];
+    R->Plan.Way = way;
+    R->Plan.Fixed = fixed[way];
+    R->Plan.Areas = areas[way];
     R->Plan.FromUs = TimeUs();
-    return want;
+    return way != 0;
 }
 
 /* a job for the tiles; the first one opens them. FALSE = draw it straight into memory, without a depth test */
@@ -719,14 +729,14 @@ static BOOLEAN TileJob(RENDER *R, const DRAW_OP *o, const UCHAR *End)
         R->Plan.Kind = NULL;            /* only a part of the picture: its time says nothing */
         TileRun(R);
     }
-    if (R->TileOpen && !DrawTilesSame(&R->Tile, &o->D, (ULONG)o->Dst, o->Z))
+    if (R->TileOpen && (o->D.More != 0 || !DrawTilesSame(&R->Tile, &o->D, (ULONG)o->Dst, o->Z)))
         TileRun(R);
     if (!R->TileOpen) {
         if (R->LastTarget != target) {
             Learn(R);
             R->Straight = 0;
         }
-        if (!R->HasTiles || (depth && !R->HasDepth) || (R->Straight == target && !depth))
+        if (!R->HasTiles || (depth && !R->HasDepth) || (R->Straight == target && !depth) || o->D.More != 0)     /* several pictures: only straight, without a depth test */
             return FALSE;
         if (!WantTiles(R, o, End, &deep)) {
             R->Straight = target;       /* the rest of this picture, too */
@@ -806,6 +816,10 @@ static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o, const UCHAR *End)
         if (!Seg(R, o->Tex[i], DrawTextureEnd(&t[i])))
             return FALSE;
     }
+    for (i = 0; i < o->D.More; i++) {
+        if (!Seg(R, o->Other[i], DrawOtherEnd(&o->D, i)))
+            return FALSE;
+    }
     if (TileJob(R, o, End)) {
         NoteDraw(R, o);
         R->LastTarget = (ULONG)o->Dst + o->D.Offset;
@@ -820,7 +834,7 @@ static BOOLEAN DoDraw(RENDER *R, const DRAW_OP *o, const UCHAR *End)
         R->WordCount += DrawSync(R->Words + R->WordCount);
     NoteDraw(R, o);
     R->LastTarget = (ULONG)o->Dst + o->D.Offset;
-    R->WordCount += DrawWords(R->Words + R->WordCount, &o->D, R->Item, (ULONG)o->Dst, o->Tex);
+    R->WordCount += DrawWords(R->Words + R->WordCount, &o->D, R->Item, (ULONG)o->Dst, o->Tex, o->Other);
     R->Draws++;
     return TRUE;
 }
@@ -1185,6 +1199,8 @@ static VOID FullReport(RENDER *R, HANDLE k)
         KeReleaseInStackQueuedSpinLock(&q);
         RtlInitUnicodeString(&v, L"GpuDepth");
         (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->DepthTrial, sizeof(R->DepthTrial));
+        RtlInitUnicodeString(&v, L"GpuKinds");      /* a torn number in the report does no harm */
+        (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, R->Kind, sizeof(R->Kind));
         RtlInitUnicodeString(&v, L"GpuSlow");
         (VOID)ZwSetValueKey(k, &v, 0, REG_BINARY, &R->Slow, sizeof(R->Slow));
         RtlInitUnicodeString(&v, L"GpuPrograms");
@@ -1226,7 +1242,7 @@ static VOID FullReport(RENDER *R, HANDLE k)
     RegPut(k, L"TileRuns", R->TileRuns);
     RegPut(k, L"TileBlend", R->TileBlend);
     RegPut(k, L"TileHangs", R->TileHangs);
-    RegPut(k, L"TileSavedMs", (ULONG)(R->TileSavedUs / 1000));
+    RegPut(k, L"TileSavedMs", (ULONG)(max(R->TileSavedUs, 0) / 1000));
     RegPut(k, L"TileKinds", R->Kinds);
     RegPut(k, L"CostOpaque", R->Cost.Opaque);
     RegPut(k, L"CostBlend", R->Cost.Blend);
@@ -2128,6 +2144,13 @@ static NTSTATUS APIENTRY RPatch(const HANDLE Adapter, const DXGKARG_PATCH *A)
                     return STATUS_INVALID_PARAMETER;
                 w->Tex[i] = (ULONG)A->pAllocationList[t[i].Index].PhysicalAddress.QuadPart;
             }
+            for (i = 0; i < w->D.More; i++) {
+                const ULONG n = DrawOthers(&w->D)[i].Index;
+
+                if (n >= A->AllocationListSize)
+                    return STATUS_INVALID_PARAMETER;
+                w->Other[i] = (ULONG)A->pAllocationList[n].PhysicalAddress.QuadPart;
+            }
         }
         at += o->Size;
     }
@@ -2256,6 +2279,12 @@ static BOOLEAN MakeDraw(const DXGKARG_RENDER *A, DRAW_OP *o, ULONG Bytes, const 
             return FALSE;
         o->Tex[i] = (ULONG)l->PhysicalAddress.QuadPart;
     }
+    for (i = 0; i < o->D.More; i++) {
+        l = ListIn(A, DrawOthers(&o->D)[i].Index, DrawOtherEnd(&o->D, i));
+        if (!l)
+            return FALSE;
+        o->Other[i] = (ULONG)l->PhysicalAddress.QuadPart;
+    }
     return TRUE;
 }
 
@@ -2315,7 +2344,7 @@ static NTSTATUS RenderJobs(DXGKARG_RENDER *A, UCHAR *Priv, UCHAR **End, DRAW_ITE
             ULONG    i, bytes = h->Size;
 
             size = (FIELD_OFFSET(DRAW_OP, D) + bytes + 15) & ~15u;
-            if (bytes < sizeof(o->D) || bytes > sizeof(o->D) + T550_TEXTURES * sizeof(T550_TEXTURE) || left < size)
+            if (bytes < sizeof(o->D) || bytes > sizeof(o->D) + T550_TEXTURES * sizeof(T550_TEXTURE) + (T550_TARGETS - 1) * sizeof(T550_TARGET) || left < size)
                 return STATUS_ILLEGAL_INSTRUCTION;
             RtlZeroMemory(o, FIELD_OFFSET(DRAW_OP, D));
             o->Kind = OP_DRAW;
@@ -2329,6 +2358,8 @@ static NTSTATUS RenderJobs(DXGKARG_RENDER *A, UCHAR *Priv, UCHAR **End, DRAW_ITE
                 USE(o->D.ZIndex);
             for (i = 0; i < o->D.Textures; i++)
                 USE(((const T550_TEXTURE *)(&o->D + 1))[i].Index);
+            for (i = 0; i < o->D.More; i++)
+                USE(DrawOthers(&o->D)[i].Index);
         } else {
             OP *o = (OP *)Priv;
 

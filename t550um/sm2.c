@@ -1,5 +1,5 @@
 /*
- * sm2.c - shader model 2 -> Adreno a3xx (see sm2.h)
+ * sm2.c - shader model 2 (2.0, 2.x) -> Adreno a3xx (see sm2.h)
  *
  * Direct3D's programs work on groups of four numbers, the chip on single ones: every instruction becomes one or more
  * for each number that is written.  Encodings, waiting times and flags follow Mesa's ir3 compiler (isa/ir3-cat*.xml,
@@ -19,9 +19,10 @@ enum {                                  /* kind << 8 | number (bits 53-58, cat3:
     I_FLOOR = 0x209, I_RNDNE = 0x20B, I_BARY = 0x239,
     I_MAD = 0x307, I_SEL = 0x309,
     I_RCP = 0x400, I_RSQ = 0x401, I_LOG2 = 0x402, I_EXP2 = 0x403, I_SIN = 0x404, I_COS = 0x405,
-    I_SAM = 0x503, I_SAMB = 0x504
+    I_SAM = 0x503, I_SAMB = 0x504, I_DSX = 0x50E, I_DSY = 0x50F
 };
 #define KIND(op) ((op) >> 8)
+#define ALONE(op) ((op) == I_DSX || (op) == I_DSY)      /* one number in, one out; the rest of this kind reads neighbours and gives four */
 
 enum { C_LT, C_LE, C_GT, C_GE, C_EQ, C_NE };
 
@@ -35,21 +36,27 @@ typedef struct _SRC {
 } SRC;
 
 typedef struct _INS {
-    unsigned short Op;
-    unsigned char  Dst, Mask;           /* Mask: number of results after Dst (cat5: bits) */
+    unsigned short Op, Dst;
+    unsigned char  Mask;                /* number of results after Dst (cat5: bits) */
     unsigned char  Sat, Cond, N, Samp, Three, Last;
     U32            Imm;
     SRC            S[3];
 } INS;
 
-#define P0       248                    /* p0.x, the condition of kill */
-#define A0       244                    /* a0.x, the index for constants */
-#define REGS     192                    /* 48 registers */
-#define MAX_INS  900
+/* numbers while the program is made: there may be more of them than the chip has; Pack gives them their final places */
+#define REGS     640
+#define CHIPREGS 192                    /* 48 registers */
+#define P0       (REGS + 0)             /* p0.x, the condition of kill */
+#define A0       (REGS + 1)             /* a0.x, the index for constants */
+#define HALF0    (REGS + 2)             /* hr0.x */
+#define NUMS     (REGS + 8)
+#define NOWHERE  0xFFFF
+#define MAX_INS  2400
+#define LEVELS   24                     /* most if and loops inside each other */
 
 typedef struct _USE {                   /* what an instruction reads and writes */
-    unsigned char Src[8], Dst[4];
-    U32           Srcs, Dsts;
+    unsigned short Src[8], Dst[4];
+    U32            Srcs, Dsts;
 } USE;
 
 typedef struct _TR {
@@ -61,8 +68,8 @@ typedef struct _TR {
     U32         N;
     USE         Use[MAX_INS];           /* of I, as long as Known says so (UseOf) */
     unsigned char Known[MAX_INS];
-    /* where Direct3D's registers live: first number of the group of four, SH_NONE = nowhere yet */
-    unsigned char Temp[32], In[16], Tex[8], Out[16], Addr;
+    /* where Direct3D's registers live: first number of the group of four, NOWHERE = not yet */
+    unsigned short Temp[32], In[16], Tex[8], Out[16], Addr, Pred;
     U32         Next;                   /* next free group */
     U32         Scratch, ScratchTop;    /* numbers for one instruction, and the most ever used */
     U32         ScratchBase;
@@ -72,6 +79,20 @@ typedef struct _TR {
     U32         DefVal[256][4];
     int         Relative;
     unsigned char Read[16], ReadT[8];   /* components of the inputs that are read (pixel program) */
+    /*
+     * if, else and loops: the chip runs straight on.  Both branches are worked out, and a result only counts if its
+     * branch is the right one: number Act is not 0 then.  Loops have a known number of rounds and are written out.
+     */
+    unsigned short Level[LEVELS], Act;  /* the group of each level: x = this branch is taken (loop: not left yet) */
+    U32         Deep;
+    struct {
+        U32 Loop, Start, Rounds;        /* 0 = if; where the first round begins; rounds left */
+        int Index, Step;                /* aL */
+    } L[LEVELS];
+    int         Cond;                   /* some condition decides about the current instruction */
+    SRC         When[4];                /* ... this one, for every component */
+    unsigned char DefdI[16], DefdB[16];
+    int         DefI[16][4], DefB[16];
 } TR;
 
 static void Zero(void *P, unsigned long N)      /* volatile: no call of memset, which is not there */
@@ -124,7 +145,7 @@ static INS *Put(TR *t, U32 Op, U32 Dst)
     i = &t->I[t->N++];
     Zero(i, sizeof(*i));
     i->Op = (unsigned short)Op;
-    i->Dst = (unsigned char)Dst;
+    i->Dst = (unsigned short)Dst;
     i->Mask = 1;
     return i;
 }
@@ -319,6 +340,18 @@ static SRC Cmp(TR *t, U32 Cond, SRC a, SRC b)
     return Reg(r);
 }
 
+/* place of an on/off constant that comes with the drawing: 4 times 1 or 0 */
+static U32 BoolPlace(TR *t, U32 N)
+{
+    U32 i;
+
+    for (i = 0; i < t->P->Consts; i++) {
+        if (t->P->Const[i].From == SH_CONST_BOOL + N)
+            return i;
+    }
+    return ConstPlace(t, SH_CONST_BOOL + N, 0);
+}
+
 static SRC Zero0(void)
 {
     SRC s = {0, F_INT, 0, 0};
@@ -355,20 +388,20 @@ static SRC TmpMad(TR *t, SRC a, SRC b, SRC c)
 #define TYPE(tok)   (((tok) >> 28 & 7) | ((tok) >> 8 & 0x18))
 #define INDEX(tok)  ((tok) & 0x7FF)
 
-enum { R_TEMP, R_INPUT, R_CONST, R_ADDR, R_RAST, R_ATTR, R_TEXOUT, R_INTC, R_COLOUT, R_DEPTH, R_SAMPLER, R_BOOLC = 14, R_LOOP };
+enum { R_TEMP, R_INPUT, R_CONST, R_ADDR, R_RAST, R_ATTR, R_TEXOUT, R_INTC, R_COLOUT, R_DEPTH, R_SAMPLER, R_BOOLC = 14, R_LOOP, R_PRED = 19 };
 
 typedef struct _ARG {                   /* a source with four components */
     SRC S[4];
 } ARG;
 
-static U32 Group(TR *t, unsigned char *Slot)
+static U32 Group(TR *t, unsigned short *Slot)
 {
-    if (*Slot == SH_NONE) {
+    if (*Slot == NOWHERE) {
         if (t->Next + 4 > REGS) {
             Fail(t, SH_BIG);
             return 0;
         }
-        *Slot = (unsigned char)t->Next;
+        *Slot = (unsigned short)t->Next;
         t->Next += 4;
     }
     return *Slot;
@@ -377,8 +410,8 @@ static U32 Group(TR *t, unsigned char *Slot)
 /* the source at *At, only the components in Need are looked at; moves on */
 static ARG Source(TR *t, U32 *At, U32 Need)
 {
-    const U32 tok = t->T[(*At)++], type = TYPE(tok), n = INDEX(tok), mod = tok >> 24 & 15;
-    U32 k, base = 0, file = F_REG, rel = tok >> 13 & 1;
+    const U32 tok = t->T[(*At)++], type = TYPE(tok), mod = tok >> 24 & 15;
+    U32 k, n = INDEX(tok), base = 0, file = F_REG, rel = tok >> 13 & 1;
     SRC idx = Reg(0);
     ARG a;
 
@@ -390,11 +423,21 @@ static ARG Source(TR *t, U32 *At, U32 Need)
     if (rel) {                          /* c[n + a0.x]: the next word names the index */
         const U32 r = t->T[(*At)++];
 
-        if (type != R_CONST || TYPE(r) != R_ADDR || t->Pixel || t->Addr == SH_NONE) {
+        if (type == R_CONST && TYPE(r) == R_LOOP) {     /* aL is known: the loop is written out */
+            for (k = t->Deep; k > 0 && !(t->L[k - 1].Loop == 2); k--) {
+            }
+            if (k == 0) {
+                Fail(t, SH_BAD);
+                return a;
+            }
+            n += (U32)t->L[k - 1].Index;
+            rel = 0;
+        } else if (type != R_CONST || TYPE(r) != R_ADDR || t->Pixel || t->Addr == NOWHERE) {
             Fail(t, SH_BAD);
             return a;
+        } else {
+            idx = Reg(t->Addr + (r >> 16 & 3));
         }
-        idx = Reg(t->Addr + (r >> 16 & 3));
     }
     switch (type) {
     case R_TEMP:
@@ -405,14 +448,14 @@ static ARG Source(TR *t, U32 *At, U32 Need)
         base = Group(t, &t->Temp[n]);
         break;
     case R_INPUT:
-        if (n >= 16 || t->In[n] == SH_NONE) {
+        if (n >= 16 || t->In[n] == NOWHERE) {
             Fail(t, SH_BAD);
             return a;
         }
         base = t->In[n];
         break;
     case R_ADDR:                        /* pixel program: texture coordinates */
-        if (!t->Pixel || n >= 8 || t->Tex[n] == SH_NONE) {
+        if (!t->Pixel || n >= 8 || t->Tex[n] == NOWHERE) {
             Fail(t, SH_BAD);
             return a;
         }
@@ -468,7 +511,35 @@ static int Reads(const TR *t, U32 At, U32 End, U32 Tok)
     return 0;
 }
 
-static DEST Dest(TR *t, U32 *At, U32 End)
+/* is the instruction at hand one with a condition of its own, (p0)? The word after the target names it */
+static void Condition(TR *t, U32 *At, U32 Predicated)
+{
+    U32 tok, k;
+
+    t->Cond = t->Deep != 0;
+    for (k = 0; k < 4; k++)
+        t->When[k] = Reg(t->Act);
+    if (!Predicated)
+        return;
+    tok = t->T[(*At)++];
+    if (TYPE(tok) != R_PRED || INDEX(tok) != 0 || t->Pred == NOWHERE || ((tok >> 24 & 15) != 0 && (tok >> 24 & 15) != 13)) {
+        Fail(t, SH_BAD);
+        return;
+    }
+    for (k = 0; k < 4; k++) {
+        const U32 r = Some(t, 1);
+        const SRC p = Reg(t->Pred + (tok >> (16 + 2 * k) & 3)), yes = t->Deep ? Reg(t->Act) : Num(t, 1.0f), no = Num(t, 0.0f);
+
+        if ((tok >> 24 & 15) == 13)
+            Sel(t, r, p, no, yes);
+        else
+            Sel(t, r, p, yes, no);
+        t->When[k] = Reg(r);
+    }
+    t->Cond = 1;
+}
+
+static DEST Dest(TR *t, U32 *At, U32 End, U32 Predicated)
 {
     const U32 tok = t->T[(*At)++], type = TYPE(tok), n = INDEX(tok);
     DEST d;
@@ -499,7 +570,8 @@ static DEST Dest(TR *t, U32 *At, U32 End)
         Fail(t, SH_BAD);
         return d;
     }
-    d.Move = d.Sat || (type == R_TEMP && Reads(t, *At, End, tok));
+    Condition(t, At, Predicated);
+    d.Move = d.Sat || t->Cond || (type == R_TEMP && Reads(t, *At, End, tok));
     k = d.Move ? Some(t, 4) : d.Base;
     d.T[0] = k;
     d.T[1] = k + 1;
@@ -517,10 +589,19 @@ static void Done(TR *t, const DEST *d)
     for (k = 0; k < 4; k++) {
         if (!(d->Mask >> k & 1))
             continue;
-        if (d->Sat)
+        if (t->Cond) {
+            U32 v = d->T[k];
+
+            if (d->Sat) {
+                v = Some(t, 1);
+                Two(t, I_MAX, v, Reg(d->T[k]), Reg(d->T[k]))->Sat = 1;
+            }
+            Sel(t, d->Base + k, t->When[k], Reg(v), Reg(d->Base + k));
+        } else if (d->Sat) {
             Two(t, I_MAX, d->Base + k, Reg(d->T[k]), Reg(d->T[k]))->Sat = 1;
-        else
+        } else {
             One(t, I_MOV, d->Base + k, Reg(d->T[k]));
+        }
     }
 }
 
@@ -584,6 +665,25 @@ static void Declare(TR *t)
             t->Defd[n] = 1;
             for (k = 0; k < 4; k++)
                 t->DefVal[n][k] = t->T[at + 2 + k];
+        } else if (op == 48) {          /* defi i#, 4 whole numbers */
+            const U32 n = INDEX(t->T[at + 1]);
+
+            if (len != 5 || TYPE(t->T[at + 1]) != R_INTC || n >= 16) {
+                Fail(t, SH_BAD);
+                return;
+            }
+            t->DefdI[n] = 1;
+            for (k = 0; k < 4; k++)
+                t->DefI[n][k] = (int)t->T[at + 2 + k];
+        } else if (op == 47) {          /* defb b#, 0 or not */
+            const U32 n = INDEX(t->T[at + 1]);
+
+            if (len != 2 || TYPE(t->T[at + 1]) != R_BOOLC || n >= 16) {
+                Fail(t, SH_BAD);
+                return;
+            }
+            t->DefdB[n] = 1;
+            t->DefB[n] = t->T[at + 2] != 0;
         } else if (op == 31) {          /* dcl */
             const U32 what = t->T[at + 1], reg = t->T[at + 2], n = INDEX(reg);
 
@@ -611,9 +711,9 @@ static void Declare(TR *t)
 
                 if (!(s & 0x80000000u))
                     continue;
-                if (TYPE(s) == R_CONST && (s >> 13 & 1))
-                    t->Relative = 1;
-                if (k == at + 1 && op != 65)        /* the target; only texkill reads there */
+                if (TYPE(s) == R_CONST && (s >> 13 & 1) && k < at + len && TYPE(t->T[k + 1]) != R_LOOP)
+                    t->Relative = 1;    /* c[a0 + n]; with aL the place is known */
+                if (k == at + 1 && op != 65 && op != 41 && op != 45)        /* the target; only texkill, if_lt and break_lt read there */
                     continue;
                 {
                     U32 c, m = 0;
@@ -642,9 +742,9 @@ static void Declare(TR *t)
     }
     if (!t->Pixel) {
         for (k = 0; k < 16; k++) {
-            if (t->In[k] == SH_NONE)
+            if (t->In[k] == NOWHERE)
                 continue;
-            t->In[k] = SH_NONE;
+            t->In[k] = NOWHERE;
             p->Input[p->Inputs].Usage = (unsigned char)(usage[k] & 31);
             p->Input[p->Inputs].Index = (unsigned char)(usage[k] >> 16 & 15);
             p->Input[p->Inputs].Reg = (unsigned char)Group(t, &t->In[k]);
@@ -658,11 +758,11 @@ static void Declare(TR *t)
         const int tex = k < 8;
         const U32 n = tex ? k : k - 8;
         const U32 m = !((tex ? ps_t : ps_v) >> n & 1) ? 0 : tex ? t->ReadT[n] : t->Read[n];
-        unsigned char *slot = tex ? &t->Tex[n] : &t->In[n];
+        unsigned short *slot = tex ? &t->Tex[n] : &t->In[n];
         U32 c, r;
 
-        if (*slot != SH_NONE)
-            *slot = SH_NONE;
+        if (*slot != NOWHERE)
+            *slot = NOWHERE;
         else
             continue;
         r = Group(t, slot);
@@ -695,7 +795,7 @@ static void Declare(TR *t)
 static const unsigned char g_Sources[96] = {    /* how many sources, + 1; 0 = not known here */
     [0] = 1, [1] = 2, [2] = 3, [3] = 3, [4] = 4, [5] = 3, [6] = 2, [7] = 2, [8] = 3, [9] = 3, [10] = 3, [11] = 3, [12] = 3, [13] = 3,
     [14] = 2, [15] = 2, [16] = 2, [17] = 3, [18] = 4, [19] = 2, [20] = 3, [21] = 3, [22] = 3, [23] = 3, [24] = 3, [32] = 3, [33] = 3,
-    [34] = 2, [35] = 2, [36] = 2, [37] = 2, [46] = 2, [78] = 2, [79] = 2, [88] = 4, [90] = 4,
+    [34] = 2, [35] = 2, [36] = 2, [37] = 2, [46] = 2, [78] = 2, [79] = 2, [88] = 4, [90] = 4, [91] = 2, [92] = 2, [94] = 3,
 };
 
 static ARG Row(TR *t, U32 Tok, U32 Add)         /* row Add of the matrix that starts at Tok */
@@ -711,42 +811,229 @@ static ARG Row(TR *t, U32 Tok, U32 Add)         /* row Add of the matrix that st
     return a;
 }
 
-static void Translate(TR *t, U32 At)
+/* number Act = all levels together */
+static void Together(TR *t)
+{
+    U32 k;
+
+    for (k = 0; k < t->Deep; k++) {
+        if (k == 0)
+            One(t, I_MOV, t->Act, Reg(t->Level[0]));
+        else
+            Sel(t, t->Act, Reg(t->Level[k]), Reg(t->Act), Num(t, 0.0f));
+    }
+}
+
+static const unsigned char g_Compare[8] = {255, C_GT, C_EQ, C_GE, C_LT, C_NE, C_LE, 255};      /* D3DSPC_*, bits 16-18 of the instruction */
+
+/* the condition of if, if_lt, break_lt...: a number that is not 0 if it holds; at = its first word */
+static SRC Asked(TR *t, U32 Op, U32 How, U32 *At, U32 End)
+{
+    SRC v = Reg(0);
+
+    if (Op == 41 || Op == 45) {         /* two numbers are compared */
+        ARG a, b;
+
+        a = Source(t, At, 1);
+        b = Source(t, At, 1);
+        if (g_Compare[How & 7] == 255)
+            Fail(t, SH_BAD);
+        else if (!t->Err)
+            v = Cmp(t, g_Compare[How & 7], a.S[0], b.S[0]);
+    } else {
+        const U32 tok = *At < End ? t->T[(*At)++] : 0, n = INDEX(tok), no = (tok >> 24 & 15) == 13;
+
+        if ((tok >> 24 & 15) != 0 && !no) {
+            Fail(t, SH_BAD);
+        } else if (TYPE(tok) == R_BOOLC && n < 16) {
+            v = Num(t, 0.0f);
+            if (t->DefdB[n])
+                v = Num(t, t->DefB[n] ? 1.0f : 0.0f);
+            else
+                v.Num = (unsigned short)(4 * BoolPlace(t, n));
+        } else if (TYPE(tok) == R_PRED && n == 0 && t->Pred != NOWHERE) {
+            v = Reg(t->Pred + (tok >> 16 & 3));
+        } else {
+            Fail(t, SH_BAD);
+        }
+        v = v.File == F_CONST ? InReg(t, v) : v;
+        if (no && !t->Err) {
+            const U32 r = Some(t, 1);
+
+            Sel(t, r, v, Num(t, 0.0f), Num(t, 1.0f));
+            v = Reg(r);
+        }
+    }
+    if (*At != End)
+        Fail(t, SH_BAD);
+    return v;
+}
+
+/* if, else, endif, rep, loop and their ends. Returns the word to go on with, 0 = it is another instruction */
+static U32 Flow(TR *t, U32 At)
 {
     const U32 op = t->T[At] & 0xFFFF, len = Length(t, At), end = At + 1 + len;
+    U32 at = At + 1, k;
+
+    switch (op) {
+    case 40: case 41: {                 /* if, if_lt and the like */
+        SRC v;
+
+        t->Scratch = 0;
+        if (t->Deep >= LEVELS) {
+            Fail(t, SH_BIG);
+            return end;
+        }
+        v = Asked(t, op, t->T[At] >> 16, &at, end);
+        if (t->Err)
+            return end;
+        One(t, I_MOV, t->Level[t->Deep], v);
+        t->L[t->Deep].Loop = 0;
+        t->Deep++;
+        Together(t);
+        return end;
+    }
+    case 42:                            /* else */
+    case 43:                            /* endif */
+        t->Scratch = 0;
+        if (t->Deep == 0 || t->L[t->Deep - 1].Loop != 0 || len != 0) {
+            Fail(t, SH_BAD);
+            return end;
+        }
+        if (op == 42) {
+            const U32 c = t->Level[t->Deep - 1];
+
+            Sel(t, c, Reg(c), Num(t, 0.0f), Num(t, 1.0f));
+        } else {
+            t->Deep--;
+        }
+        Together(t);
+        return end;
+    case 27: case 38: {                 /* loop aL, i#; rep i# */
+        const U32 tok = len == (op == 27 ? 2u : 1u) ? t->T[end - 1] : 0, n = INDEX(tok);
+
+        t->Scratch = 0;
+        if (TYPE(tok) != R_INTC || n >= 16) {
+            Fail(t, SH_BAD);
+            return end;
+        }
+        if (!t->DefdI[n]) {             /* the number of rounds comes with the drawing */
+            Fail(t, SH_LATER);
+            return end;
+        }
+        if (t->Deep >= LEVELS || t->DefI[n][0] > 255) {
+            Fail(t, SH_BIG);
+            return end;
+        }
+        if (t->DefI[n][0] <= 0) {       /* no round at all: on behind its end */
+            U32 inside = 1, to = end;
+
+            while (t->T[to] != 0xFFFF) {
+                const U32 e = t->T[to] & 0xFFFF;
+
+                to += 1 + Length(t, to);
+                if (e == 27 || e == 38)
+                    inside++;
+                if ((e == 29 || e == 39) && --inside == 0)
+                    return to;
+            }
+            Fail(t, SH_BAD);
+            return end;
+        }
+        One(t, I_MOV, t->Level[t->Deep], Num(t, 1.0f));
+        t->L[t->Deep].Loop = op == 27 ? 2 : 1;
+        t->L[t->Deep].Start = end;
+        t->L[t->Deep].Rounds = (U32)t->DefI[n][0];
+        t->L[t->Deep].Index = t->DefI[n][1];
+        t->L[t->Deep].Step = t->DefI[n][2];
+        t->Deep++;
+        Together(t);
+        return end;
+    }
+    case 29: case 39:                   /* endloop, endrep: the next round, or on */
+        t->Scratch = 0;
+        if (t->Deep == 0 || t->L[t->Deep - 1].Loop != (op == 29 ? 2u : 1u)) {
+            Fail(t, SH_BAD);
+            return end;
+        }
+        k = t->Deep - 1;
+        if (--t->L[k].Rounds != 0) {
+            t->L[k].Index += t->L[k].Step;
+            return t->L[k].Start;
+        }
+        t->Deep--;
+        Together(t);
+        return end;
+    case 44: case 45: case 96: {        /* break, break_lt and the like, breakp */
+        SRC v;
+
+        t->Scratch = 0;
+        for (k = t->Deep; k > 0 && t->L[k - 1].Loop == 0; k--) {
+        }
+        if (k == 0) {
+            Fail(t, SH_BAD);
+            return end;
+        }
+        v = op == 44 ? Reg(t->Act) : Asked(t, op, t->T[At] >> 16, &at, end);
+        if (t->Err)
+            return end;
+        if (op != 44) {                 /* only if this place is reached at all */
+            const U32 r = Some(t, 1);
+
+            Sel(t, r, v, Reg(t->Act), Num(t, 0.0f));
+            v = Reg(r);
+        }
+        Sel(t, t->Level[k - 1], v, Num(t, 0.0f), Reg(t->Level[k - 1]));
+        Together(t);
+        return end;
+    }
+    default:
+        return 0;
+    }
+}
+
+static void Translate(TR *t, U32 At)
+{
+    const U32 op = t->T[At] & 0xFFFF, len = Length(t, At), end = At + 1 + len, pred = t->T[At] >> 28 & 1;
     U32 at = At + 1, k, need;
     ARG a, b, c;
     DEST d;
     SRC v;
 
     t->Scratch = 0;
-    if (op == 0 || op == 31 || op == 81 || op == 0xFFFE)
+    if (op == 0 || op == 31 || op == 81 || op == 47 || op == 48 || op == 0xFFFE)
         return;
     if (op == 65) {                     /* texkill: no pixel if x, y or z is below 0 */
         const U32 tok = t->T[at], n = INDEX(tok), mask = tok >> 16 & 7;
         U32 base;
 
-        if (!t->Pixel || len != 1 || !((TYPE(tok) == R_TEMP && n < 32) || (TYPE(tok) == R_ADDR && n < 8 && t->Tex[n] != SH_NONE))) {
+        if (!t->Pixel || len != 1 || !((TYPE(tok) == R_TEMP && n < 32) || (TYPE(tok) == R_ADDR && n < 8 && t->Tex[n] != NOWHERE)) || pred) {
             Fail(t, SH_BAD);
             return;
         }
         base = TYPE(tok) == R_TEMP ? Group(t, &t->Temp[n]) : t->Tex[n];
         for (k = 0; k < 3; k++) {
+            SRC x = Reg(base + k);
+
             if (!(mask >> k & 1))
                 continue;
-            Two(t, I_CMPS, P0, Reg(base + k), Zero0())->Cond = C_LT;
+            if (t->Deep) {              /* on the other branch it does not count */
+                x = Reg(Some(t, 1));
+                Sel(t, x.Num, Reg(t->Act), Reg(base + k), Num(t, 0.0f));
+            }
+            Two(t, I_CMPS, P0, x, Zero0())->Cond = C_LT;
             Put(t, I_KILL, SH_NONE)->N = 0;
         }
         t->P->Kills = 1;
         return;
     }
     if (op == 66) {                     /* texld dst, coordinates, sampler */
-        const U32 how = t->T[At] >> 16 & 0xFF, s = len == 3 ? t->T[At + 3] : 0, n = INDEX(s);
+        const U32 how = t->T[At] >> 16 & 0xFF, s = len >= 3 ? t->T[At + len] : 0, n = INDEX(s);
         const U32 kind = n < 16 ? t->P->SamplerKind[n] : 0, coords = kind == 2 ? 2 : 3;
         U32 r;
         INS *i;
 
-        if (!t->Pixel || len != 3 || TYPE(s) != R_SAMPLER || kind < 2 || kind > 4 || how > 2) {
+        if (!t->Pixel || len != 3 + pred || TYPE(s) != R_SAMPLER || kind < 2 || kind > 4 || how > 2) {
             Fail(t, SH_BAD);
             return;
         }
@@ -754,7 +1041,7 @@ static void Translate(TR *t, U32 At)
             Fail(t, SH_LATER);
             return;
         }
-        d = Dest(t, &at, at + 1);       /* the chip reads everything before it writes */
+        d = Dest(t, &at, at + 1, pred); /* the chip reads everything before it writes */
         if (d.Mask != 15) {
             Fail(t, SH_LATER);
             return;
@@ -803,7 +1090,29 @@ static void Translate(TR *t, U32 At)
         Fail(t, SH_BAD);
         return;
     }
-    d = Dest(t, &at, end);
+    if (op == 94) {                     /* setp_lt p0, a, b */
+        const U32 tok = t->T[at++], how = g_Compare[t->T[At] >> 16 & 7];
+
+        if (TYPE(tok) != R_PRED || INDEX(tok) != 0 || how == 255 || pred) {
+            Fail(t, SH_BAD);
+            return;
+        }
+        a = Source(t, &at, tok >> 16 & 15);
+        b = Source(t, &at, tok >> 16 & 15);
+        if (at != end)
+            Fail(t, SH_BAD);
+        for (k = 0; k < 4 && !t->Err; k++) {
+            if (!(tok >> (16 + k) & 1))
+                continue;
+            v = Cmp(t, how, a.S[k], b.S[k]);
+            if (t->Deep)
+                Sel(t, t->Pred + k, Reg(t->Act), v, Reg(t->Pred + k));
+            else
+                One(t, I_MOV, t->Pred + k, v);
+        }
+        return;
+    }
+    d = Dest(t, &at, end, pred);
     if (t->Err)
         return;
     /* most instructions need the components that they write */
@@ -982,6 +1291,9 @@ static void Translate(TR *t, U32 At)
             case 19:                    /* frc */
                 Two(t, I_ADD, to, x, Neg(Tmp1(t, I_FLOOR, x)));
                 break;
+            case 91: case 92:           /* dsx, dsy: how much it changes to the next pixel */
+                One(t, op == 91 ? I_DSX : I_DSY, to, InReg(t, x));
+                break;
             case 34:                    /* sgn */
                 One(t, I_SIGN, to, x);
                 break;
@@ -1003,8 +1315,6 @@ static void Translate(TR *t, U32 At)
 
 /* ---- making it shorter: straight on, without jumps, so every number has one last writer at every place ---- */
 
-#define HALF0 255                       /* our place for hr0.x in the tables */
-
 /* what does it read and write? The numbers of S[0..N-1] come first and in their order, constants left out */
 static void Uses(const INS *i, USE *u)
 {
@@ -1014,14 +1324,14 @@ static void Uses(const INS *i, USE *u)
     u->Srcs = u->Dsts = 0;
     for (k = 0; k < i->N; k++) {
         if (i->S[k].File == F_REG)
-            u->Src[u->Srcs++] = (unsigned char)i->S[k].Num;
+            u->Src[u->Srcs++] = i->S[k].Num;
     }
     if (i->Op == I_BARY)
         u->Src[u->Srcs++] = 1;          /* r0.xy */
-    if (kind == 5) {
-        u->Src[u->Srcs++] = (unsigned char)(i->S[0].Num + 1u);
+    if (kind == 5 && !ALONE(i->Op)) {
+        u->Src[u->Srcs++] = (unsigned short)(i->S[0].Num + 1u);
         if (i->Three)
-            u->Src[u->Srcs++] = (unsigned char)(i->S[0].Num + 2u);
+            u->Src[u->Srcs++] = (unsigned short)(i->S[0].Num + 2u);
     }
     if (i->Op == I_ADDR)
         u->Src[u->Srcs++] = HALF0;
@@ -1031,9 +1341,9 @@ static void Uses(const INS *i, USE *u)
         u->Src[u->Srcs++] = P0;
     if (i->Op == I_F2S) {
         u->Dst[u->Dsts++] = HALF0;
-    } else if (kind == 5) {
+    } else if (kind == 5 && !ALONE(i->Op)) {
         for (k = 0; k < 4; k++)
-            u->Dst[u->Dsts++] = (unsigned char)(i->Dst + k);
+            u->Dst[u->Dsts++] = (unsigned short)(i->Dst + k);
     } else if (kind != 0) {
         u->Dst[u->Dsts++] = i->Dst;
     }
@@ -1048,7 +1358,7 @@ static const USE *UseOf(TR *t, U32 N)
     return &t->Use[N];
 }
 
-static int Has(const unsigned char *List, U32 N, U32 Num)
+static int Has(const unsigned short *List, U32 N, U32 Num)
 {
     while (N--) {
         if (List[N] == Num)
@@ -1063,7 +1373,7 @@ static int IsResult(const TR *t, U32 Num)
     U32 k;
 
     for (k = 0; k < 16; k++) {
-        if (t->Out[k] != SH_NONE && Num >= t->Out[k] && Num < t->Out[k] + 4u)
+        if (t->Out[k] != NOWHERE && Num >= t->Out[k] && Num < t->Out[k] + 4u)
             return 1;
     }
     return 0;
@@ -1125,16 +1435,17 @@ static int Fits(const INS *i, U32 k, SRC s)
 /* sources that name a copy name the original instead */
 static void Forward(TR *t)
 {
-    SRC copy[REGS];
+    static SRC copy[REGS];              /* callers take turns */
+    static unsigned short list[REGS];   /* the numbers that are copies now */
     unsigned char is[REGS];
-    U32 n, k, r;
+    U32 n, k, r, many_ = 0;
     USE u;
 
     Zero(is, sizeof(is));
     for (n = 0; n < t->N; n++) {
         INS *i = &t->I[n];
 
-        if (KIND(i->Op) == 5) {         /* the coordinates have to be neighbours */
+        if (KIND(i->Op) == 5 && !ALONE(i->Op)) {        /* the coordinates have to be neighbours */
             const U32 many = i->Three ? 3 : 2, from = i->S[0].Num;
             int ok = is[from] != 0;
 
@@ -1170,15 +1481,21 @@ static void Forward(TR *t)
         for (k = 0; k < u.Dsts; k++) {
             if (u.Dst[k] >= REGS)
                 continue;
-            is[u.Dst[k]] = 0;
-            for (r = 0; r < REGS; r++) {
-                if (is[r] && copy[r].File == F_REG && copy[r].Num == u.Dst[k])
-                    is[r] = 0;
+            for (r = 0; r < many_;) {
+                const U32 c = list[r];
+
+                if (c == u.Dst[k] || (copy[c].File == F_REG && copy[c].Num == u.Dst[k])) {
+                    is[c] = 0;
+                    list[r] = list[--many_];
+                } else {
+                    r++;
+                }
             }
         }
         if ((i->Op == I_MOV || i->Op == I_ABSNEG) && !i->Sat && i->Dst < REGS && !(i->S[0].File == F_REG && (i->S[0].Num == i->Dst || i->S[0].Num >= REGS))) {
             copy[i->Dst] = i->S[0];
             is[i->Dst] = 1;
+            list[many_++] = i->Dst;
         }
     }
 }
@@ -1186,12 +1503,12 @@ static void Forward(TR *t)
 /* leaves out what nobody reads, from the end to the start */
 static int Sweep(TR *t)
 {
-    unsigned char live[256];
+    unsigned char live[NUMS];
     U32 n, k, to = t->N;
     int less = 0;
     USE u;
 
-    for (k = 0; k < 256; k++)
+    for (k = 0; k < NUMS; k++)
         live[k] = (unsigned char)IsResult(t, k);
     for (n = t->N; n-- > 0;) {
         INS *i = &t->I[n];
@@ -1239,7 +1556,7 @@ static int CanRename(TR *t, U32 From, U32 To, U32 Num)
     U32 n;
 
     for (n = From + 1; n < To; n++) {
-        if (KIND(t->I[n].Op) == 5 && Has(UseOf(t, n)->Src, UseOf(t, n)->Srcs, Num))
+        if (KIND(t->I[n].Op) == 5 && !ALONE(t->I[n].Op) && Has(UseOf(t, n)->Src, UseOf(t, n)->Srcs, Num))
             return 0;
     }
     return 1;
@@ -1297,7 +1614,7 @@ static int Direct(TR *t)
         j = Writer(t, n, from);
         if (j >= t->N)
             continue;
-        if (KIND(t->I[j].Op) != 5) {
+        if (KIND(t->I[j].Op) != 5 || ALONE(t->I[j].Op)) {
             const U32 kind = KIND(t->I[j].Op);
 
             if (t->I[j].Op == I_BARY && clamp)
@@ -1306,7 +1623,7 @@ static int Direct(TR *t)
                 continue;               /* only arithmetic can clamp its result, and nobody else may want it as it was */
             if ((to != from && (Needed(t, n, from) || Touched(t, j, n, to))) || !CanRename(t, j, n, from))
                 continue;
-            t->I[j].Dst = (unsigned char)to;
+            t->I[j].Dst = (unsigned short)to;
             t->I[j].Sat |= (unsigned char)clamp;
             t->Known[j] = 0;
             Rename(t, j, n, from, to);
@@ -1345,7 +1662,7 @@ static int Direct(TR *t)
                     Drop(t, at[k]);
                 }
             }
-            t->I[j].Dst = (unsigned char)goal;
+            t->I[j].Dst = (unsigned short)goal;
             t->Known[j] = 0;
             less = 1;
         }
@@ -1374,12 +1691,12 @@ typedef struct _ORDER {                 /* callers take turns, as with the rest 
     U32            Way[MAX_INS], Start[MAX_INS];
     unsigned short Wait[MAX_INS];       /* how many instructions have to come before it that are not placed yet */
     unsigned char  Gone[MAX_INS];
-    /* who has to come after whom: Head[n] = first entry for n, 0 = none; Num = the number that is handed over, or 256 */
+    /* who has to come after whom: Head[n] = first entry for n, 0 = none; Num = the number that is handed over, or NUMS */
     unsigned short Head[MAX_INS], Next[MAX_EDGES], To[MAX_EDGES], Num[MAX_EDGES];
     U32            Edges;
     /* while the lists are made */
-    unsigned short Writer[256];         /* + 1 */
-    unsigned short Reader[256];         /* first entry of the readers since then, 0 = none */
+    unsigned short Writer[NUMS];        /* + 1 */
+    unsigned short Reader[NUMS];        /* first entry of the readers since then, 0 = none */
     unsigned short RNext[8 * MAX_INS], RWho[8 * MAX_INS];
 } ORDER;
 
@@ -1436,16 +1753,16 @@ static void Order(TR *t)
 
             for (e = o->Reader[r]; e != 0; e = o->RNext[e]) {
                 if (o->RWho[e] != n)
-                    After(t, o, o->RWho[e], n, 256);
+                    After(t, o, o->RWho[e], n, NUMS);
             }
             if (o->Writer[r])
-                After(t, o, o->Writer[r] - 1u, n, 256);
+                After(t, o, o->Writer[r] - 1u, n, NUMS);
         }
         if (t->I[n].Op == I_KILL) {             /* ir3_sched.c: no kill before the last value from the corners */
             if (kill != MAX_INS)
-                After(t, o, kill, n, 256);
+                After(t, o, kill, n, NUMS);
             for (k = 0; k < barys; k++)
-                After(t, o, bary[k], n, 256);
+                After(t, o, bary[k], n, NUMS);
             barys = 0;
             kill = n;
         }
@@ -1471,7 +1788,7 @@ static void Order(TR *t)
     for (n = t->N; n-- > 0;) {                  /* the longest way from here to the end */
         o->Way[n] = 1;
         for (e = o->Head[n]; e != 0; e = o->Next[e]) {
-            const U32 w = o->Way[o->To[e]] + 1 + (o->Num[e] < 256 ? Late(t, n, o->To[e], o->Num[e]) : 0);
+            const U32 w = o->Way[o->To[e]] + 1 + (o->Num[e] < NUMS ? Late(t, n, o->To[e], o->Num[e]) : 0);
 
             if (w > o->Way[n])
                 o->Way[n] = w;
@@ -1507,7 +1824,7 @@ static void Order(TR *t)
             const U32 m = o->To[e];
 
             o->Wait[m]--;
-            if (o->Num[e] < 256) {
+            if (o->Num[e] < NUMS) {
                 const U32 g = now + Late(t, best, m, o->Num[e]);
 
                 if (g > o->Start[m])
@@ -1519,9 +1836,9 @@ static void Order(TR *t)
         t->I[n] = o->Out[n];
 }
 
-static void MoveSlot(unsigned char *Slot, const unsigned char *Now)
+static void MoveSlot(unsigned short *Slot, const unsigned char *Now)
 {
-    if (*Slot != SH_NONE)
+    if (*Slot != NOWHERE)
         *Slot = Now[*Slot / 4];
 }
 
@@ -1559,12 +1876,12 @@ static void Pack(TR *t)
         }
     }
     for (k = 0; k < 16; k++) {
-        if (t->Out[k] != SH_NONE) {
+        if (t->Out[k] != NOWHERE) {
             last[t->Out[k] / 4] = ~0u - 1;
             if (first[t->Out[k] / 4] == ~0u)
                 first[t->Out[k] / 4] = 2 * t->N;
         }
-        if (!t->Pixel && t->In[k] != SH_NONE) {         /* the chip fills them before the start: they keep their places */
+        if (!t->Pixel && t->In[k] != NOWHERE) {         /* the chip fills them before the start: they keep their places */
             g = t->In[k] / 4;
             now[g] = (unsigned char)(4 * g);
             free_[g] = last[g];
@@ -1585,9 +1902,9 @@ static void Pack(TR *t)
         }
         if (g == REGS / 4)
             break;
-        for (r = 0; r < REGS / 4 && free_[r] >= first[g]; r++) {
+        for (r = 0; r < CHIPREGS / 4 && free_[r] >= first[g]; r++) {
         }
-        if (r == REGS / 4) {
+        if (r == CHIPREGS / 4) {
             Fail(t, SH_BIG);
             return;
         }
@@ -1604,7 +1921,7 @@ static void Pack(TR *t)
                 i->S[k].Num = (unsigned short)(now[i->S[k].Num / 4] + (i->S[k].Num & 3));
         }
         if (KIND(i->Op) != 0 && i->Op != I_F2S && i->Dst < REGS)
-            i->Dst = (unsigned char)(now[i->Dst / 4] + (i->Dst & 3));
+            i->Dst = (unsigned short)(now[i->Dst / 4] + (i->Dst & 3));
     }
     for (k = 0; k < 16; k++)
         MoveSlot(&t->Out[k], now);
@@ -1687,9 +2004,9 @@ static void Shorten(TR *t)
 /* ---- waiting times, flags and the final words ---- */
 
 typedef struct _WAIT {
-    int           Ready[256];           /* cycle from which a normal instruction may read the number; -1000 = long ago */
-    unsigned char Ss[256], Sy[256];     /* result of a slow instruction (cat4 / cat5) still on its way */
-    unsigned char Used[256];            /* a slow instruction may still read it */
+    int           Ready[NUMS];          /* cycle from which a normal instruction may read the number; -1000 = long ago */
+    unsigned char Ss[NUMS], Sy[NUMS];   /* result of a slow instruction (cat4 / cat5) still on its way */
+    unsigned char Used[NUMS];           /* a slow instruction may still read it */
     int           Now;
 } WAIT;
 
@@ -1711,6 +2028,7 @@ static U32 Src3(const SRC *s)           /* first and third source of cat3, 13 bi
 
 static U64 Encode(const INS *i)
 {
+    const U32 dst = i->Dst == P0 ? 248 : i->Dst == A0 ? 244 : i->Dst & 255;
     U64 lo = 0, hi = 0;
 
     switch (KIND(i->Op)) {
@@ -1720,7 +2038,7 @@ static U64 Encode(const INS *i)
             hi |= (U64)i->Imm << 8;
         break;
     case 1:
-        hi = 1u << 29 | i->Dst;
+        hi = 1u << 29 | dst;
         switch (i->Op) {
         case I_MOV:                     /* number -> number, all 32 bits */
             lo = i->S[0].Num;
@@ -1749,19 +2067,19 @@ static U64 Encode(const INS *i)
         lo = Src2(&i->S[0]);
         if (i->N > 1)
             lo |= (U64)Src2(&i->S[1]) << 16;
-        hi = 2u << 29 | 1u << 20 | (U32)(i->Op & 63) << 21 | i->Dst | (U32)i->Sat << 10 | (U32)i->Cond << 16 | (U32)i->Last << 15;
+        hi = 2u << 29 | 1u << 20 | (U32)(i->Op & 63) << 21 | dst | (U32)i->Sat << 10 | (U32)i->Cond << 16 | (U32)i->Last << 15;
         break;
     case 3:
         lo = Src3(&i->S[0]) | (U64)i->S[0].Neg << 14 | (U64)Src3(&i->S[2]) << 16 | (U64)i->S[1].Neg << 30 | (U64)i->S[2].Neg << 31;
-        hi = 3u << 29 | (U32)(i->Op & 15) << 23 | (U32)i->S[1].Num << 15 | i->Dst | (U32)i->Sat << 10;
+        hi = 3u << 29 | (U32)(i->Op & 15) << 23 | (U32)i->S[1].Num << 15 | dst | (U32)i->Sat << 10;
         break;
     case 4:
         lo = Src2(&i->S[0]);
-        hi = 4u << 29 | 1u << 20 | (U32)(i->Op & 63) << 21 | i->Dst;
+        hi = 4u << 29 | 1u << 20 | (U32)(i->Op & 63) << 21 | dst;
         break;
     default:
         lo = 1 | (U64)i->S[0].Num << 1 | (i->N > 1 ? (U64)i->S[1].Num << 9 : 0) | (U64)i->Samp << 21 | (U64)i->Samp << 25;
-        hi = 5u << 29 | (U32)(i->Op & 31) << 22 | (U32)i->Three << 16 | 1u << 12 | (U32)i->Mask << 8 | i->Dst;
+        hi = 5u << 29 | (U32)(i->Op & 31) << 22 | (U32)i->Three << 16 | 1u << 12 | (U32)i->Mask << 8 | dst;
         break;
     }
     return hi << 32 | lo;
@@ -1781,11 +2099,11 @@ static void Emit(TR *t, U64 Word)
 
 static void Finish(TR *t)
 {
-    WAIT w;
+    static WAIT w;                      /* callers take turns */
     U32 n, k, top = 0;
 
     Zero(&w, sizeof(w));
-    for (k = 0; k < 256; k++)
+    for (k = 0; k < NUMS; k++)
         w.Ready[k] = -1000;
     for (n = 0; n < t->N; n++) {
         INS *i = &t->I[n];
@@ -1812,7 +2130,7 @@ static void Finish(TR *t)
                 flags |= SY;
         }
         if (end) {                      /* everything has to be there */
-            for (k = 0; k < 256; k++)
+            for (k = 0; k < NUMS; k++)
                 flags |= (w.Ss[k] ? SS : 0) | (w.Sy[k] ? SY : 0);
         }
         if (kind == 5 && (flags & SS)) {        /* texture reads cannot wait for the slow arithmetic themselves */
@@ -1860,11 +2178,16 @@ static void Finish(TR *t)
         Emit(t, 0);
 }
 
+static unsigned char Final(U32 Num)     /* after Pack */
+{
+    return (unsigned char)(Num == NOWHERE ? SH_NONE : Num);
+}
+
 int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
 {
     static TR work;                     /* big; callers take turns */
     TR *t = &work;
-    U32 at, k, top;
+    U32 at, k, top, deep = 0;
 
     Zero(t, sizeof(*t));
     Zero(Out, sizeof(*Out));
@@ -1875,11 +2198,13 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
         return SH_BAD;
     t->Pixel = Tokens[0] >> 16 == 0xFFFF;
     for (k = 0; k < 32; k++)
-        t->Temp[k] = SH_NONE;
+        t->Temp[k] = NOWHERE;
     for (k = 0; k < 16; k++)
-        t->In[k] = t->Out[k] = SH_NONE;
+        t->In[k] = t->Out[k] = NOWHERE;
     for (k = 0; k < 8; k++)
-        t->Tex[k] = SH_NONE;
+        t->Tex[k] = NOWHERE;
+    for (k = 0; k < LEVELS; k++)
+        t->Level[k] = NOWHERE;
     for (k = 0; k < 256; k++)
         t->Where[k] = 0xFFFF;
     for (k = 0; k < SH_LINKS; k++)
@@ -1887,7 +2212,7 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
     for (k = 0; k < 4; k++)
         Out->Color[k] = SH_NONE;
     Out->Position = Out->PointSize = Out->Depth = SH_NONE;
-    t->Addr = SH_NONE;
+    t->Addr = t->Pred = t->Act = NOWHERE;
     Declare(t);
     if (t->Err)
         return t->Err;
@@ -1906,8 +2231,18 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
     for (at = 1; Tokens[at] != 0xFFFF; at += 1 + Length(t, at)) {
         const U32 op = Tokens[at] & 0xFFFF, len = Length(t, at);
 
-        if (op == 0xFFFE || op == 81 || op == 31)
+        if (op == 0xFFFE || op == 81 || op == 31 || op == 47 || op == 48)
             continue;
+        if (op == 27 || op == 38 || op == 40 || op == 41) {     /* one group for each level of if and loop */
+            if (deep >= LEVELS) {
+                Fail(t, SH_BIG);
+                return t->Err;
+            }
+            (void)Group(t, &t->Level[deep++]);
+            (void)Group(t, &t->Act);
+        } else if ((op == 29 || op == 39 || op == 43) && deep > 0) {
+            deep--;
+        }
         for (k = at + 1; k <= at + len; k++) {
             const U32 s = Tokens[k], n = INDEX(s);
 
@@ -1915,6 +2250,8 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
                 continue;
             if (TYPE(s) == R_TEMP && n < 32)
                 (void)Group(t, &t->Temp[n]);
+            if (TYPE(s) == R_PRED && n == 0)
+                (void)Group(t, &t->Pred);
             if (k != at + 1 || op == 65)
                 continue;
             if (!t->Pixel && TYPE(s) == R_RAST && n < 3)
@@ -1932,8 +2269,15 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
         }
     }
     t->ScratchBase = t->Next;
-    for (at = 1; Tokens[at] != 0xFFFF && !t->Err; at += 1 + Length(t, at))
-        Translate(t, at);
+    for (at = 1; Tokens[at] != 0xFFFF && !t->Err;) {
+        const U32 on = Flow(t, at);
+
+        if (on == 0)
+            Translate(t, at);
+        at = on != 0 ? on : at + 1 + Length(t, at);
+    }
+    if (t->Deep != 0)
+        Fail(t, SH_BAD);
     if (t->Err)
         return t->Err;
     Put(t, I_END, SH_NONE)->N = 0;
@@ -1942,16 +2286,16 @@ int ShTranslate(const unsigned int *Tokens, unsigned int Words, SH_PROGRAM *Out)
         return t->Err;
     if (t->Pixel) {
         for (k = 0; k < 4; k++)
-            Out->Color[k] = t->Out[k];
-        Out->Depth = t->Out[4];
+            Out->Color[k] = Final(t->Out[k]);
+        Out->Depth = Final(t->Out[4]);
     } else {
-        Out->Position = t->Out[0];
-        Out->PointSize = t->Out[2];
+        Out->Position = Final(t->Out[0]);
+        Out->PointSize = Final(t->Out[2]);
         for (k = 0; k < 8; k++)
-            Out->Link[SH_LINK_TEX(k)] = t->Out[8 + k];
+            Out->Link[SH_LINK_TEX(k)] = Final(t->Out[8 + k]);
         for (k = 0; k < 2; k++)
-            Out->Link[SH_LINK_COL(k)] = t->Out[4 + k];
-        Out->Link[SH_LINK_FOG] = t->Out[1];
+            Out->Link[SH_LINK_COL(k)] = Final(t->Out[4 + k]);
+        Out->Link[SH_LINK_FOG] = Final(t->Out[1]);
     }
     Finish(t);
     /* results and inputs count as used registers too */

@@ -1,5 +1,5 @@
 /*
- * sm2.h - translates the small programs of Direct3D (shader model 2) into programs for the Adreno 306
+ * sm2.h - translates the small programs of Direct3D (shader model 2.0 and 2.x) into programs for the Adreno 306
  *
  * Plain C without Windows headers: the same file runs on the PC, where every translated program is compared with
  * the original (scratch chk/sm2test).
@@ -7,11 +7,12 @@
 #ifndef T550_SM2_H
 #define T550_SM2_H
 
-#define SH_MAX_CODE     1024            /* instructions of the chip */
+#define SH_MAX_CODE     2048            /* instructions of the chip */
 #define SH_MAX_CONST    288             /* constants of 4 numbers */
 #define SH_NONE         0xFF            /* no register */
 
 #define SH_CONST_NUM    0xFFFF          /* the constant is a fixed number, not one of the program's */
+#define SH_CONST_BOOL   0x1000          /* + n: on/off constant n of the program, as four times 1.0 or 0.0 */
 
 /* why a program could not be translated */
 #define SH_OK           0

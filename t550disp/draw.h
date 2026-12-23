@@ -10,6 +10,7 @@ typedef struct _DRAW_CODE {             /* what a program of the chip uses, foun
     ULONG   Samplers;                   /* bit per texture unit */
     ULONG   Values;                     /* numbers that it reads per corner */
     BOOLEAN Pixel, Indexed, Kills;
+    BOOLEAN Slopes;                     /* asks for differences between neighbouring pixels */
 } DRAW_CODE;
 
 typedef struct _DRAW_ITEM {             /* a DATA or CODE job */
@@ -32,12 +33,14 @@ BOOLEAN DrawCheck(const T550_CMD_DRAW_DATA *D, ULONG Bytes, const DRAW_ITEM *Ite
 /* first byte after the picture, from the start of its allocation; 0 = impossible numbers */
 ULONGLONG DrawTargetEnd(const T550_CMD_DRAW_DATA *D);
 ULONGLONG DrawTextureEnd(const T550_TEXTURE *T);
+const T550_TARGET *DrawOthers(const T550_CMD_DRAW_DATA *D);     /* its further pictures, More of them */
+ULONGLONG DrawOtherEnd(const T550_CMD_DRAW_DATA *D, ULONG N);
 ULONGLONG DrawDepthEnd(const T550_CMD_DRAW_DATA *D);    /* of the depth buffer */
 
 /* commands for the chip; they return the number of words. Target, Tex: physical address of the allocations */
 ULONG DrawBegin(ULONG *Out);
 ULONG DrawSync(ULONG *Out);             /* what was drawn so far can be read as a texture after it */
-ULONG DrawWords(ULONG *Out, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, ULONG Target, const ULONG *Tex);
+ULONG DrawWords(ULONG *Out, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *Items, ULONG Target, const ULONG *Tex, const ULONG *Others);     /* Others: like Target, NULL without More */
 
 /*
  * Depth and stencil tests: the chip can do them only in its own small memory (128 KB). The picture is cut into tiles that
