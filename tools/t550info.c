@@ -246,6 +246,14 @@ static HWND      g_Wnd, g_Page[3];
 static int       g_Tab;
 static HWND      g_View[3], g_Sheet[3];     /* per page: the window with the scroll bar, and the tall sheet in it with all contents */
 static int       g_Scroll[3], g_ContentH[3];
+/* the view as it is on the screen, in memory */
+static struct {
+    HDC      Dc;
+    HBITMAP  Bmp;
+    HGDIOBJ  Old;
+    int      W, H, Kind, Pos;
+    LONGLONG When;                      /* of the last step; 0: not to be used again */
+} g_Back;
 static HFONT     g_FTitle, g_FSub, g_FTab, g_FCardT, g_FBig, g_FUnit, g_FText, g_FSmall, g_FUi, g_FSec, g_FMono;
 static HBRUSH    g_BrBg, g_BrCard;
 static ULONG     g_Tick;
@@ -3719,6 +3727,7 @@ static void RefreshAll(BOOL Full)
     if (IsIconic(g_Wnd) && !Full) {
         return;
     }
+    g_Back.When = 0;                    /* texts change */
     PollDrivers();
     if (Full || g_Tick % 5 == 0) {
         ReadDevNodes();
@@ -4341,10 +4350,11 @@ static void OnCommand(int Id, int Code)
 }
 
 /*
- * Scrolling.  A step moves one window, the sheet with all contents: Windows copies what stays in view, and only the strip
- * that comes into view is painted, at once.  (Until 1.0.57 every step moved some 60 controls one by one and painted the
- * page a good while later: old and new places were on the screen together.)  A finger moves the sheet pixel by pixel, one
- * step for every picture of the desktop, and the sheet glides on when the finger lets go.
+ * Scrolling.  A step moves one window, the sheet with all contents, unseen, and puts the new view on the screen in one
+ * piece: it is made in memory, where only the strip that comes into view has to be painted.  (Until 1.0.57 every step
+ * moved some 60 controls one by one, each painted itself, and the page behind them a good while later: old and new places
+ * were on the screen together.)  A finger moves the sheet pixel by pixel, one step for every picture of the desktop, and
+ * the sheet glides on when the finger lets go.
  */
 #define WM_T550_STEP    (WM_APP + 0x55)
 #define GLIDE_MS        350.0           /* after this time a glide has 37 % of its speed left */
@@ -4361,6 +4371,10 @@ static struct {
 static HANDLE        g_StepOn;          /* somebody needs steps */
 static volatile LONG g_StepSent;
 static BOOL          g_NoTap;           /* this finger has only stopped a glide: it presses no button */
+static int           g_Fingers;         /* on the screen now */
+
+static void PaintPart(HDC Dc, int Kind, const RECT *R);
+static BOOL PanFilter(const MSG *M);
 
 static LONGLONG PanTime(void)
 {
@@ -4410,15 +4424,116 @@ static void SizeSheet(int Kind)
                  SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+static BOOL BackReady(int W, int H)
+{
+    BITMAPINFO bi;
+    void      *bits;
+
+    if (g_Back.Dc != NULL && g_Back.W == W && g_Back.H == H) {
+        return TRUE;
+    }
+    if (g_Back.Dc != NULL) {
+        SelectObject(g_Back.Dc, g_Back.Old);
+        DeleteObject(g_Back.Bmp);
+        DeleteDC(g_Back.Dc);
+    }
+    memset(&g_Back, 0, sizeof(g_Back));
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = W;
+    bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    g_Back.Dc = W > 0 && H > 0 ? CreateCompatibleDC(NULL) : NULL;
+    if (g_Back.Dc == NULL) {
+        return FALSE;
+    }
+    g_Back.Bmp = CreateDIBSection(g_Back.Dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (g_Back.Bmp == NULL) {
+        DeleteDC(g_Back.Dc);
+        g_Back.Dc = NULL;
+        return FALSE;
+    }
+    g_Back.Old = SelectObject(g_Back.Dc, g_Back.Bmp);
+    g_Back.W = W;
+    g_Back.H = H;
+    return TRUE;
+}
+
+/* paints the lines Top..Bottom of the view into memory: the page, and the controls on it */
+static void BackPaint(int Kind, int Top, int Bottom)
+{
+    const HDC dc = g_Back.Dc;
+    HWND      c;
+    RECT      part;
+    POINT     o = {0, 0};
+    int       state = SaveDC(dc);
+
+    IntersectClipRect(dc, 0, Top, g_Back.W, Bottom);
+    SetViewportOrgEx(dc, 0, -g_Back.Pos, NULL);
+    SetRect(&part, 0, g_Back.Pos + Top, g_Back.W, g_Back.Pos + Bottom);
+    PaintPart(dc, Kind, &part);
+    RestoreDC(dc, state);
+    ClientToScreen(g_Sheet[Kind], &o);
+    for (c = GetWindow(g_Sheet[Kind], GW_CHILD); c != NULL; c = GetWindow(c, GW_HWNDNEXT)) {
+        RECT r, both;
+
+        if ((GetWindowLongW(c, GWL_STYLE) & WS_VISIBLE) == 0 || !GetWindowRect(c, &r)) {
+            continue;
+        }
+        OffsetRect(&r, -o.x, -o.y);
+        if (!IntersectRect(&both, &r, &part)) {
+            continue;
+        }
+        state = SaveDC(dc);
+        IntersectClipRect(dc, both.left, both.top - g_Back.Pos, both.right, both.bottom - g_Back.Pos);
+        SetViewportOrgEx(dc, r.left, r.top - g_Back.Pos, NULL);
+        SendMessageW(c, WM_PRINT, (WPARAM)dc, PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND | PRF_CHILDREN);
+        RestoreDC(dc, state);
+    }
+}
+
 static void ScrollTo(int Kind, int Pos)
 {
+    const LONGLONG now = PanTime();
+    RECT           rc;
+    HDC            dc;
+    int            d;
+
     Pos = max(0, min(Pos, MaxScroll(Kind)));
-    if (Pos == g_Scroll[Kind]) {
+    d = Pos - g_Scroll[Kind];
+    if (d == 0) {
         return;
     }
+    GetClientRect(g_View[Kind], &rc);
     g_Scroll[Kind] = Pos;
-    SetWindowPos(g_Sheet[Kind], NULL, 0, -Pos, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    RedrawWindow(g_Sheet[Kind], NULL, NULL, RDW_UPDATENOW | RDW_ALLCHILDREN);   /* the new strip belongs to this picture */
+    if (!IsWindowVisible(g_View[Kind]) || !BackReady(rc.right, rc.bottom)) {
+        SetWindowPos(g_Sheet[Kind], NULL, 0, -Pos, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        /* what is not on the screen yet belongs there first: the memory is made from the windows as they are now */
+        const BOOL good = g_Back.When != 0 && now - g_Back.When < 300000 && g_Back.Kind == Kind && g_Back.Pos == Pos - d &&
+                          d < g_Back.H && -d < g_Back.H;
+
+        SetWindowPos(g_Sheet[Kind], NULL, 0, -Pos, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        g_Back.Kind = Kind;
+        g_Back.Pos = Pos;
+        if (!good) {
+            BackPaint(Kind, 0, g_Back.H);
+        } else if (d > 0) {
+            BitBlt(g_Back.Dc, 0, 0, g_Back.W, g_Back.H - d, g_Back.Dc, 0, d, SRCCOPY);
+            BackPaint(Kind, g_Back.H - d, g_Back.H);
+        } else {
+            BitBlt(g_Back.Dc, 0, -d, g_Back.W, g_Back.H + d, g_Back.Dc, 0, 0, SRCCOPY);
+            BackPaint(Kind, 0, -d);
+        }
+        dc = GetDCEx(g_View[Kind], NULL, DCX_CACHE | DCX_CLIPSIBLINGS);     /* over the controls, too */
+        if (dc != NULL) {
+            BitBlt(dc, 0, 0, g_Back.W, g_Back.H, g_Back.Dc, 0, 0, SRCCOPY);
+            ReleaseDC(g_View[Kind], dc);
+        }
+        GdiFlush();
+        g_Back.When = PanTime();
+    }
     if (g_Pan.Kind < 0 || g_Pan.Steps % 4 == 0) {       /* drawing the bar costs as much as the strip */
         SetScrollPos(g_View[Kind], SB_VERT, Pos, TRUE);
     }
@@ -4475,6 +4590,7 @@ static void PanStart(int Kind, int Y)
     if (g_Pan.Kind >= 0) {
         PanStop();
     }
+    g_Back.When = 0;                    /* a control may look different since the finger touched it */
     g_Pan.Kind = Kind;
     g_Pan.Finger = g_Pan.First = TRUE;
     /* Windows tells it only after some way, a fast finger is far by then: the page has to go all that way */
@@ -4517,7 +4633,7 @@ static void PanRelease(void)
     }
     g_Pan.Finger = FALSE;
     g_Pan.Speed = 0;
-    if (k > 0 && now - g_Pan.Way[0].T < 60000 && g_Pan.Way[0].T - g_Pan.Way[k].T > 5000) {      /* it did not rest before it let go */
+    if (k > 0 && g_Fingers == 0 && now - g_Pan.Way[0].T < 60000 && g_Pan.Way[0].T - g_Pan.Way[k].T > 5000) {      /* it did not rest before it let go */
         g_Pan.Speed = (g_Pan.Way[k].Y - g_Pan.Way[0].Y) * 1000000.0 / (double)(g_Pan.Way[0].T - g_Pan.Way[k].T);
         g_Pan.Speed = max(-(double)S(5000), min(g_Pan.Speed, (double)S(5000)));
     }
@@ -4532,11 +4648,13 @@ static void PanStep(void)
     MSG      m;
     int      i;
 
-    InterlockedExchange(&g_StepSent, 0);
-    for (i = 0; i < 4 && g_Pan.Kind >= 0 && g_Pan.Finger &&
-                PeekMessageW(&m, NULL, WM_POINTERUPDATE, WM_POINTERUPDATE, PM_REMOVE); i++) {
-        DispatchMessageW(&m);           /* the newest place of the finger */
+    /* first all that the fingers have done, up to now: Windows hands out steps before it, and a glide of slow steps would not hear a finger */
+    for (i = 0; i < 16 && PeekMessageW(&m, NULL, WM_NCPOINTERUPDATE, WM_POINTERLEAVE, PM_REMOVE); i++) {
+        if (!PanFilter(&m)) {
+            DispatchMessageW(&m);
+        }
     }
+    InterlockedExchange(&g_StepSent, 0);
     if (g_Pan.Kind < 0) {
         return;
     }
@@ -4589,7 +4707,10 @@ static BOOL PanGesture(int Kind, LPARAM Lp)
 /* messages of the program's queue; TRUE: this one is done */
 static BOOL PanFilter(const MSG *M)
 {
-    if (M->message == WM_POINTERDOWN) {
+    if (M->message == WM_POINTERUP) {
+        g_Fingers = max(0, g_Fingers - 1);
+    } else if (M->message == WM_POINTERDOWN) {
+        g_Fingers = IS_POINTER_PRIMARY_WPARAM(M->wParam) ? 1 : g_Fingers + 1;
         g_Pan.Down = (short)HIWORD(M->lParam);
         g_NoTap = g_Pan.Kind >= 0 && !g_Pan.Finger;
         if (g_NoTap) {
@@ -4634,6 +4755,19 @@ static void OnVScroll(int Kind, int Code)
     ScrollTo(Kind, pos);
 }
 
+/* R: in the coordinates of the sheet */
+static void PaintPart(HDC Dc, int Kind, const RECT *R)
+{
+    Fill(Dc, R->left, R->top, R->right, R->bottom, Kind == 2 ? COL_CARD : COL_BG);
+    if (Kind == 0) {
+        PaintOverview(Dc, R);
+    } else if (Kind == 1) {
+        PaintSettings(Dc, R);
+    } else {
+        PaintReport(Dc, R);
+    }
+}
+
 /* only what Windows asks for, in one go */
 static void PaintSheet(HWND W, int Kind)
 {
@@ -4643,20 +4777,15 @@ static void PaintSheet(HWND W, int Kind)
     HBITMAP     bmp;
     HGDIOBJ     old;
 
+    g_Back.When = 0;                    /* something has changed */
+
     if (dc != NULL && r.right > r.left && r.bottom > r.top) {
         mdc = CreateCompatibleDC(dc);
         bmp = CreateCompatibleBitmap(dc, r.right - r.left, r.bottom - r.top);
         if (mdc != NULL && bmp != NULL) {
             old = SelectObject(mdc, bmp);
             SetViewportOrgEx(mdc, -r.left, -r.top, NULL);
-            Fill(mdc, r.left, r.top, r.right, r.bottom, Kind == 2 ? COL_CARD : COL_BG);
-            if (Kind == 0) {
-                PaintOverview(mdc, &r);
-            } else if (Kind == 1) {
-                PaintSettings(mdc, &r);
-            } else {
-                PaintReport(mdc, &r);
-            }
+            PaintPart(mdc, Kind, &r);
             SetViewportOrgEx(mdc, 0, 0, NULL);
             BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, mdc, 0, 0, SRCCOPY);
             SelectObject(mdc, old);

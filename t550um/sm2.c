@@ -2152,16 +2152,24 @@ static void Pack(TR *t)
     t->Next = 4 * top;
 }
 
-/* numbers that no pixel reads any more do not have to be worked out at the corners and sent along */
+/*
+ * Numbers that no pixel reads any more do not have to be worked out at the corners and sent along. But only from the end:
+ * the chip lays component c of a link at its place + c, whatever the mask leaves out before it (Mesa does the same,
+ * ir3_compiler_nir.c, pack_inlocs). Until 1.0.57 "only w" was read at place 0: the opacity of the desktop's acrylic was 0.
+ */
 static void Links(TR *t)
 {
     SH_PROGRAM *p = t->P;
-    unsigned char used[4 * SH_LINKS], now[4 * SH_LINKS];
+    unsigned char used[4 * SH_LINKS], now[4 * SH_LINKS], was[SH_LINKS], mask[SH_LINKS];
     U32 n, k, c, size = 0;
 
     if (!t->Pixel)
         return;
     Zero(used, sizeof(used));
+    for (k = 0; k < SH_LINKS; k++) {
+        was[k] = p->Link[k];
+        mask[k] = p->LinkMask[k];
+    }
     for (n = 0; n < t->N; n++) {
         if (t->I[n].Op == I_BARY)
             used[t->I[n].S[0].Num] = 1;
@@ -2169,21 +2177,22 @@ static void Links(TR *t)
     /* the places were given out in the order of the links and their components: this keeps it */
     for (n = 0; n < p->LinkSize; n++) {
         for (k = 0; k < SH_LINKS; k++) {
-            U32 at = p->Link[k], left = 0, first = size;
+            U32 at = was[k], left = 0, first = size;
 
-            if (at != n || p->LinkMask[k] == 0)
+            if (at != n || mask[k] == 0)
                 continue;
             for (c = 0; c < 4; c++) {
-                if (!(p->LinkMask[k] >> c & 1))
+                if (!(mask[k] >> c & 1))
                     continue;
                 if (used[at]) {
-                    now[at] = (unsigned char)size++;
-                    left |= 1u << c;
+                    now[at] = (unsigned char)(first + c);
+                    left = c + 1;
                 }
                 at++;
             }
             n = at - 1;
-            p->LinkMask[k] = (unsigned char)left;
+            size = first + left;
+            p->LinkMask[k] = (unsigned char)((1u << left) - 1);
             p->Link[k] = (unsigned char)(left ? first : SH_NONE);
             break;
         }

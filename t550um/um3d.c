@@ -97,6 +97,9 @@ static UM_SHADER *Translate(CONST UINT *Tokens, UINT Bytes, BOOL Pixel, const SH
         s->Inputs = p.Inputs;
         CopyMemory(s->Link, p.Link, sizeof(s->Link));
         CopyMemory(s->LinkMask, p.LinkMask, sizeof(s->LinkMask));
+        if (Pixel)
+            Trace("  links: places %u %u %u %u %u %u %u %u %u %u, masks %x %x %x %x %x %x %x %x %x %x\r\n", p.Link[0], p.Link[1], p.Link[2], p.Link[3], p.Link[4], p.Link[5], p.Link[6], p.Link[7], p.Link[8], p.Link[9],
+                  p.LinkMask[0], p.LinkMask[1], p.LinkMask[2], p.LinkMask[3], p.LinkMask[4], p.LinkMask[5], p.LinkMask[6], p.LinkMask[7], p.LinkMask[8], p.LinkMask[9]);
         CopyMemory(s->SamplerKind, p.SamplerKind, sizeof(s->SamplerKind));
         for (i = 0; i < p.Inputs; i++) {
             s->Input[i].Usage = p.Input[i].Usage;

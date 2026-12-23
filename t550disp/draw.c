@@ -630,7 +630,7 @@ static ULONG *Programs(ULONG *o, const T550_CMD_DRAW_DATA *D, const DRAW_ITEM *V
 
         for (k = 0; k < 2; k++) {
             const T550_LINK *l = &D->Link[i + k];
-            const ULONG      reg = i + k < D->Links ? (l->Reg != T550_NO_REG ? l->Reg : UNUSED) : 0, mask = i + k < D->Links ? l->Mask : 0;
+            const ULONG      reg = i + k < D->Links && l->Reg != T550_NO_REG ? l->Reg : 0, mask = i + k < D->Links ? l->Mask : 0;    /* not worked out: any register (ir3_link_shaders) */
 
             w |= k == 0 ? A3_SP_VS_OUT0_REG_A_REGID(reg) | A3_SP_VS_OUT0_REG_A_COMPMASK(mask)
                         : A3_SP_VS_OUT0_REG_B_REGID(reg) | A3_SP_VS_OUT0_REG_B_COMPMASK(mask);

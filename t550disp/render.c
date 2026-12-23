@@ -1505,6 +1505,9 @@ static VOID Saver(PVOID Context)
         k = RegOpen(REG_LIVE, REG_OPTION_VOLATILE);
         if (k) {
             FullReport(R, k);
+            RegPut(k, L"LeadUs", s->Flip.LeadUs);
+            RegPut(k, L"LeadSpread", s->Flip.LeadSpread);
+            RegPut(k, L"LeadFixed", R->LeadFixed);
             ZwClose(k);
         }
         if (s->Armed && s->Visible && KeQueryInterruptTime() - s->StartTime > 60 * 10000000ULL)
