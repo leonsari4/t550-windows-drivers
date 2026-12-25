@@ -15,6 +15,8 @@
 #include "../common/t550gpu.h"
 #include "../common/a3xx.h"
 #include "um.h"
+#include "fast.h"
+#include "look.h"
 
 #define ALIGN8(n) (((n) + 7) & ~7u)
 
@@ -244,6 +246,49 @@ static VOID OwnConsts(UM_DEVICE *D, const UM_SHADER *S, const UINT *View)
     }
 }
 
+/* a long pixel program of Windows' desktop: shorter, and in two parts if one of them belongs to a small picture (fast.c) */
+static UM_SHADER *Quicken(const UM_DEVICE *D, UM_SHADER *S, CONST UINT *Code, UINT Bytes)
+{
+    const UINT words = Bytes / 4, room = words + 100;
+    FAST_SPLIT f;
+    UM_SHADER *q;
+    UINT *t, now;
+
+    if (!D->Desk || D->Plain || S->Error || S->Words <= T550_LONG_FROM || words > T550_LONG_WORDS)
+        return S;
+    t = UmZero((SIZE_T)room * 3 * sizeof(UINT));
+    if (!t)
+        return S;
+    CopyMemory(t, Code, (SIZE_T)words * sizeof(UINT));
+    now = FastNoise(t, words);
+    if (now != words) {
+        q = Translate(t, now * 4, TRUE, NULL);
+        if (q && !q->Error && q->Words < S->Words) {
+            Trace("quicker: %u instructions instead of %u\r\n", q->Words, S->Words);
+            UmDrop(S);
+            S = q;
+        } else {
+            UmDrop(q);
+            CopyMemory(t, Code, (SIZE_T)words * sizeof(UINT));
+            now = words;
+        }
+    }
+    if (FastSplit(t, now, t + room, t + 2 * room, room, &f)) {
+        S->Part = Translate(t + room, f.WordsA * 4, TRUE, NULL);
+        S->Rest = Translate(t + 2 * room, f.WordsB * 4, TRUE, NULL);
+        S->Unit = f.Sampler;
+        if (!S->Part || !S->Rest || S->Part->Error || S->Rest->Error || S->Rest->Words + 20 > S->Words) {
+            UmDrop(S->Part);
+            UmDrop(S->Rest);
+            S->Part = S->Rest = NULL;
+        } else {
+            Trace("in two: %u instructions for each point of texture %u, then %u instead of %u\r\n", S->Part->Words, S->Unit, S->Rest->Words, S->Words);
+        }
+    }
+    UmDrop(t);
+    return S;
+}
+
 static HRESULT Make(UM_DEVICE *D, CONST UINT *Code, UINT Bytes, BOOL Pixel, HANDLE *Out)
 {
     UM_SHADER *s = Translate(Code, Bytes, Pixel, NULL);
@@ -266,6 +311,8 @@ static HRESULT Make(UM_DEVICE *D, CONST UINT *Code, UINT Bytes, BOOL Pixel, HAND
         Trace("\r\n  -> error %d, %u instructions, %u constants, samplers %x\r\n", s->Error, s->Words, s->Consts, s->Samplers);
     }
 #endif
+    if (Pixel)
+        s = Quicken(D, s, Code, Bytes);
     *Out = s;                           /* one that cannot be translated draws nothing */
     return S_OK;
 }
@@ -303,6 +350,10 @@ static HRESULT APIENTRY DropShader(HANDLE Device, HANDLE Shader)
     UmForget(Device, Shader);
     for (; s; s = next) {
         next = s->Next;
+        if (s->Part)
+            (VOID)DropShader(Device, s->Part);
+        if (s->Rest)
+            (VOID)DropShader(Device, s->Rest);
         UmDrop(s);
     }
     return S_OK;
@@ -1367,6 +1418,11 @@ static DECLSPEC_NOINLINE BOOL Tighten(PLAN *P, const SOURCE *S, const CALL *C, U
 
 /* ---- the long pixel programs of Windows' desktop (blur, acrylic): some of their drawings with everything that belongs to them into the report ---- */
 
+static BOOL Peek32(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, UM_SEE *See, PVOID Context)
+{
+    return R && R->Bits == 32 && UmPeek(D, R, Sub, See, Context);
+}
+
 typedef struct _FOUR {
     const T550_BOX *Box;
     UINT           *Out;
@@ -1476,10 +1532,10 @@ static DECLSPEC_NOINLINE T550_LONG *LongBefore(UM_DEVICE *D, const PLAN *P, cons
         }
     }
     for (i = 0; i < d->Textures && i < ARRAYSIZE(l->Seen); i++)
-        (VOID)UmPeek(D, P->Tex[i], 0, SeeAll, &l->Seen[i]);
+        (VOID)Peek32(D, P->Tex[i], 0, SeeAll, &l->Seen[i]);
     four.Box = &d->Clip;
     four.Out = l->Before;
-    (VOID)UmPeek(D, P->Target, D->TargetSub, SeeFour, &four);
+    (VOID)Peek32(D, P->Target, D->TargetSub, SeeFour, &four);
     return l;
 }
 
@@ -1490,7 +1546,7 @@ static DECLSPEC_NOINLINE VOID LongAfter(UM_DEVICE *D, const PLAN *P, T550_LONG *
 
     four.Box = &P->D.Clip;
     four.Out = L->After;
-    (VOID)UmPeek(D, P->Target, D->TargetSub, SeeFour, &four);
+    (VOID)Peek32(D, P->Target, D->TargetSub, SeeFour, &four);
     Trace("long program: before %08x %08x %08x %08x, after %08x %08x %08x %08x, texture %u..%u\r\n", L->Before[0], L->Before[1], L->Before[2], L->Before[3], L->After[0], L->After[1], L->After[2], L->After[3],
           L->Seen[0].Low, L->Seen[0].High);
     UmEscape(D, L, sizeof(*L));
@@ -1503,6 +1559,133 @@ static BOOL LongTurn(UM_SHADER *S)
     const UINT n = S->Words > T550_LONG_FROM && S->Drawn < 1000 ? ++S->Drawn : 0;
 
     return n == 2 || n == 12 || n == 40 || n == 120 || n == 400;
+}
+
+/* ---- a record of what the desktop draws, on request (look.c) ---- */
+
+/* before the drawing: everything that belongs to it, and what is in its pictures. Returns its number, 0 = no memory */
+static DECLSPEC_NOINLINE UINT LookBefore(UM_DEVICE *D, const PLAN *P, const SOURCE *S, const CALL *C, UINT Corners)
+{
+    const T550_CMD_DRAW_DATA *d = &P->D;
+    const UINT number = UmLookNumber(), inputs = min((UINT)d->Streams, 8u), corners = min(Corners, T550_LOOK_CORNERS), bytes = (UINT)sizeof(T550_LOOK_DRAWING) + corners * inputs * 16;
+    T550_LOOK_DRAWING *l = UmZero(bytes);
+    float (*v)[4];
+    UINT i, k, n;
+
+    if (!l)
+        return 0;
+    l->Vs = UmLookCode(D, P->Vs);
+    l->Ps = UmLookCode(D, P->Ps);
+    l->Prim = d->Prim;
+    l->Count = Corners;
+    l->Corners = corners;
+    l->Inputs = inputs;
+    CopyMemory(l->Clip, &d->Clip, sizeof(l->Clip));
+    CopyMemory(l->Scissor, &D->Scissor, sizeof(l->Scissor));
+    l->View[0] = D->View.X;
+    l->View[1] = D->View.Y;
+    l->View[2] = D->View.Width;
+    l->View[3] = D->View.Height;
+    l->Depth[0] = D->MinZ;
+    l->Depth[1] = D->MaxZ;
+    l->Blend = d->Blend;
+    l->RenderControl = d->RenderControl;
+    l->Srgb = d->Srgb;
+    l->Samplers = P->Ps->Samplers;
+    UmLookPic(&l->Target, P->Target, D->TargetSub);
+    for (i = 0; i < d->Textures && i < T550_LOOK_TEX; i++) {
+        const UINT unit = P->T[i].Unit & 15, *s = D->Tss[unit];
+
+        UmLookPic(&l->Tex[i], P->Tex[i], 0);
+        l->Unit[i] = unit;
+        l->State[i][0] = s[D3DDDITSS_ADDRESSU];
+        l->State[i][1] = s[D3DDDITSS_ADDRESSV];
+        l->State[i][2] = s[D3DDDITSS_MAGFILTER];
+        l->State[i][3] = s[D3DDDITSS_MINFILTER];
+        l->State[i][4] = s[D3DDDITSS_MIPFILTER];
+        l->State[i][5] = s[D3DDDITSS_SRGBTEXTURE];
+        l->State[i][6] = s[D3DDDITSS_MAXMIPLEVEL];
+        l->State[i][7] = s[D3DDDITSS_BORDERCOLOR];
+    }
+    for (i = 0; i < 16; i++) {
+        l->Bools[0] |= (UINT)(D->Vb[i] != 0) << i;
+        l->Bools[1] |= (UINT)(D->Pb[i] != 0) << i;
+    }
+    CopyMemory(l->Rs, D->Rs, sizeof(l->Rs));
+    CopyMemory(l->Vc, D->Vc, sizeof(l->Vc));
+    CopyMemory(l->Pc, D->Pc, sizeof(l->Pc));
+    for (i = 0; i < inputs; i++)
+        l->Input[i] = P->Vs->Input[i].Usage | (UINT)P->Vs->Input[i].Index << 8 | (UINT)d->Stream[i].Type << 16;
+    v = (float (*)[4])(l + 1);
+    for (n = 0; n < corners; n++) {
+        for (k = 0; k < inputs; k++, v++) {
+            const UINT64 at = (UINT64)Number(C, n) * S[k].Stride + d->Stream[k].Offset;
+
+            (*v)[3] = 1.0f;
+            if (S[k].Mem && S[k].Bytes > at)
+                (VOID)Fetch(S[k].Mem + at, S[k].Bytes - at, d->Stream[k].Type, *v);
+        }
+    }
+    UmLookPut(D, T550_LOOK_DRAW, number, l, bytes);
+    UmDrop(l);
+    for (i = 0; i < d->Textures && i < T550_LOOK_TEX; i++)
+        UmLookGrid(D, number, i, P->Tex[i], 0, NULL, 32);
+    UmLookGrid(D, number, T550_LOOK_BEFORE, P->Target, D->TargetSub, &d->Clip, 64);
+    return number;
+}
+
+/* a drawing that brings nothing: 1 the state cannot be drawn, 2 it lies outside, 3 in pieces */
+static DECLSPEC_NOINLINE VOID LookSkip(UM_DEVICE *D, UINT Why, const CALL *C)
+{
+    T550_LOOK_MOVE m;
+
+    ZeroMemory(&m, sizeof(m));
+    m.What = Why;
+    m.Color = D->Vs ? UmLookCode(D, D->Vs) : 0;
+    m.Flags = D->Ps ? UmLookCode(D, D->Ps) : 0;
+    m.Result = C->Count;
+    UmLookPic(&m.To, D->Target, D->TargetSub);
+    UmLookPut(D, T550_LOOK_SKIP, UmLookNumber(), &m, sizeof(m));
+}
+
+/* ---- a program in two parts (fast.c) ---- */
+
+struct _ZCLEAR;
+static HRESULT Quad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From, BOOL Smooth, const UINT *Color, const struct _ZCLEAR *Clear, UM_SHADER *Own,
+                    UINT OwnUnit);
+static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset);
+
+/* the first part into a picture as large as the one it depends on, then the rest. FALSE = not worth it, or it does not work: the program as a whole */
+static BOOL InTwo(UM_DEVICE *D, const PLAN *P, const CALL *C, UINT Stream0Offset, HRESULT *Hr)
+{
+    UM_SHADER *const ps = D->Ps;
+    UM_RESOURCE *from, *to;
+    const T550_BOX *c = &P->D.Clip;
+    const UINT *s;
+    RECT all = {0};
+
+    if (P->Ps != ps || !ps->Rest)       /* a variant of it, with fog for example */
+        return FALSE;
+    from = D->Tex[ps->Unit];
+    s = D->Tss[ps->Unit];
+    if (!from || from == D->Target || from->Count != 1 || from->Bits != 32 || from->Surf[0].Depth > 1 || s[D3DDDITSS_SRGBTEXTURE] || s[D3DDDITSS_MAGFILTER] != D3DTEXF_LINEAR ||
+        s[D3DDDITSS_ADDRESSU] != D3DTADDRESS_CLAMP || s[D3DDDITSS_ADDRESSV] != D3DTADDRESS_CLAMP)
+        return FALSE;
+    /* only if it is shown much larger than it is: then there is nothing between its points that the chip could not mix */
+    if ((UINT64)from->Surf[0].Width * from->Surf[0].Height * 8 > (UINT64)(c->Right - c->Left) * (UINT)(c->Bottom - c->Top))
+        return FALSE;
+    to = UmSmall(D, from->Surf[0].Width, from->Surf[0].Height);
+    all.right = (LONG)from->Surf[0].Width;
+    all.bottom = (LONG)from->Surf[0].Height;
+    if (!to || FAILED(Quad(D, to, 0, &all, from, 0, &all, TRUE, NULL, NULL, ps->Part, ps->Unit)))
+        return FALSE;
+    D->Ps = ps->Rest;
+    D->Tex[ps->Unit] = to;
+    D->Stat.Draws--;                    /* it is the same drawing */
+    *Hr = Draw(D, C, Stream0Offset);
+    D->Tex[ps->Unit] = from;
+    D->Ps = ps;
+    return TRUE;
 }
 
 #define BYTES_MOST  40000               /* corners and indices of one job; a buffer has 64 KB */
@@ -1528,6 +1711,8 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
         D->Stat.Depth++;
     if (!PlanState(D, &p, C->Prim)) {
         D->Stat.Skipped++;
+        if (UmLooking(D))
+            LookSkip(D, 1, C);
         Trace("draw: nothing (vs %p error %d, ps %p error %d, target %p)\r\n", D->Vs, D->Vs ? D->Vs->Error : 0, D->Ps, D->Ps ? D->Ps->Error : 0, D->Target);
         return S_OK;
     }
@@ -1606,16 +1791,24 @@ static HRESULT Draw(UM_DEVICE *D, const CALL *C, UINT Stream0Offset)
 #endif
         {
             T550_LONG *l = told ? LongBefore(D, &p, s, C, corners) : NULL;
+            const UINT look = UmLooking(D) ? LookBefore(D, &p, s, C, corners) : 0;
 
-            hr = Emit(D, &p, s, low, NULL, high - low + 1, ix, corners, p.Direct ? D->DcSerial : D->VcSerial, D->PcSerial);
+            if (!InTwo(D, &p, C, Stream0Offset, &hr))
+                hr = Emit(D, &p, s, low, NULL, high - low + 1, ix, corners, p.Direct ? D->DcSerial : D->VcSerial, D->PcSerial);
             if (l)
                 LongAfter(D, &p, l);
+            if (look)
+                UmLookGrid(D, look, T550_LOOK_AFTER, p.Target, D->TargetSub, &p.D.Clip, 64);
+        } else if (UmLooking(D)) {
+            LookSkip(D, 2, C);
         }
         UmDrop(ix);
         Trace("draw: type %u, %u corners of %u..%u -> %08lx\r\n", C->Prim, corners, low, high, hr);
         return hr;
     }
     /* too much for one job: single primitives, as many as fit */
+    if (UmLooking(D))
+        LookSkip(D, 3, C);
     k = C->Prim == D3DPT_POINTLIST ? 1 : C->Prim == D3DPT_LINELIST || C->Prim == D3DPT_LINESTRIP ? 2 : 3;
     p.D.Prim = k == 1 ? D3DPT_POINTLIST : k == 2 ? D3DPT_LINELIST : D3DPT_TRIANGLELIST;
     each = min(BYTES_MOST / (stride * k), (UINT)ARRAYSIZE(D->Order) / k);
@@ -1745,7 +1938,9 @@ typedef struct _ZCLEAR {                /* clear the depth buffer that is set as
     FLOAT Z;
 } ZCLEAR;
 
-static HRESULT Quad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From, BOOL Smooth, const UINT *Color, const ZCLEAR *Clear)
+/* Own: a program that reads S as its texture OwnUnit, with the state and the constants that are set now */
+static HRESULT Quad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From, BOOL Smooth, const UINT *Color, const ZCLEAR *Clear, UM_SHADER *Own,
+                    UINT OwnUnit)
 {
     static const UINT rs[256] = {[D3DDDIRS_COLORWRITEENABLE] = 15};
     float v[4][8] = {{0}}, c[1][4];
@@ -1761,7 +1956,7 @@ static HRESULT Quad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RE
         D->QuadFill = Translate(g_QuadFill, sizeof(g_QuadFill), TRUE, NULL);
     ZeroMemory(&p, sizeof(p));
     p.Vs = D->QuadVs;
-    p.Ps = Color ? D->QuadFill : D->QuadCopy;
+    p.Ps = Own ? Own : Color ? D->QuadFill : D->QuadCopy;
     if (!p.Vs || !p.Ps || p.Vs->Error || p.Ps->Error || p.Vs->Inputs != 2)
         return E_FAIL;
     if (!(T ? SetTarget(&p, T, Ts) : Clear && DepthOnly(&p, D->Depth)))
@@ -1788,8 +1983,12 @@ static HRESULT Quad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RE
     } else {
         sampler[D3DDDITSS_ADDRESSU] = sampler[D3DDDITSS_ADDRESSV] = sampler[D3DDDITSS_ADDRESSW] = D3DTADDRESS_CLAMP;
         sampler[D3DDDITSS_MAGFILTER] = sampler[D3DDDITSS_MINFILTER] = Smooth ? D3DTEXF_LINEAR : D3DTEXF_POINT;
-        if (!S || Ss >= S->Count || S->Surf[Ss].Depth > 1 || !AddTexture(&p, 0, S, Ss, 1, FALSE, FALSE, sampler))
+        if (!S || Ss >= S->Count || S->Surf[Ss].Depth > 1 || !AddTexture(&p, Own ? OwnUnit : 0, S, Ss, 1, FALSE, FALSE, Own ? D->Tss[OwnUnit] : sampler))
             return E_NOTIMPL;
+        if (Own) {
+            p.Pc = (const FLOAT (*)[4])D->Pc;
+            p.Pb = D->Pb;
+        }
     }
     /* corners at the edges of the pixels; the chip counts from their centres */
     p.D.View[0] = AsWord((float)p.D.Width * 0.5f - 0.5f);
@@ -1832,7 +2031,7 @@ static HRESULT Quad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RE
 
 HRESULT UmQuad(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From, BOOL Smooth, const UINT *Color)
 {
-    return Quad(D, T, Ts, To, S, Ss, From, Smooth, Color, NULL);
+    return Quad(D, T, Ts, To, S, Ss, From, Smooth, Color, NULL, NULL, 0);
 }
 
 HRESULT UmClear(UM_DEVICE *D, const RECT *To, UINT Flags, UINT Color, FLOAT Z, UINT Stencil)
@@ -1842,7 +2041,7 @@ HRESULT UmClear(UM_DEVICE *D, const RECT *To, UINT Flags, UINT Color, FLOAT Z, U
     c.Flags = Flags;
     c.Stencil = Stencil;
     c.Z = Z;
-    return Quad(D, D->Target, D->TargetSub, To, NULL, 0, NULL, FALSE, &Color, &c);
+    return Quad(D, D->Target, D->TargetSub, To, NULL, 0, NULL, FALSE, &Color, &c, NULL, 0);
 }
 
 HRESULT UmLevels(UM_DEVICE *D, UM_RESOURCE *R)

@@ -1784,10 +1784,12 @@ static NTSTATUS APIENTRY RQueryAdapterInfo(const HANDLE Adapter, const DXGKARG_Q
         T550_OFFER *o = Q->pOutputData;
         HANDLE      k;
 
-        if (Q->OutputDataSize < sizeof(*o))
+        if (Q->OutputDataSize < (UINT)FIELD_OFFSET(T550_OFFER, Plain))
             return STATUS_BUFFER_TOO_SMALL;
         k = RegOpen(REG_BASE, REG_OPTION_NON_VOLATILE);
         o->Magic = T550_OFFER_MAGIC;
+        if (Q->OutputDataSize >= sizeof(*o))
+            o->Plain = RegGet(k, L"NoQuick") != 0;
         o->Level = RegGet(k, L"Level91") != 0 || (R->HasChip && (R->FormatTrial.Hang != 0 || R->FormatTrial.Done == 0)) ? 0x9100 : 0x9300;
         if (k)
             ZwClose(k);

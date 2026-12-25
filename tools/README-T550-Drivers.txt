@@ -138,6 +138,9 @@ GPU mode (work in progress, on after the installation; needs firmware v0.61)
     the tablet restarts: a start that ends this early switches the GPU
     mode off by itself.
   - Off and on again: T550 Drivers > Settings > Graphics.
+  - "Record how the menus are drawn" (same place) writes a file for finding
+    faults to the desktop. It holds small samples of the screen: close private
+    windows first. Nothing is sent anywhere.
   - Way out at any time, without Windows' question for administrator
     rights: the shortcut "Switch GPU mode off" on the desktop.
   - Then please save a report: it also contains the numbers of the last
