@@ -355,7 +355,7 @@ static const char *Corner(SIM *S, U32 Index, CORNER *C)
     for (i = 0; i < GET(r[REG_SP_VS_PARAM_REG], A3_SP_VS_PARAM_REG_TOTALVSOUTVAR); i++) {
         const U32 w = r[REG_SP_VS_OUT0_REG + i / 2] >> 16 * (i & 1), loc = (r[REG_SP_VS_VPC_DST0_REG + i / 4] >> 8 * (i & 3) & 127) - 8;
         for (j = 0, at = loc; j < 4; j++) if (w >> (9 + j) & 1) { at = loc + j + 1; if (at > 64) return "place of a value"; C->V[loc + j] = F(t.R[((w & 255) + j) & 255]); }
-        (void)0;     /* EXPERIMENT: the real chip takes the job */
+        if (at > GET(r[REG_VPC_ATTR], A3_VPC_ATTR_TOTALATTR)) return "more values than announced";
     }
     return 0;
 }

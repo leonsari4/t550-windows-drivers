@@ -4365,7 +4365,7 @@ static struct {
     int      Y, Down;                   /* where the finger was last; where it came down */
     double   Pos, Speed;                /* of the page: pixels, pixels per second */
     LONGLONG Last;                      /* time of the last step, us */
-    struct { LONGLONG T; int Y; } Way[8];       /* the last places of the finger, the newest one first */
+    struct { LONGLONG T; int Y; } Way[12];      /* the last places of the finger, the newest one first */
     int      Ways, Steps;
 } g_Pan = {-1};
 static HANDLE        g_StepOn;          /* somebody needs steps */
@@ -4605,7 +4605,7 @@ static void PanStart(int Kind, int Y)
     g_Pan.Y = g_Pan.Down > Y - S(200) && g_Pan.Down < Y + S(200) ? g_Pan.Down : Y;
     g_Pan.Pos = g_Scroll[Kind];
     g_Pan.Speed = 0;
-    g_Pan.Ways = g_Pan.Steps = 0;
+    g_Pan.Steps = 0;
     g_Pan.Last = PanTime();
     if (g_StepOn != NULL) {
         SetEvent(g_StepOn);
@@ -4614,8 +4614,6 @@ static void PanStart(int Kind, int Y)
 
 static void PanMove(int Y)
 {
-    int i;
-
     if (g_Pan.First && Y != g_Pan.Y) {  /* the first bit of the way only says that this is no tap: the page does not jump by it */
         g_Pan.First = FALSE;
         g_Pan.Y += max(-S(8), min(Y - g_Pan.Y, S(8)));
@@ -4623,12 +4621,6 @@ static void PanMove(int Y)
     g_Pan.Pos += g_Pan.Y - Y;
     g_Pan.Y = Y;
     g_Pan.Pos = max(0.0, min(g_Pan.Pos, (double)MaxScroll(g_Pan.Kind)));        /* turning back at an end counts at once */
-    for (i = ARRAYSIZE(g_Pan.Way) - 1; i > 0; i--) {
-        g_Pan.Way[i] = g_Pan.Way[i - 1];
-    }
-    g_Pan.Way[0].T = g_FingerTime;
-    g_Pan.Way[0].Y = Y;
-    g_Pan.Ways = min(g_Pan.Ways + 1, (int)ARRAYSIZE(g_Pan.Way));
 }
 
 static void PanRelease(void)
@@ -4712,13 +4704,39 @@ static BOOL PanGesture(int Kind, LPARAM Lp)
     return TRUE;
 }
 
+/* where the finger was and when: Windows puts several places into one message if the program is slow */
+static void PanWay(const MSG *M)
+{
+    POINTER_INFO h[16];
+    UINT32       n = M->message == WM_POINTERUPDATE ? ARRAYSIZE(h) : 1;
+    int          i, k;
+
+    g_FingerTime = PanTime();
+    if (M->message == WM_POINTERDOWN) {
+        g_Pan.Ways = 0;
+    }
+    if (!GetPointerInfoHistory(GET_POINTERID_WPARAM(M->wParam), &n, h) || n == 0 || h[0].PerformanceCount == 0) {
+        return;
+    }
+    g_FingerTime = ToUs((LONGLONG)h[0].PerformanceCount);
+    if (M->message == WM_POINTERUP) {
+        return;                         /* the same place as before, only later */
+    }
+    for (i = (int)min(n, ARRAYSIZE(h)) - 1; i >= 0; i--) {      /* the newest one comes first */
+        for (k = ARRAYSIZE(g_Pan.Way) - 1; k > 0; k--) {
+            g_Pan.Way[k] = g_Pan.Way[k - 1];
+        }
+        g_Pan.Way[0].T = ToUs((LONGLONG)h[i].PerformanceCount);
+        g_Pan.Way[0].Y = h[i].ptPixelLocation.y;
+        g_Pan.Ways = min(g_Pan.Ways + 1, (int)ARRAYSIZE(g_Pan.Way));
+    }
+}
+
 /* messages of the program's queue; TRUE: this one is done */
 static BOOL PanFilter(const MSG *M)
 {
-    if (M->message == WM_POINTERDOWN || M->message == WM_POINTERUPDATE || M->message == WM_POINTERUP) {
-        POINTER_INFO i;
-
-        g_FingerTime = GetPointerInfo(GET_POINTERID_WPARAM(M->wParam), &i) && i.PerformanceCount != 0 ? ToUs((LONGLONG)i.PerformanceCount) : PanTime();
+    if ((M->message == WM_POINTERDOWN || M->message == WM_POINTERUPDATE || M->message == WM_POINTERUP) && IS_POINTER_PRIMARY_WPARAM(M->wParam)) {
+        PanWay(M);
     }
     if (M->message == WM_POINTERUP) {
         g_Fingers = max(0, g_Fingers - 1);
