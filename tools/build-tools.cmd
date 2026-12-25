@@ -27,14 +27,14 @@ if /i "%1"=="info" (
 rem the Direct3D part of the GPU driver; needs the WDK headers (KITINC, KITVER from drivers.yml)
 if /i "%1"=="um" (
   if not exist out\t550um mkdir out\t550um
-  cl /nologo /O2 /W3 /MT /GS /guard:cf /LD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 t550um\um.c t550um\um3d.c t550um\sm2.c t550um\sm1.c /Fo:out\t550um\ /Fe:out\t550um\t550um.dll /link /DEF:t550um\um.def /SUBSYSTEM:WINDOWS,10.0 /DYNAMICBASE /NXCOMPAT /guard:cf || exit /b 1
+  cl /nologo /O2 /W3 /MT /GS /guard:cf /LD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 t550um\um.c t550um\um3d.c t550um\sm2.c t550um\sm1.c t550um\fast.c t550um\look.c /Fo:out\t550um\ /Fe:out\t550um\t550um.dll /link /DEF:t550um\um.def /SUBSYSTEM:WINDOWS,10.0 /DYNAMICBASE /NXCOMPAT /guard:cf || exit /b 1
   exit /b 0
 )
 rem the same for normal PC programs (x86), which Windows runs in its emulation
 if /i "%1"=="um32" (
   if not exist out\t550um32 mkdir out\t550um32
   call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" x64_x86 >nul || exit /b 1
-  cl /nologo /O2 /W3 /MT /GS /guard:cf /LD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 t550um\um.c t550um\um3d.c t550um\sm2.c t550um\sm1.c /Fo:out\t550um32\ /Fe:out\t550um32\t550um32.dll /link /DEF:t550um\um32.def /SUBSYSTEM:WINDOWS,10.0 /DYNAMICBASE /NXCOMPAT /guard:cf || exit /b 1
+  cl /nologo /O2 /W3 /MT /GS /guard:cf /LD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 t550um\um.c t550um\um3d.c t550um\sm2.c t550um\sm1.c t550um\fast.c t550um\look.c /Fo:out\t550um32\ /Fe:out\t550um32\t550um32.dll /link /DEF:t550um\um32.def /SUBSYSTEM:WINDOWS,10.0 /DYNAMICBASE /NXCOMPAT /guard:cf || exit /b 1
   exit /b 0
 )
 rem the small 3D test program, for ARM64 and for x86

@@ -4,10 +4,14 @@
 
 #include "sm2.h"
 
+/* every file has to see the same tables of Windows: they lie inside of UM_DEVICE */
+C_ASSERT(D3D_UMD_INTERFACE_VERSION == D3D_UMD_INTERFACE_VERSION_WIN8);
+
 typedef struct _UM_ADAPTER {
     HANDLE Runtime;
     UINT   Level;                       /* highest feature level that may be offered: 0x9100 or 0x9300 */
     BOOL   Old;                         /* Direct3D 9 itself asks (or an older one), not the level 9 layer of Direct3D 11 */
+    BOOL   Plain;                       /* no programs written anew (fast.c) */
 } UM_ADAPTER;
 
 typedef struct _UM_SURFACE {            /* one picture: a mip level or a side of a cube */
@@ -65,6 +69,9 @@ typedef struct _UM_SHADER {             /* a translated program (sm2.h without t
     struct _UM_SHADER *Next;            /* the same for another state */
     UINT               Route;           /* made by Direct: which coordinates go to which texture */
     UINT               Drawn;           /* a long one: how often (T550_LONG) */
+    /* a long one of the desktop in two parts (fast.c): Part is drawn into a picture as large as texture Unit, Rest reads that one instead of it */
+    struct _UM_SHADER *Part, *Rest;
+    UINT               Unit;
     /* where it is in the buffer that is being filled, if Buffer says so */
     UINT               Buffer, Item, ConstBuffer, ConstItem, ConstSerial;
 } UM_SHADER;
@@ -82,6 +89,8 @@ typedef struct _UM_STREAM {
 } UM_STREAM;
 
 /* memory where new pictures wait while the chip still uses the surface that they are for (um.c, Upload) */
+#define UM_SMALLS       4               /* pictures for the first parts of programs, of different sizes: taskbar, Start, Action Center... */
+
 #define UM_UPLOADS      8               /* one for each buffer on its way: Windows draws two or three pictures ahead */
 #define UM_UPLOAD_LEAST 0x40000u        /* 256 KB */
 #define UM_UPLOAD_MOST  0x1000000u      /* 16 MB: nothing larger goes this way */
@@ -143,6 +152,9 @@ typedef struct _UM_DEVICE {
     BOOL                      NoPlace;                  /* test: draw without Tighten */
 #endif
     UM_RESOURCE              *Empty[2];         /* flat and cube: where a program reads and no texture is set */
+    UM_RESOURCE              *Small[UM_SMALLS]; /* see UM_SHADER.Part */
+    UINT                      SmallNow;
+    BOOL                      Desk, Plain;      /* this is Windows' desktop; no programs written anew */
     UM_UPLOAD                 Up[UM_UPLOADS];
     UINT                      UpNow;            /* the one that is being filled */
 } UM_DEVICE;
@@ -161,6 +173,7 @@ VOID    UmEscape(UM_DEVICE *D, PVOID Data, UINT Bytes);  /* something for the re
 typedef VOID UM_SEE(PVOID Context, const UCHAR *Bits, const UM_SURFACE *S);
 BOOL    UmPeek(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, UM_SEE *See, PVOID Context);    /* a look at a picture as the chip leaves it: waits for all the work before */
 UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube);
+UM_RESOURCE *UmSmall(UM_DEVICE *D, UINT Width, UINT Height);    /* a picture of our own that the chip draws and reads; NULL = no memory */
 HRESULT UmSlow(UM_DEVICE *D, UM_RESOURCE *T, UINT Ts, const RECT *To, UM_RESOURCE *S, UINT Ss, const RECT *From);     /* like UmQuad, by the processor */
 #ifdef UM_TRACE
 VOID    UmTrace(PCSTR Format, ...);

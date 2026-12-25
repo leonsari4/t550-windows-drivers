@@ -20,6 +20,7 @@
 #include <d3dumddi.h>
 #include "../common/t550gpu.h"
 #include "um.h"
+#include "look.h"
 
 #define NFUNC (sizeof(D3DDDI_DEVICEFUNCS) / sizeof(void *))
 
@@ -779,7 +780,7 @@ BOOL UmPeek(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, UM_SEE *See, PVOID Context)
 
     f.Value = 0;
     f.ReadOnly = 1;
-    if (!R || R->Far || Sub >= R->Count || R->Bits != 32 || FAILED(Map(D, R, f)))
+    if (!R || Sub >= R->Count || FAILED(Map(D, R, f)))
         return FALSE;
     See(Context, At(R, Sub), &R->Surf[Sub]);
     Unmap(D, R);
@@ -1175,6 +1176,8 @@ static HRESULT APIENTRY Blt(HANDLE Device, CONST D3DDDIARG_BLT *A)
     }
     Trace("Blt sub %u (%ld,%ld,%ld,%ld) -> sub %u (%ld,%ld,%ld,%ld) flags %08x -> %08lx\r\n", from, a->left, a->top, a->right, a->bottom,
           to, b->left, b->top, b->right, b->bottom, A->Flags.Value, hr);
+    if (UmLooking(d))
+        UmLookMove(d, 1, t, to, b, s, from, a, 0, A->Flags.Value, hr);
     return hr;
 }
 
@@ -1195,6 +1198,15 @@ static HRESULT APIENTRY TexBlt(HANDLE Device, CONST D3DDDIARG_TEXBLT *A)
         r.right = max(A->SrcRect.right >> i, r.left + 1);
         r.bottom = max(A->SrcRect.bottom >> i, r.top + 1);
         hr = CopyArea(Device, d, face * d->Levels + i, A->DstPoint.x >> i, A->DstPoint.y >> i, s, face * s->Levels + i, &r);
+        if (UmLooking(Device)) {
+            RECT to;
+
+            to.left = A->DstPoint.x >> i;
+            to.top = A->DstPoint.y >> i;
+            to.right = to.left + r.right - r.left;
+            to.bottom = to.top + r.bottom - r.top;
+            UmLookMove(Device, 2, d, face * d->Levels + i, &to, s, face * s->Levels + i, &r, 0, 0, hr);
+        }
     }
     return hr;
 }
@@ -1230,7 +1242,7 @@ static HRESULT APIENTRY VolBlt(HANDLE Device, CONST D3DDDIARG_VOLUMEBLT *A)
 
 /* ---- pictures ---- */
 
-static HRESULT Fill(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, const RECT *Rect, UINT Color)
+static HRESULT FillArea(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, const RECT *Rect, UINT Color)
 {
     const UM_SURFACE *s = &R->Surf[Sub];
     T550_CMD_FILL_DATA *c;
@@ -1256,6 +1268,15 @@ static HRESULT Fill(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, const RECT *Rect, UI
     CopyMemory(&c->Rect, &r, sizeof(r));
     c->Color = Color;
     return S_OK;
+}
+
+static HRESULT Fill(UM_DEVICE *D, UM_RESOURCE *R, UINT Sub, const RECT *Rect, UINT Color)
+{
+    const HRESULT hr = FillArea(D, R, Sub, Rect, Color);
+
+    if (UmLooking(D))
+        UmLookMove(D, 3, R, Sub, Rect, NULL, 0, NULL, Color, 0, hr);
+    return hr;
 }
 
 static HRESULT APIENTRY SetRenderTarget(HANDLE Device, CONST D3DDDIARG_SETRENDERTARGET *A)
@@ -1331,8 +1352,10 @@ static HRESULT APIENTRY Present(HANDLE Device, CONST D3DDDIARG_PRESENT *A)
     UM_DEVICE *d = Device;
     const UM_RESOURCE *s = A->hSrcResource, *t = A->hDstResource;
     D3DDDICB_PRESENT c;
-    HRESULT hr = UmSend(d);
+    HRESULT hr;
 
+    UmLookShow(d, s, A->Flags.Value);
+    hr = UmSend(d);
     if (FAILED(hr))
         return hr;
     ZeroMemory(&c, sizeof(c));
@@ -1388,6 +1411,33 @@ UM_RESOURCE *UmEmpty(UM_DEVICE *D, BOOL Cube)
         ZeroMemory(r->Map, r->Bytes);
         Unmap(D, r);
     }
+    return r;
+}
+
+/* numbers of 16 bits: what lies between the two parts of a program does not have to be a colour */
+UM_RESOURCE *UmSmall(UM_DEVICE *D, UINT Width, UINT Height)
+{
+    const UINT pitch = T550_PITCH(Width * 8, 8);
+    UM_RESOURCE *r;
+    UINT i;
+
+    for (i = 0; i < UM_SMALLS; i++) {
+        if (D->Small[i] && D->Small[i]->Surf[0].Width == Width && D->Small[i]->Surf[0].Height == Height)
+            return D->Small[i];
+    }
+    r = Private(D, pitch * Height, 1);
+    if (!r)
+        return NULL;
+    r->Format = D3DDDIFMT_A16B16G16R16F;
+    r->Bits = 64;
+    r->Surf[0].Width = Width;
+    r->Surf[0].Height = r->Surf[0].Rows = Height;
+    r->Surf[0].Depth = 1;
+    r->Surf[0].Pitch = pitch;
+    D->SmallNow = (D->SmallNow + 1) % UM_SMALLS;
+    DropPrivate(D, D->Small[D->SmallNow]);
+    D->Small[D->SmallNow] = r;
+    Trace("small picture %ux%u\r\n", Width, Height);
     return r;
 }
 
@@ -1505,6 +1555,8 @@ static HRESULT APIENTRY DestroyDevice(HANDLE Device)
         DropPrivate(d, d->Empty[i]);
     for (i = 0; i < UM_UPLOADS; i++)
         DropPrivate(d, d->Up[i].R);
+    for (i = 0; i < UM_SMALLS; i++)
+        DropPrivate(d, d->Small[i]);
     if (d->Context) {
         D3DDDICB_DESTROYCONTEXT c;
 
@@ -1513,6 +1565,22 @@ static HRESULT APIENTRY DestroyDevice(HANDLE Device)
     }
     UmDrop(d);
     return S_OK;
+}
+
+/* Windows' desktop itself; in test builds every program */
+static BOOL Desktop(const T550_STAT *S)
+{
+#ifdef UM_TRACE
+    (VOID)S;
+    return TRUE;
+#else
+    static const char desk[] = "dwm.exe";
+    UINT i;
+
+    for (i = 0; i < sizeof(desk) && (S->Name[i] | 32) == (desk[i] | 32); i++) {
+    }
+    return i >= sizeof(desk) - 1;
+#endif
 }
 
 static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
@@ -1533,8 +1601,10 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
         char x[4];
 
         d->NoPlace = GetEnvironmentVariableA("T550_NOPLACE", x, sizeof(x)) != 0;
+        d->Plain = GetEnvironmentVariableA("T550_PLAIN", x, sizeof(x)) != 0;
     }
 #endif
+    d->Plain |= ((UM_ADAPTER *)Adapter)->Plain;
     d->Stat.Devices = (UINT)InterlockedIncrement(&g_Devices);
     {
         WCHAR path[MAX_PATH];
@@ -1545,6 +1615,15 @@ static HRESULT APIENTRY CreateDevice(HANDLE Adapter, D3DDDIARG_CREATEDEVICE *A)
         for (i = 0; i + 1 < sizeof(d->Stat.Name) && at + i < n; i++)
             d->Stat.Name[i] = path[at + i] < 127 ? (char)path[at + i] : '?';
     }
+    d->Desk = Desktop(&d->Stat);
+#ifdef UM_TRACE
+    {
+        char x[4];
+
+        if (GetEnvironmentVariableA("T550_LOOK", x, sizeof(x)) != 0)
+            UmLookNow();                /* test: a program that shows nothing */
+    }
+#endif
     d->Runtime = A->hDevice;
     d->Cb = *A->pCallbacks;
     d->Buffer = 1;
@@ -1623,6 +1702,7 @@ HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *A)
     q.PrivateDriverDataSize = sizeof(o);
     /* no answer: a kernel part from before level 9.3 */
     a->Level = SUCCEEDED(A->pAdapterCallbacks->pfnQueryAdapterInfoCb(A->hAdapter, &q)) && o.Magic == T550_OFFER_MAGIC ? o.Level : 0x9100;
+    a->Plain = o.Plain != 0;
     a->Old = A->Version != D3D_UMD_INTERFACE_VERSION_WDDM2_0;     /* the level 9 layer has stayed with this one, Direct3D 9 names Windows' own */
     Trace("  level %x\r\n", a->Level);
     A->hAdapter = a;

@@ -210,6 +210,7 @@ typedef struct _T550_LONG {
 #define T550_OFFER_MAGIC    0x4C355435u
 typedef struct _T550_OFFER {
     unsigned int Magic, Level;                          /* 0x9100 or 0x9300, like D3D_FEATURE_LEVEL */
+    unsigned int Plain;                                 /* registry NoQuick = 1: the desktop's programs are drawn as they are (t550um/fast.c) */
 } T550_OFFER;
 
 /* a kind of picture and what the driver has found out about it (t550disp/render.c, WantTiles); for the report (registry GpuKinds) */
